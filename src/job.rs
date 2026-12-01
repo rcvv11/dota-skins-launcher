@@ -194,7 +194,13 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 // (known ones only: the rest is worked out in the background)
                 let parts = crate::glow::parts_now(cli, &pak, &pairs);
                 for (g, model) in glows.iter().zip(&models) {
-                    let d = drivers.get(&g.particle).cloned().unwrap_or_default();
+                    let mut d = drivers.get(&g.particle).cloned().unwrap_or_default();
+                    // the item's style as control point values of the effect (the game sets them
+                    // for a style you unlocked only)
+                    for (cp, value) in style_control_points(data, &plan.hero_items, g) {
+                        d.retain(|x| x.0 != cp);
+                        d.push((cp, "PATTACH_WORLDORIGIN".to_string(), value));
+                    }
                     let list = parts.get(&(model.clone(), g.particle.clone())).cloned().unwrap_or_else(|| vec![g.particle.clone()]);
                     let item = item_model(&reqs, g);
                     let mut line = crate::glow::config_line(&g.npc, &g.particle, &d, item.as_deref(), &list);
@@ -458,6 +464,27 @@ fn item_model(reqs: &[crate::extract::Req], glow: &crate::visuals::Glow) -> Opti
         first.get_or_insert(&r.src);
     }
     first.map(str::to_string).or(own).map(|m| m.trim_end_matches("_c").to_string())
+}
+
+/// The control point values the glow's item gives its effect in the picked style
+/// (`particle_control_point` modifiers: Manifold Paradox's blades' CP 26 at 40 or 100):
+/// `(cp, "x,y,z")`.
+fn style_control_points(
+    data: &crate::gamedata::GameData,
+    items: &[crate::visuals::HeroItem],
+    glow: &crate::visuals::Glow,
+) -> Vec<(u32, String)> {
+    let Some(h) = items.iter().find(|h| h.item.name == glow.item) else { return Vec::new() };
+    let Some(mods) = data.index.modifiers(&h.item) else { return Vec::new() };
+    mods.iter()
+        .filter(|m| m.kind == "particle_control_point" && m.style.is_none_or(|s| s == h.item.style))
+        .filter(|m| m.asset.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(glow.particle.trim())))
+        .filter_map(|m| {
+            let cp = m.control_point?;
+            let v: Vec<f32> = m.cp_position.as_deref()?.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| (cp, format!("{:.1},{:.1},{:.1}", v[0], v[1], v[2])))
+        })
+        .collect()
 }
 
 /// Whether an effect is one of the shop items' (`particles/items_fx/`, `items2_fx/`, ...): every

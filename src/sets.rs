@@ -18,6 +18,9 @@ pub struct NameIndex {
     /// The heroes' default items (npc name, slot, their names as rows show them): their
     /// localized names are shared by many heroes («Стандартные наручи»)
     defaults: Vec<(String, String, Vec<String>)>,
+    /// Set (store bundle) names -> their items: a set named as one of its items (Monkey
+    /// King's Great Sage's Reckoning, the set and its arcana) is found by its set card
+    sets: HashMap<String, Vec<String>>,
 }
 
 impl NameIndex {
@@ -60,6 +63,9 @@ impl NameIndex {
                 names.extend(short);
             }
             for n in names {
+                if !item.bundle.is_empty() {
+                    index.sets.entry(norm(&n)).or_insert_with(|| members.clone());
+                }
                 // the first definition of a name wins (sets and items rarely share one)
                 index.by_name.entry(norm(&n)).or_insert_with(|| members.clone());
             }
@@ -69,9 +75,19 @@ impl NameIndex {
 
     /// Items named by the first label that is a known item or set name.
     pub fn resolve(&self, labels: &[String]) -> Vec<String> {
+        // a set's card says its type («КОМПЛЕКТ»): the set of that name first
+        let set_card = labels.iter().any(|l| SET_TYPES.contains(&norm(l).as_str()));
+        if set_card {
+            if let Some(found) = labels.iter().find_map(|l| self.sets.get(&norm(l))) {
+                return found.clone();
+            }
+        }
         labels.iter().find_map(|l| self.by_name.get(&norm(l))).cloned().unwrap_or_default()
     }
 }
+
+/// The type a set's card shows under its name.
+const SET_TYPES: &[&str] = &["комплект", "набор", "set", "bundle"];
 
 /// Every default item of the table (`"prefab" "default_item"`): its hero, slot and names.
 fn default_items(table: &[u8], tokens: &HashMap<String, Vec<String>>) -> Vec<(String, String, Vec<String>)> {
@@ -291,5 +307,10 @@ mod tests {
         assert_eq!(short_set_name("The Eminence of Ristul Bundle").as_deref(), Some("The Eminence of Ristul"));
         assert_eq!(short_set_name("Комплект The Eminence of Ristul").as_deref(), Some("The Eminence of Ristul"));
         assert_eq!(short_set_name("Blade of the Survivor"), None);
+        // a set named as one of its items: its card (its type shown) picks the set
+        let same = TABLE.replace("\"Guilt of the Survivor\"", "\"Blade of the Survivor\"");
+        let index = NameIndex::build(same.as_bytes(), &tokens);
+        assert_eq!(index.resolve(&labels(&["Blade of the Survivor", "ОСНОВА ГЕРОЯ"])), vec!["Blade of the Survivor"]);
+        assert_eq!(index.resolve(&labels(&["Blade of the Survivor", "КОМПЛЕКТ"])), vec!["Blade of the Survivor", "Hair of the Survivor"]);
     }
 }

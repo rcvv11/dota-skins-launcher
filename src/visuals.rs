@@ -60,6 +60,10 @@ pub struct Modifier {
     /// A particle's `"spawn_in_loadout_only"`: 1 the menu's (loadout) models only, 2 the
     /// game only (Razor's arcana: its `_game` effects next to the loadout ones).
     pub loadout: Option<u32>,
+    /// A `particle_control_point` modifier's control point and value ("100 0 0": Manifold
+    /// Paradox's third style is its blades' CP 26 at 100)
+    pub control_point: Option<u32>,
+    pub cp_position: Option<String>,
 }
 
 /// Items of the preset that belong to no hero (map items, emblem excluded):
@@ -341,8 +345,20 @@ impl<'a> Table<'a> {
                 *b = b' ';
             }
         }
-        // the chosen style's material group: "styles" > "<n>" > "skin", or a
-        // style-bound model_skin modifier; else the visuals' own "skin"
+        // the chosen style's material group: a style-bound model_skin modifier (what the
+        // game puts on the hero: Monkey King's arcana's third style is the body's "3", its
+        // "styles" > "2" > "skin" says "2"), else "styles" > "<n>" > "skin"; else the
+        // visuals' own "skin"
+        for (_, o, c) in children(text, (v_open, v_close)) {
+            let body = &text[o..=c];
+            if scalar(body, b"type").as_deref() == Some("model_skin")
+                && scalar(body, b"style").and_then(|v| v.trim().parse::<u32>().ok()) == Some(item.style)
+            {
+                if let Some(skin) = scalar(body, b"skin").and_then(|v| v.trim().parse().ok()) {
+                    return Some(skin);
+                }
+            }
+        }
         if let Some((_, s_open, s_close)) = children(text, (v_open, v_close))
             .into_iter()
             .find(|(k, ..)| k.eq_ignore_ascii_case("styles"))
@@ -352,16 +368,6 @@ impl<'a> Table<'a> {
                 .find(|(k, ..)| k.trim() == item.style.to_string())
             {
                 if let Some(skin) = scalar(&text[o..=c], b"skin").and_then(|v| v.trim().parse().ok()) {
-                    return Some(skin);
-                }
-            }
-        }
-        for (_, o, c) in children(text, (v_open, v_close)) {
-            let body = &text[o..=c];
-            if scalar(body, b"type").as_deref() == Some("model_skin")
-                && scalar(body, b"style").and_then(|v| v.trim().parse::<u32>().ok()) == Some(item.style)
-            {
-                if let Some(skin) = scalar(body, b"skin").and_then(|v| v.trim().parse().ok()) {
                     return Some(skin);
                 }
             }
@@ -512,6 +518,8 @@ impl<'a> Table<'a> {
                         style: scalar(body, b"style").and_then(|v| v.trim().parse().ok()),
                         level: scalar(body, b"level").and_then(|v| v.trim().parse().ok()),
                         loadout: scalar(body, b"spawn_in_loadout_only").and_then(|v| v.trim().parse().ok()),
+                        control_point: scalar(body, b"control_point_number").and_then(|v| v.trim().parse().ok()),
+                        cp_position: scalar(body, b"cp_position"),
                     }
                 })
                 .collect()

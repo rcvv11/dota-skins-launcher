@@ -1788,6 +1788,15 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
             nativeStatus.visible = true;
             nativeStatus.SetAttributeString("dsl_hidden", "");
           }
+          if (!pickable && DSLInPreset(row)) {
+            // your own item in the preset: its style switch picks any style into the preset,
+            // one you have not unlocked too (watched on the fast tick)
+            DSLEnableStyles(box);
+            if (box.GetAttributeString("dsl_ownstyle", "") !== "1") {
+              box.SetAttributeString("dsl_ownstyle", "1");
+              ownStyleItems.push({ box: box, row: row });
+            }
+          }
           if (!pickable) {
             // Dota's status on an owned card («SELECTED» on the account's equipped item):
             // the preset's item is the selected one, the account's other items «OWNED»
@@ -2488,7 +2497,83 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
   };
   // hover over a card (like Dota's .Container:hover): the button instead of the status line
   var hoverItems = [];
+  // your own items' cards in the preset (no button of ours on them): their style switch
+  var ownStyleItems = [];
+  function ownStyleTick() {
+    var keep = [];
+    for (var i = 0; i < ownStyleItems.length; i++) {
+      var it = ownStyleItems[i];
+      if (!it.box.IsValid() || !it.row || !it.row.IsValid()) continue;
+      keep.push(it);
+      // a card Dota gave another item: its style switch seen anew
+      var nameLab = it.row.FindChildTraverse("EconItemName");
+      var shown = nameLab && nameLab.text ? nameLab.text : "";
+      if (it.box.GetAttributeString("dsl_name", "") !== shown) {
+        it.box.SetAttributeString("dsl_name", shown);
+        it.box.SetAttributeInt("dsl_style", -2);
+      }
+      if (DSLInPreset(it.row)) DSLWatchStyle(it.row, it.box);
+      else it.box.SetAttributeString("dsl_ownstyle", "");
+    }
+    ownStyleItems = keep.filter(function (it) { return it.box.GetAttributeString("dsl_ownstyle", "") === "1"; });
+  }
+  // the hero page's style dots of its set («Комплект Great Sage's Reckoning»): a press picks
+  // the set in that style into the preset (Dota's own asks the item server, for a style you
+  // have unlocked only), and the dots show the preset's style
+  var setStyleTicks = 0;
+  function setStylesTick() {
+    if (++setStyleTicks % 2) return;
+    var root = $.GetContextPanel();
+    while (root.GetParent()) root = root.GetParent();
+    var pages = root.FindChildrenWithClassTraverse("DashboardPage");
+    for (var i = 0; i < pages.length; i++) {
+      var hp = pages[i];
+      if (hp.paneltype !== "DOTAHeroPageNewV2" || !hp.visible) continue;
+      var box = hp.FindChildTraverse("EquippedSetDetailsContainer");
+      var sel = box ? box.FindChildTraverse("StyleSelector1") : null;
+      if (!sel || !sel.visible) continue;
+      // the set's name: the box's first label that is not «СТИЛЬ:» / «ВЫБРАНО»
+      var title = "", stack = [box];
+      while (stack.length && !title) {
+        var p = stack.pop();
+        if (p.paneltype === "Label" && p.text && p.text.length > 3 && !/:\s*$/.test(p.text) && p.id !== "StyleLabel") {
+          var up = p, inStyles = false;
+          for (var u = 0; up && u < 4; u++, up = up.GetParent()) if (up.id === "StylesPanel") inStyles = true;
+          if (!inStyles && p.text !== DSLTxt.selected) title = p.text;
+        }
+        for (var c = p.GetChildCount() - 1; c >= 0; c--) stack.push(p.GetChild(c));
+      }
+      if (!title) continue;
+      var bare = title.replace(/^(Комплект|Набор)\s+/i, "").replace(/\s+(Bundle|Set)$/i, "");
+      var radios = [];
+      for (var r = 0; r < sel.GetChildCount(); r++) if (sel.GetChild(r).paneltype === "RadioButton") radios.push(sel.GetChild(r));
+      var hero = DSLPageHero(sel);
+      radios.forEach(function (rb, n) {
+        if (!rb.enabled) rb.enabled = true;
+        if (rb.GetAttributeString("dsl_set", "") === title) return;
+        rb.SetAttributeString("dsl_set", title);
+        rb.SetPanelEvent("onactivate", function () {
+          var labels = [(n + 1) + " / " + radios.length, title, bare, DSLTxt.setType || "КОМПЛЕКТ"];
+          if (hero) labels.push("@hero=" + hero);
+          rb.checked = true;
+          sel.SetAttributeString("dsl_style_picked", "" + Date.now());
+          sel.SetAttributeInt("dsl_style_want", n);
+          $.Msg("DSL_PICK 0|" + labels.join("	"));
+          $.Msg("DSL_LOG set style " + (n + 1) + " of " + radios.length + " picked for " + bare);
+        });
+      });
+      // the style just pressed (until the preset has it: the page's rebuild puts its dots on
+      // the first style again), then the preset's style of the set's item of its name (none
+      // known: Dota's own dots)
+      var want = presetNames[bare.toLowerCase()] ? presetStyles[bare.toLowerCase()] : -1;
+      var picked = +sel.GetAttributeString("dsl_style_picked", "0");
+      if (Date.now() - picked < 5000) want = sel.GetAttributeInt("dsl_style_want", want);
+      if (want >= 0 && want < radios.length && !radios[want].checked) radios[want].checked = true;
+    }
+  }
   function hoverTick() {
+    ownStyleTick();
+    setStylesTick();
     var alive = [];
     for (var i = 0; i < hoverItems.length; i++) {
       var it = hoverItems[i];
@@ -2753,10 +2838,10 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
       var redrawn = function () { if (typeof DSLSlotRedrawn === "function") DSLSlotRedrawn(); };
       // «REVERT» redraws the open slot's tiles too
       if (tryOn) redrawn();
-      $.Schedule(tryOn ? 0.08 : 0, function () { $.DispatchEvent("DOTALoadoutChanged"); redrawn(); });
-      // «REVERT» rebuilds the model asynchronously and may override the first refresh: repeat;
-      // after a set try-on Dota brings back the old model from its cache later: once more after 2 s
-      $.Schedule(0.18, function () { $.DispatchEvent("DOTALoadoutChanged"); redrawn(); });
+      // the loadout read on the next frame (the try-on reverted by then), and the scene
+      // below loaded anew right after it: the next frame too (tried in the game: arcana to
+      // another whip, with a card hovered too)
+      $.Schedule(0, function () { $.DispatchEvent("DOTALoadoutChanged"); redrawn(); });
       // (no read after 2 s for a set try-on's model Dota brought back from its cache: the
       // scene loaded anew below is made from the loadout; a read after it changed the hero
       // in place again)
@@ -2768,7 +2853,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
       var model = hp.FindChildTraverse("FocusedHeroSetPreview");
       var scene3d = model ? model.FindChildTraverse("Preview3DItems") : null;
       if (scene3d && typeof scene3d.ReloadScene === "function")
-        $.Schedule(0.25, function () { if (scene3d.IsValid()) { scene3d.ReloadScene(); redrawn(); } });
+        $.Schedule(0, function () { if (scene3d.IsValid()) { scene3d.ReloadScene(); redrawn(); } });
       $.Msg("DSL_LOG refresh: loadout changed (revert " + (revert ? (shown ? "shown" : "hidden") : "none") + ", controls " + (controls ? (controls.visible ? "shown" : "hidden") : "none") + ")");
       return;
     }
@@ -3031,9 +3116,9 @@ static void PersonaTick(int kind) {
         void* view = slot >= 0 ? ItemView(w.def, w.style) : nullptr;
         if (view) table->heroes[w.hero].push_back({slot, view, false});
         Log("[%c] Worn: hero %d %s item %d style %d (type %d, slot %d)", view ? '+' : '-', w.hero, w.slot.c_str(), w.def, w.style, type, slot);
-        // (the script's glows stay on a hero whose items' effects are ours)
-        if (view && dressedNpcs.insert(w.npc).second && !ownGlows.count(w.npc))
-            dressed += (dressed.empty() ? "" : ",") + JsString(w.npc) + ":1";
+        // (the script's glows stay on every one: the game makes none of the effects of the
+        // items it is given so, Monkey King's arcana's as Razor's)
+        if (view) dressedNpcs.insert(w.npc);
     }
     // the old table is left alone: another thread may be reading it (a few bytes per change)
     InterlockedExchangePointer((void* volatile*)&g_personaTable, table);
@@ -3042,6 +3127,10 @@ static void PersonaTick(int kind) {
     AcquireSRWLockExclusive(&g_personaLock);
     g_personaKeysJs = "{" + keys + "}";
     g_dressedJs = "{" + dressed + "}";
+    // a hero dressed for an item giving it another body (the arcanas of Razor, Phantom
+    // Assassin): its style is ours, as its effects (the game shows a style you have not
+    // unlocked as the first one: Manifold Paradox's third)
+    for (auto& n : ownGlows) dressedNpcs.erase(n);
     g_dressedNpcs = dressedNpcs;
     ReleaseSRWLockExclusive(&g_personaLock);
     std::string script = "DSLPersonas = {" + keys + "};"
@@ -4362,25 +4451,6 @@ static void ResolveMatGroups(const Section& text, const Section& rdata) {
 }
 
 // Main thread, every glow tick (a few times a second at most)
-// Whether a model (a hero's or one of its pieces) is of a hero the game dresses itself in
-// the menu (its arcana's skin, level and effects are the game's then)
-static bool DressedEntity(const uint8_t* ent, const uint8_t* node) {
-    static std::unordered_map<const void*, bool> npcs;  // (the interface thread's only)
-    if (g_unitNameOffset <= 0 || !ent || !node) return false;
-    const uint8_t* hero = ent;
-    if (!IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs)) {
-        const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-        hero = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : nullptr;
-        if (!hero || !IsA(hero, ".?AVC_DOTA_BaseNPC@@", npcs)) return false;
-    }
-    const char* unit = UnitNameOf(hero);
-    if (!unit || !*unit) return false;
-    AcquireSRWLockShared(&g_personaLock);
-    bool dressed = g_dressedNpcs.count(unit) > 0;
-    ReleaseSRWLockShared(&g_personaLock);
-    return dressed;
-}
-
 static void MatGroupTick() {
     if ((!g_GroupChanged && !g_MaskChanged) || !g_itemHostsReady || !g_entityList) return;
     static ULONGLONG last = 0;
@@ -4440,8 +4510,8 @@ static void MatGroupTick() {
             bool matWork = g != groups.end() || applied.count(key);
             bool maskWork = mk != masks.end() || am != appliedMasks.end();
             if (!matWork && !maskWork) continue;
-            // a hero the game dresses itself in the menu: its skins and arcana level are the game's
-            if (g_inMenu && DressedEntity(ent, node)) continue;
+            // (a hero the game dresses itself in the menu too: the game shows the items it is
+            // given so in their first style only, Monkey King's arcana's water style not)
             if (!g_inMenu && index < 0x4000) {
                 // a match: your hero and what it wears
                 const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);

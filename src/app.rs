@@ -2685,16 +2685,28 @@ fn present_rarities(catalog: &Catalog) -> Vec<String> {
 }
 
 /// Compares the installed Dota build with the one the catalog was refreshed for.
-/// Returns the new build id when Dota has been updated since. The first run just
+/// Returns the new build id when Dota has been updated since and its item table is
+/// not the one the catalog was made from (Steam's build changes with any update: the
+/// launcher asked for a catalog update with no item changed). The first run just
 /// records the current build.
 fn check_catalog_build(cfg: &mut Config) -> Option<String> {
     let build = config::dota_build_id(&cfg.dota_path)?;
-    if cfg.catalog_build.is_empty() {
+    if cfg.catalog_build.is_empty() || (cfg.catalog_build != build && same_item_table(&cfg.dota_path)) {
         cfg.catalog_build = build;
         let _ = config::save_config(cfg);
         return None;
     }
     (cfg.catalog_build != build).then_some(build)
+}
+
+/// Whether the game's item table is the one the catalog was made from (gencatalog keeps
+/// its copy in `cache\items_game.txt`), line endings aside.
+fn same_item_table(dota_exe: &str) -> bool {
+    let Some(dir) = crate::vpk::game_dir_from_exe(dota_exe) else { return false };
+    let Ok(Some(game)) = crate::vpk::read_file(&dir, crate::schema::SCHEMA_PATH) else { return false };
+    let Ok(made) = std::fs::read(config::app_dir().join("cache").join("items_game.txt")) else { return false };
+    let plain = |b: &[u8]| b.iter().copied().filter(|&c| c != b'\r').collect::<Vec<u8>>();
+    plain(&game) == plain(&made)
 }
 
 /// Tries every candidate location; if nothing exists, seeds the demo catalog
@@ -2732,4 +2744,5 @@ fn load_catalog_with_fallback() -> (PathBuf, Catalog, Option<String>) {
         }
     }
 }
+
 

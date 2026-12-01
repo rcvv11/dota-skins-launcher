@@ -234,7 +234,7 @@ fn warm(dota_exe: &str, cli: &Path, items: &[crate::visuals::HeroItem]) {
         let Ok(data) = crate::gamedata::load(&dir) else { return };
         let pak = dir.join("pak01_dir.vpk");
         let started = std::time::Instant::now();
-        let (_, glows) = crate::visuals::hero_overrides_and_glows(&data.index, items, &data.units, &data.npcs, &Default::default());
+        let (reqs, glows) = crate::visuals::hero_overrides_and_glows(&data.index, items, &data.units, &data.npcs, &Default::default());
         let mut pairs: Vec<(String, String)> = glows
             .iter()
             .filter_map(|g| data.units.get(&g.npc).map(|m| (g.particle.clone(), m.clone())))
@@ -255,9 +255,23 @@ fn warm(dota_exe: &str, cli: &Path, items: &[crate::visuals::HeroItem]) {
         for chunk in models.chunks(100) {
             crate::skins::material_groups_cached(cli, &pak, chunk);
         }
+        // how the swapped effects live (a pick checks that no effect ending by itself gets an
+        // endless one in its place: read with the CLI, children too, 1-3 s for a new item).
+        // In small chunks: a pick meanwhile waits for one chunk only
+        let mut effects: Vec<String> = reqs
+            .iter()
+            .filter(|r| r.src.ends_with(".vpcf_c") && r.dst.ends_with(".vpcf_c"))
+            .flat_map(|r| [r.src.trim_end_matches("_c").to_ascii_lowercase(), r.dst.trim_end_matches("_c").to_ascii_lowercase()])
+            .collect();
+        effects.sort();
+        effects.dedup();
+        for chunk in effects.chunks(60) {
+            crate::fxlife::lives(cli, &pak, chunk);
+        }
         crate::picks::trace(&format!(
-            "warm-up: {} glows and {} coloured models of {} items in {} ms",
+            "warm-up: {} glows, {} effect swaps and {} coloured models of {} items in {} ms",
             pairs.len(),
+            effects.len(),
             models.len(),
             items.len(),
             started.elapsed().as_millis()
@@ -636,3 +650,4 @@ mod tests {
         );
     }
 }
+

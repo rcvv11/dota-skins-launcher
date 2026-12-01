@@ -264,7 +264,7 @@ fn parse_glb(
         merge: Option<&HashMap<String, Mat4>>,
         posed: &HashMap<usize, Mat4>,
     ) {
-        let merged = merge.and_then(|m| node.name().and_then(|n| m.get(n)));
+        let merged = merge.and_then(|m| node.name().and_then(|n| hero_bone(m, n)));
         let w = match merged {
             Some(hero_world) => *hero_world,
             None => {
@@ -286,7 +286,7 @@ fn parse_glb(
     if let Some(bones) = export_bones {
         for node in doc.nodes() {
             if let Some(name) = node.name() {
-                bones.entry(name.to_string()).or_insert(worlds[node.index()]);
+                bones.entry(name.to_ascii_lowercase()).or_insert(worlds[node.index()]);
             }
         }
     }
@@ -299,6 +299,24 @@ fn parse_glb(
         visit(&node, &ctx, out, min, max);
     }
     Ok(())
+}
+
+/// The hero's bone an item's bone follows (keys lower case): by name, case aside, as the
+/// game merges them ("bicep_l" is the hero's "bicep_L"); the exporter's renamings too:
+/// a "_duplicate" suffix, and a bone named with its parents' path
+/// ("spine_0_spine_1_spine_3_clavicle_r" is "clavicle_r"): its longest tail that is one.
+/// Unmatched, the item's bone stayed in its export pose while the hero stood in his idle
+/// one: the piece came off him.
+fn hero_bone<'a>(bones: &'a HashMap<String, Mat4>, name: &str) -> Option<&'a Mat4> {
+    let lower = name.to_ascii_lowercase();
+    let lower = lower.strip_suffix("_duplicate").unwrap_or(&lower);
+    if let Some(m) = bones.get(lower) {
+        return Some(m);
+    }
+    lower
+        .char_indices()
+        .filter(|(_, c)| *c == '_')
+        .find_map(|(i, _)| bones.get(&lower[i + 1..]).filter(|_| lower[i + 1..].contains('_') || lower[i + 1..].len() > 3))
 }
 
 /// Local matrices of animated nodes at the first keyframe of the first animation
@@ -1045,5 +1063,27 @@ impl Preview {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn item_bones_find_the_heros_by_name_case_and_export_renamings_aside() {
+        let mut bones = std::collections::HashMap::new();
+        for (i, n) in ["root_0", "spine_1", "clavicle_r", "bicep_l"].iter().enumerate() {
+            let mut m = super::IDENTITY;
+            m[12] = i as f32;
+            bones.insert(n.to_string(), m);
+        }
+        let at = |n: &str| super::hero_bone(&bones, n).map(|m| m[12]);
+        assert_eq!(at("Root_0"), Some(0.0));
+        assert_eq!(at("bicep_L"), Some(3.0));
+        assert_eq!(at("Spine_1_duplicate"), Some(1.0));
+        assert_eq!(at("spine_0_spine_1"), Some(1.0));
+        assert_eq!(at("spine_0_spine_1_spine_3_clavicle_r"), Some(2.0));
+        // an item's own bone stays its own
+        assert_eq!(at("backSkirt_0"), None);
+        assert_eq!(at("belt_L_01"), None);
     }
 }
