@@ -9,6 +9,11 @@
 /native/*.dll
 /native/*.o
 
+# Local standalone regression checks
+/native/loadout_test.cpp
+/native/glow_lifetime_test.cpp
+/native/taunt_input_test.js
+
 # Third-party binaries (Source2Viewer-CLI), downloaded separately, see README
 /tools/
 

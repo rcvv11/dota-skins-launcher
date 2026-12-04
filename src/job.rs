@@ -211,26 +211,22 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                     glow_lines.push(line);
                 }
             }
-            // Taunts: their animation, played by changer.dll on your own hero (client-side).
-            if let Some(cli) = &plan.vrf_cli {
-                let pak = game_dir.join("pak01_dir.vpk");
-                let model_swaps: std::collections::HashMap<String, String> = reqs
-                    .iter()
-                    .filter(|r| r.dst.ends_with(".vmdl_c"))
-                    .map(|r| (r.dst.to_ascii_lowercase(), r.src.clone()))
-                    .collect();
-                glow_lines.extend(crate::taunts::config_lines(index, &plan.hero_items, npcs, units, &model_swaps, cli, &pak));
-            }
             // The picked items' icons in Dota's slot tiles.
             if plan.memory_swap {
                 glow_lines.extend(crate::slot_icons::config_lines(data, &plan.hero_items));
-                // the heroes' personas, and the preset's shown as worn on the hero page
-                let catalog = crate::catalog::Catalog::load(&crate::config::assets_dir()).unwrap_or_default();
-                glow_lines.extend(crate::slot_icons::persona_lines(data, &catalog, &plan.hero_items));
                 // a hero with an arcana on its body: dressed by the game itself in the menu
                 glow_lines.extend(crate::slot_icons::wear_lines(data, &plan.hero_items));
+                glow_lines.extend(crate::slot_icons::body_slot_lines(data, &plan.hero_items));
                 // the stance the preset's items give (an arcana's both swords in hand)
                 glow_lines.extend(crate::slot_icons::actmod_lines(data, &plan.hero_items));
+                // the items' styles: a match's wearables of your hero told them (changer.dll's
+                // StyleTick: the game then draws that style itself, its effects too)
+                glow_lines.extend(
+                    plan.hero_items
+                        .iter()
+                        .filter(|h| !crate::styles::of(&h.item.name).is_empty())
+                        .filter_map(|h| h.item.index.map(|def| format!("itemstyle|{def}|{}", h.item.style))),
+                );
                 // the items not merged into the hero's model (see changer.dll's g_noMerge)
                 glow_lines.extend(
                     plan.hero_items
@@ -304,6 +300,19 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
         }
 
         if plan.memory_swap {
+            for r in crate::visuals::account_overrides(index, &plan.hero_items, &data.units, npcs, &reqs) {
+                if let Some(heroes) = hero_of.get(&r.id).filter(|n| !n.is_empty()) {
+                    glow_lines.push(format!("accountswap|{}|{}|{}", heroes.join(","),
+                        r.dst.trim_end_matches("_c"), r.src.trim_end_matches("_c")));
+                }
+            }
+            glow_lines.extend(crate::taunts::definition_lines(data));
+            // Only explicit picks override the live inventory. The game's sequence
+            // lookup is sufficient when Source2Viewer is unavailable.
+            let model_swaps = reqs.iter().filter(|r| r.dst.ends_with(".vmdl_c"))
+                .map(|r| (r.dst.to_ascii_lowercase(), r.src.clone())).collect();
+            glow_lines.extend(crate::taunts::config_lines(index, &plan.hero_items, npcs, &data.units,
+                &model_swaps, plan.vrf_cli.as_deref(), &game_dir.join("pak01_dir.vpk")));
             // Prismatic gems: the item page's colours, the ones picked for the heroes.
             glow_lines.extend(crate::gems::lines(&index, &plan.gems, &plan.hero_items, &plan.owned, &data.units, npcs));
             // Items for empty slots: the slot's stand-in model is swapped for the item's.
@@ -324,6 +333,9 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 need_restart.clear();
             }
             let catalog = crate::catalog::Catalog::load(&crate::config::assets_dir()).unwrap_or_default();
+            // Switches also work with an empty preset, including after its last
+            // persona is removed. The definition table must always reach the DLL.
+            glow_lines.extend(crate::slot_icons::persona_lines(data, &catalog, &plan.hero_items));
             let layout = schema_layout(data, &catalog);
             if was_running && !plan.restart {
                 deferred_schema = Some((data, layout));

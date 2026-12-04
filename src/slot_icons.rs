@@ -93,7 +93,8 @@ pub fn persona_lines(data: &crate::gamedata::GameData, catalog: &crate::catalog:
         for hero in s.hero_names() {
             let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
             let Some(id) = data.hero_ids.get(&npc.to_ascii_lowercase()) else { continue };
-            lines.push(format!("personadef|{}|{id}|{def}|{}", key(hero), npc.to_ascii_lowercase()));
+            let classic = data.index.default_def(npc, "persona_selector").unwrap_or(0);
+            lines.push(format!("personadef|{}|{id}|{def}|{}|{classic}", key(hero), npc.to_ascii_lowercase()));
             if items.iter().any(|h| h.slot == "persona_selector" && h.item.index == Some(def)) {
                 lines.push(format!("persona|{id}"));
             }
@@ -114,10 +115,7 @@ pub fn wear_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<S
     let mut lines = Vec::new();
     let mut bodies: Vec<(&String, bool)> = Vec::new();
     for h in items.iter().filter(|h| h.item.index.is_some()) {
-        let entity_model = data
-            .index
-            .modifiers(&h.item)
-            .is_some_and(|mods| mods.iter().any(|m| m.kind == "entity_model"));
+        let entity_model = data.index.gives_body(&h.item);
         if h.slot != "hero_base" && !entity_model {
             continue;
         }
@@ -135,6 +133,42 @@ pub fn wear_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<S
             if let Some(def) = h.item.index {
                 lines.push(format!("wear|{id}|{npc}|{}|{def}|{}|{}", h.slot, h.item.style, u8::from(own_glows)));
             }
+        }
+    }
+    lines
+}
+
+/// The preset's slots whose items can give the hero another body (changer.dll), `bodyslot|<hero
+/// id>|<slot>|<slot's default item>|<item>,<item>,...`: one of those worn on the account, the
+/// hero page is given the slot's default item instead, and the preset's item goes over it as a
+/// file swap. Else the game dressed the hero in the account's item: Phantom Assassin kept
+/// Manifold Paradox's body and effects under the preset's Hell's Usher. Only a slot the preset
+/// has an item for (a slot it leaves alone keeps the account's item), and not when that item
+/// is a body item itself (the hero is dressed by `wear` lines then).
+pub fn body_slot_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<String> {
+    let gives_body = |slot: &str, item: &crate::visuals::ItemRef| slot == "hero_base" || data.index.gives_body(item);
+    let mut lines = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for h in items.iter().filter(|h| h.item.index.is_some() && !crate::catalog::is_persona_slot(&h.slot)) {
+        if gives_body(&h.slot, &h.item) {
+            continue;
+        }
+        for hero in &h.heroes {
+            let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
+            let npc = npc.to_ascii_lowercase();
+            if !seen.insert((npc.clone(), h.slot.clone())) {
+                continue;
+            }
+            let Some(id) = data.hero_ids.get(&npc) else { continue };
+            let Some(classic) = data.index.default_def(&npc, &h.slot) else { continue };
+            let defs: Vec<u32> = data.index.body_defs(&npc, &h.slot).into_iter()
+                .filter(|d| *d != classic)
+                .collect();
+            if defs.is_empty() {
+                continue;
+            }
+            let list: Vec<String> = defs.iter().map(u32::to_string).collect();
+            lines.push(format!("bodyslot|{id}|{}|{classic}|{}", h.slot, list.join(",")));
         }
     }
     lines
@@ -172,6 +206,97 @@ pub fn actmod_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, Skin};
+    use crate::gamedata::GameData;
+    use crate::visuals::{self, Table};
+
+    fn data() -> GameData {
+        let table = include_bytes!("testdata/loadout_items.txt");
+        let mut npcs = crate::schema::hero_npcs(table);
+        npcs.insert("lifestealer".into(), "npc_dota_hero_life_stealer".into());
+        GameData {
+            table, index: Table::new(table), npcs, units: Default::default(),
+            slot_texts: Default::default(), slot_order: Default::default(),
+            persona_order: Default::default(), persona_all: Default::default(),
+            hero_ids: [("phantom_assassin", 44), ("life_stealer", 54), ("tidehunter", 29), ("lich", 31), ("sven", 18), ("pugna", 45)]
+                .into_iter().map(|(npc, id)| (format!("npc_dota_hero_{npc}"), id)).collect(),
+        }
+    }
+
+    fn skin(hero: &str, slot: &str, def: u32) -> Skin {
+        Skin { id: def.to_string(), hero: hero.into(), slot: slot.into(), index: Some(def), ..Default::default() }
+    }
+
+    #[test]
+    fn all_five_new_automatons_have_switch_and_classic_definitions() {
+        let data = data();
+        let skins: Vec<_> = [("Lifestealer", 31136), ("Tidehunter", 31356), ("Lich", 36192), ("Sven", 36258), ("Pugna", 33977)]
+            .into_iter().map(|(hero, def)| skin(hero, "persona_selector", def)).collect();
+        let catalog = Catalog { skins, ..Default::default() };
+        for s in &catalog.skins {
+            let items = visuals::hero_items(&[s]);
+            let lines = persona_lines(&data, &catalog, &items);
+            let npc = &data.npcs[&crate::schema::norm(&s.hero)];
+            let id = data.hero_ids[npc];
+            let classic = data.index.default_def(npc, "persona_selector").unwrap();
+            assert!(lines.contains(&format!("personadef|{}|{id}|{}|{npc}|{classic}", key(&s.hero), s.index.unwrap())));
+            assert_eq!(lines.iter().filter(|l| l.starts_with("persona|")).collect::<Vec<_>>(), vec![&format!("persona|{id}")]);
+            assert!(!persona_lines(&data, &catalog, &[]).iter().any(|l| l.starts_with("persona|")));
+        }
+    }
+
+    #[test]
+    fn ordinary_pa_weapon_resets_owned_arcana_even_if_catalog_lacks_it() {
+        let data = data();
+        let weapon = skin("Phantom Assassin", "weapon", 8000);
+        let items = visuals::hero_items(&[&weapon]);
+        assert_eq!(body_slot_lines(&data, &items), vec!["bodyslot|44|weapon|140|7247"]);
+        assert!(wear_lines(&data, &items).is_empty());
+        assert!(body_slot_lines(&data, &[]).is_empty());
+        let arcana = skin("Phantom Assassin", "weapon", 7247);
+        let items = visuals::hero_items(&[&arcana]);
+        assert!(body_slot_lines(&data, &items).is_empty());
+        assert_eq!(wear_lines(&data, &items), vec!["wear|44|npc_dota_hero_phantom_assassin|weapon|7247|0|1"]);
+    }
+
+    #[test]
+    fn summoned_model_does_not_dress_hero_as_an_arcana() {
+        let data = data();
+        assert!(!data.index.gives_body(&visuals::ItemRef { index: Some(9000), ..Default::default() }));
+        assert!(data.index.body_defs("npc_dota_hero_lycan", "summon").is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires DOTA_GAME_DIR and DOTA_ASSETS_DIR for read-only checks against an installed game"]
+    fn installed_loadout_definitions_and_pa_models() {
+        let game = std::path::PathBuf::from(std::env::var_os("DOTA_GAME_DIR").expect("DOTA_GAME_DIR"));
+        let assets = std::path::PathBuf::from(std::env::var_os("DOTA_ASSETS_DIR").expect("DOTA_ASSETS_DIR"));
+        let data = crate::gamedata::load(&game).unwrap();
+        let catalog = Catalog::load(&assets).unwrap();
+        let lines = persona_lines(data, &catalog, &[]);
+        for (hero, id, def) in [("Lifestealer", 54, 31136), ("Tidehunter", 29, 31356), ("Lich", 31, 36192), ("Sven", 18, 36258), ("Pugna", 45, 33977)] {
+            let npc = &data.npcs[&crate::schema::norm(hero)];
+            let classic = data.index.default_def(npc, "persona_selector").unwrap();
+            assert!(lines.contains(&format!("personadef|{}|{id}|{def}|{npc}|{classic}", key(hero))));
+        }
+        let weapon = catalog.skins.iter().find(|s| s.name == "Hell's Usher").expect("Hell's Usher in catalog");
+        let mut items = visuals::hero_items(&[weapon]);
+        let uncached = visuals::account_overrides(&data.index, &items, &data.units, &data.npcs, &[]);
+        assert!(uncached.iter().any(|r| r.dst == "models/heroes/phantom_assassin/pa_arcana_weapons.vmdl_c"
+            && r.src == "models/items/phantom_assassin/hells_guide/hells_guide.vmdl_c"));
+        assert!(uncached.iter().any(|r| r.dst == "models/heroes/phantom_assassin/pa_arcana.vmdl_c"
+            && r.src == "models/heroes/phantom_assassin/phantom_assassin.vmdl_c"));
+        visuals::with_siblings(&mut items, &catalog, &[7247].into());
+        assert_eq!(body_slot_lines(data, &items), vec!["bodyslot|44|weapon|140|7247"]);
+        let (reqs, _) = visuals::hero_overrides_and_glows(&data.index, &items, &data.units, &data.npcs, &[7247].into());
+        let arcana = visuals::ItemRef { index: Some(7247), ..Default::default() };
+        for m in data.index.modifiers(&arcana).unwrap().iter().filter(|m| m.kind == "entity_model") {
+            let model = crate::extract::compiled_path(m.modifier.as_deref().unwrap());
+            assert!(reqs.iter().any(|r| r.dst == model && r.src == "models/heroes/phantom_assassin/phantom_assassin.vmdl_c"));
+        }
+    }
+
     #[test]
     fn keys_compare_like_the_script() {
         assert_eq!(super::key("Anti-Mage"), "ANTIMAGE");

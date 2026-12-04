@@ -1145,7 +1145,7 @@ impl LauncherApp {
         }
         let _ = std::fs::remove_file(config::app_dir().join("schema_loaded.txt"));
         if errors.is_empty() {
-            let mut msg = crate::tr!("Все изменения откатены, файлы игры в исходном виде", "Everything reverted, the game files are as Steam shipped them").to_string();
+            let mut msg = crate::tr!("Все изменения откачены, файлы игры в исходном виде", "Everything reverted, the game files are as Steam shipped them").to_string();
             if self.running() {
                 msg.push_str(crate::tr!(" – в запущенной Dota модели вернутся со следующей загрузки, всё остальное — после перезапуска",
                     " – in the running Dota models come back on their next load, the rest after a restart"));

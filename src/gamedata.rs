@@ -74,7 +74,10 @@ pub fn load(game_dir: &Path) -> Result<&'static GameData, String> {
 pub fn warm_up(dota_exe: String) {
     std::thread::spawn(move || {
         if let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) {
-            let _ = load(&dir);
+            // and the items with a prismatic gem socket (a pass over the whole table)
+            if let Ok(data) = load(&dir) {
+                let _ = data.index.gem_items();
+            }
         }
     });
 }

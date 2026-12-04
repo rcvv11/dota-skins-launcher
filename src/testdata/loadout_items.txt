@@ -1,0 +1,87 @@
+"items_game"
+{
+	"items"
+	{
+		"140"
+		{
+			"name" "Phantom Assassin's Weapon"
+			"prefab" "default_item"
+			"model_player" "models/heroes/phantom_assassin/phantom_assassin_weapon.vmdl"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+		}
+		"141"
+		{
+			"name" "Phantom Assassin's Head"
+			"prefab" "default_item"
+			"item_slot" "head"
+			"model_player" "models/heroes/phantom_assassin/phantom_assassin_helmet.vmdl"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+		}
+		"7247"
+		{
+			"name" "Manifold Paradox"
+			"model_player" "models/heroes/phantom_assassin/pa_arcana_weapons.vmdl"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+			"visuals"
+			{
+				"asset_modifier" { "type" "entity_model" "asset" "npc_dota_hero_phantom_assassin" "modifier" "models/heroes/phantom_assassin/pa_arcana.vmdl" "style" "0" }
+				"asset_modifier" { "type" "entity_model" "asset" "npc_dota_hero_phantom_assassin" "modifier" "models/heroes/phantom_assassin/pa_arcana_alt.vmdl" "style" "2" }
+				"asset_modifier" { "type" "model" "asset" "models/heroes/phantom_assassin/phantom_assassin_helmet.vmdl" "modifier" "models/heroes/phantom_assassin/pa_arcana_helmet.vmdl" }
+				"asset_modifier" { "type" "particle_create" "modifier" "particles/econ/pa/arcana.vpcf" }
+			}
+		}
+		"8000"
+		{
+			"name" "Hell's Usher"
+			"model_player" "models/items/phantom_assassin/hells_guide/hells_guide.vmdl"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+		}
+		"8001"
+		{
+			"name" "Picked Helmet"
+			"item_slot" "head"
+			"model_player" "models/items/phantom_assassin/picked/helmet.vmdl"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+		}
+		"8002"
+		{
+			"name" "Picked Costume"
+			"item_slot" "costume"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+			"visuals" { "asset_modifier" { "type" "entity_model" "asset" "npc_dota_hero_phantom_assassin" "modifier" "models/items/phantom_assassin/picked/body.vmdl" } }
+		}
+		"9000"
+		{
+			"name" "Summon"
+			"item_slot" "summon"
+			"used_by_heroes" { "npc_dota_hero_lycan" "1" }
+			"visuals" { "asset_modifier" { "type" "entity_model" "asset" "npc_dota_lycan_wolf1" "modifier" "models/items/lycan/wolf.vmdl" } }
+		}
+		"831" { "name" "Lifestealer's Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_life_stealer" "1" } }
+		"832" { "name" "Tidehunter's Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_tidehunter" "1" } }
+		"848" { "name" "Lich's Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_lich" "1" } }
+		"851" { "name" "Sven's Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_sven" "1" } }
+		"852" { "name" "Pugna's Persona" "prefab" "default_item" "item_slot" "persona_selector" "used_by_heroes" { "npc_dota_hero_pugna" "1" } }
+		"10001"
+		{
+			"name" "Owned Taunt"
+			"prefab" "taunt"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+			"visuals" { "asset_modifier" { "type" "activity" "asset" "ACT_DOTA_TAUNT" "modifier" "owned_taunt" } }
+		}
+		"10002"
+		{
+			"name" "Preset Taunt"
+			"item_slot" "taunt"
+			"used_by_heroes" { "npc_dota_hero_phantom_assassin" "1" }
+			"visuals" { "asset_modifier" { "type" "activity" "asset" "ACT_DOTA_TAUNT" "modifier" "preset_taunt" } }
+		}
+		"10003"
+		{
+			"name" "Persona Taunt"
+			"item_slot" "taunt_persona_1"
+			"used_by_heroes" { "npc_dota_hero_life_stealer" "1" }
+			"visuals" { "asset_modifier" { "type" "activity" "asset" "ACT_DOTA_TAUNT" "modifier" "persona_taunt" } }
+		}
+	}
+}

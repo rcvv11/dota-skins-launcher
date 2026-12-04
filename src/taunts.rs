@@ -1,7 +1,7 @@
 //! Taunts. A taunt item is only an activity modifier (`ACT_DOTA_TAUNT` +
 //! `loser`); the game server plays it when the inventory has the taunt, so
 //! nothing is swapped in files. changer.dll plays it on your own hero instead,
-//! in your client only (F8 in a match): it needs the activity and the modifier,
+//! in your client only (Dota's taunt key): it needs the activity and the modifier,
 //! and as a fallback the sequence's index in the hero model (its `ASEQ` block,
 //! read with Source2Viewer-CLI). Written to the swap table as
 //! `taunt|npc_dota_hero_x|sequence#index;…@modifier@ACTIVITY`.
@@ -14,42 +14,72 @@ use crate::visuals::{HeroItem, Table};
 /// A sequence of a model: name, index in the model, activity entries (activity, modifiers).
 type Sequences = Vec<(String, usize, Vec<String>)>;
 
-/// `taunt|…` lines for the preset's taunts.
+/// All taunt definitions plus hero IDs. The DLL reads the equipped definition
+/// from the running game's inventory on each press, even when .soc is missing.
+pub fn definition_lines(data: &crate::gamedata::GameData) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut heroes = std::collections::BTreeSet::new();
+    for (npc, item) in data.index.taunt_definitions() {
+        let Some((activity, modifier)) = taunt_activity(&data.index.modifiers(item).unwrap_or_default()) else { continue };
+        let Some(def) = item.index else { continue };
+        let Some(id) = data.hero_ids.get(npc) else { continue };
+        lines.push(format!("tauntdef|{def}|-#-1@{modifier}@{activity}"));
+        if heroes.insert(npc) {
+            lines.push(format!("taunthero|{npc}|{id}"));
+        }
+    }
+    lines
+}
+
+/// A preset taunt takes precedence over the account's equipped taunt for that hero.
+fn chosen_taunts(
+    items: &[HeroItem],
+    npcs: &HashMap<String, String>,
+) -> std::collections::BTreeMap<String, crate::visuals::ItemRef> {
+    let mut chosen = std::collections::BTreeMap::new();
+    for h in items.iter().filter(|h| matches!(h.slot.as_str(), "taunt" | "taunt_persona_1")) {
+        for hero in &h.heroes {
+            if let Some(npc) = npcs.get(&crate::schema::norm(hero)) {
+                chosen.insert(npc.clone(), h.item.clone());
+            }
+        }
+    }
+    chosen
+}
+
+/// Explicit preset overrides. Account taunts are looked up live by the DLL using
+/// `definition_lines`, so a missing or stale .soc cache cannot hide or replace them.
 pub fn config_lines(
     table: &Table,
     items: &[HeroItem],
     npcs: &HashMap<String, String>,
     units: &HashMap<String, String>,
     swaps: &HashMap<String, String>,
-    cli: &Path,
+    cli: Option<&Path>,
     pak: &Path,
 ) -> Vec<String> {
-    // (npc, model, activity, modifier) of every taunt in the preset
+    // (npc, model, activity, modifier) of every available taunt
     let mut wanted: Vec<(String, String, String, String)> = Vec::new();
-    for h in items.iter().filter(|h| h.slot.eq_ignore_ascii_case("taunt")) {
-        let Some((activity, modifier)) = taunt_activity(&table.modifiers(&h.item).unwrap_or_default()) else {
+    for (npc, item) in chosen_taunts(items, npcs) {
+        let Some((activity, modifier)) = taunt_activity(&table.modifiers(&item).unwrap_or_default()) else {
             continue;
         };
-        for hero in &h.heroes {
-            let Some(npc) = npcs.get(&crate::schema::norm(hero)) else { continue };
-            let Some(model) = units.get(npc) else { continue };
-            // an arcana swapping the hero model: its sequences are the ones in memory
-            let compiled = crate::extract::compiled_path(model).to_ascii_lowercase();
-            let model = swaps.get(&compiled).map(|s| s.trim_end_matches("_c").to_string()).unwrap_or_else(|| model.clone());
-            wanted.push((npc.clone(), model, activity.clone(), modifier.clone()));
-        }
+        let Some(model) = units.get(&npc) else { continue };
+        // an arcana swapping the hero model: its sequences are the ones in memory
+        let compiled = crate::extract::compiled_path(model).to_ascii_lowercase();
+        let model = swaps.get(&compiled).map(|s| s.trim_end_matches("_c").to_string()).unwrap_or_else(|| model.clone());
+        wanted.push((npc, model, activity, modifier));
     }
     if wanted.is_empty() {
         return Vec::new();
     }
     let models: Vec<String> = wanted.iter().map(|w| w.1.clone()).collect();
-    let sequences = sequences_cached(cli, pak, &models);
+    let sequences = cli.map(|cli| sequences_cached(cli, pak, &models)).unwrap_or_default();
     let mut lines = Vec::new();
     for (npc, model, activity, modifier) in wanted {
-        let Some(seqs) = sequences.get(&model.to_ascii_lowercase()) else { continue };
         // the DLL asks the game for the sequence of activity + modifier; the
         // index is the fallback (and none found here still leaves the game's choice)
-        let names = pick(seqs, &activity, &modifier);
+        let names = sequences.get(&model.to_ascii_lowercase()).map(|seqs| pick(seqs, &activity, &modifier)).unwrap_or_default();
         let names = if names.is_empty() { "-#-1".to_string() } else { names.join(";") };
         lines.push(format!("taunt|{npc}|{names}@{modifier}@{activity}"));
     }
@@ -251,6 +281,56 @@ mod tests {
             Some(("ACT_DOTA_TAUNT".into(), "t".into()))
         );
         assert_eq!(taunt_activity(&[act("ACT_DOTA_RUN", "r")]), None);
+    }
+
+    #[test]
+    fn runtime_definitions_do_not_require_a_preset_or_inventory_cache() {
+        let table = include_bytes!("testdata/loadout_items.txt");
+        let data = crate::gamedata::GameData {
+            table, index: Table::new(table), npcs: Default::default(), units: Default::default(),
+            slot_texts: Default::default(), slot_order: Default::default(), persona_order: Default::default(), persona_all: Default::default(),
+            hero_ids: [("npc_dota_hero_phantom_assassin".into(), 44), ("npc_dota_hero_life_stealer".into(), 54)].into(),
+        };
+        let lines = definition_lines(&data);
+        assert!(lines.contains(&"tauntdef|10001|-#-1@owned_taunt@ACT_DOTA_TAUNT".into()));
+        assert!(lines.contains(&"tauntdef|10002|-#-1@preset_taunt@ACT_DOTA_TAUNT".into()));
+        assert!(lines.contains(&"tauntdef|10003|-#-1@persona_taunt@ACT_DOTA_TAUNT".into()));
+        assert_eq!(lines.iter().filter(|l| *l == "taunthero|npc_dota_hero_phantom_assassin|44").count(), 1);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("tauntdef|")).count(), 3);
+        assert!(config_lines(&data.index, &[], &data.npcs, &data.units, &HashMap::new(), None, Path::new("unused")).is_empty());
+    }
+
+    #[test]
+    fn preset_taunt_is_an_explicit_override_without_sequence_exporter() {
+        let table = Table::new(include_bytes!("testdata/loadout_items.txt"));
+        let npcs = [("phantomassassin".into(), "npc_dota_hero_phantom_assassin".into())].into();
+        let selected = HeroItem {
+            item: crate::visuals::ItemRef { index: Some(10002), ..Default::default() },
+            heroes: vec!["Phantom Assassin".into()], slot: "taunt".into(), model: None, siblings: vec![],
+        };
+        let chosen = chosen_taunts(&[selected.clone()], &npcs);
+        assert_eq!(chosen["npc_dota_hero_phantom_assassin"].index, Some(10002));
+        assert_eq!(chosen.len(), 1);
+        let units = [("npc_dota_hero_phantom_assassin".into(), "models/heroes/phantom_assassin/phantom_assassin.vmdl".into())].into();
+        assert_eq!(config_lines(&table, &[selected], &npcs, &units, &HashMap::new(), None, Path::new("unused")),
+            vec!["taunt|npc_dota_hero_phantom_assassin|-#-1@preset_taunt@ACT_DOTA_TAUNT"]);
+    }
+
+    #[test]
+    #[ignore = "requires DOTA_GAME_DIR for a read-only check of installed taunt definitions"]
+    fn installed_phantom_lancer_taunt_definitions_without_inventory_cache() {
+        let game = std::path::PathBuf::from(std::env::var_os("DOTA_GAME_DIR").expect("DOTA_GAME_DIR"));
+        let data = crate::gamedata::load(&game).unwrap();
+        let lines = definition_lines(data);
+        assert!(lines.contains(&"taunthero|npc_dota_hero_phantom_lancer|12".into()));
+        let lancer: Vec<_> = data.index.taunt_definitions().iter().filter(|(npc, _)| npc == "npc_dota_hero_phantom_lancer").collect();
+        assert!(!lancer.is_empty(), "installed schema must contain PL taunts");
+        for (_, item) in &lancer {
+            let (activity, modifier) = taunt_activity(&data.index.modifiers(item).unwrap()).unwrap();
+            let def = item.index.unwrap();
+            assert!(lines.contains(&format!("tauntdef|{def}|-#-1@{modifier}@{activity}")));
+            println!("PL definition {def}: {} ({modifier})", item.name);
+        }
     }
 
     #[test]

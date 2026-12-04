@@ -156,6 +156,9 @@ pub struct Table<'a> {
     couriers: HashMap<(String, String), String>,
     /// `npc_dota_hero_*` (lowercase) -> the items it uses: definition index and block.
     hero_items: HashMap<String, Vec<(u32, (usize, usize))>>,
+    /// `gem_items`, worked out once (a pass over the whole table: ~0.1 s every pick)
+    gem_items: std::sync::OnceLock<Vec<String>>,
+    taunt_defs: std::sync::OnceLock<Vec<(String, ItemRef)>>,
 }
 
 impl<'a> Table<'a> {
@@ -169,7 +172,15 @@ impl<'a> Table<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let mut table = Self { text, items, defaults: HashMap::new(), couriers: HashMap::new(), hero_items: HashMap::new() };
+        let mut table = Self {
+            text,
+            items,
+            defaults: HashMap::new(),
+            couriers: HashMap::new(),
+            hero_items: HashMap::new(),
+            gem_items: std::sync::OnceLock::new(),
+            taunt_defs: std::sync::OnceLock::new(),
+        };
         let mut defaults = HashMap::new();
         let mut hero_items: HashMap<String, Vec<(u32, (usize, usize))>> = HashMap::new();
         for (key, &(open, close)) in &table.items {
@@ -226,6 +237,10 @@ impl<'a> Table<'a> {
     /// bodies (`hero_base` with an `entity_model`) of their heroes: a gem colours its
     /// hero, so their item pages offer one. Sorted, once each.
     pub fn gem_items(&self) -> Vec<String> {
+        self.gem_items.get_or_init(|| self.find_gem_items()).clone()
+    }
+
+    fn find_gem_items(&self) -> Vec<String> {
         let text = self.text;
         let mut names = Vec::new();
         let mut heroes = std::collections::HashSet::new();
@@ -252,6 +267,12 @@ impl<'a> Table<'a> {
         names
     }
 
+    /// The definition index of the hero's `default_item` for `slot` (the key before its block).
+    pub fn default_def(&self, npc: &str, slot: &str) -> Option<u32> {
+        let (open, _) = self.default_item(npc, slot)?;
+        key_before(self.text, open)?.trim().parse().ok()
+    }
+
     /// The hero's `default_item` block for `slot` (first one in the table).
     fn default_item(&self, npc: &str, slot: &str) -> Option<(usize, usize)> {
         self.defaults.get(&(npc.to_ascii_lowercase(), slot.to_string())).copied()
@@ -262,6 +283,11 @@ impl<'a> Table<'a> {
     pub fn image_inventory(&self, item: &ItemRef) -> Option<String> {
         let (open, close) = self.find(item)?;
         scalar(&self.text[open..=close], b"image_inventory").filter(|s| !s.trim().is_empty())
+    }
+
+    fn player_model(&self, item: &ItemRef) -> Option<String> {
+        let (open, close) = self.find(item)?;
+        scalar(&self.text[open..=close], b"model_player").filter(|p| p.ends_with(".vmdl"))
     }
 
     /// The item's icon in its chosen style: the style's alternate icon (`visuals` >
@@ -382,6 +408,53 @@ impl<'a> Table<'a> {
             (scalar(body, b"type").as_deref() == Some("model_skin") && scalar(body, b"style").is_none())
                 .then(|| scalar(body, b"skin").and_then(|v| v.trim().parse().ok()))
                 .flatten()
+        })
+    }
+
+    /// Whether the item gives the hero another body in any of its styles (an
+    /// `entity_model` modifier: Phantom Assassin's Manifold Paradox, Razor's Tormentor).
+    pub fn gives_body(&self, item: &ItemRef) -> bool {
+        self.find(item).is_some_and(|block| {
+            let Some(npc) = crate::schema::hero_of(&self.text[block.0..=block.1]) else { return false };
+            self.modifiers_in(block).iter().any(|m| {
+                matches!(m.kind.as_str(), "entity_model" | "entity_clientside_model")
+                    && m.asset.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&npc))
+                    && m.modifier.as_deref().is_some_and(|p| p.ends_with(".vmdl"))
+            })
+        })
+    }
+
+    /// Body-changing definitions in this slot, including items missing from an older catalog.
+    /// Summoned units' entity models do not change the hero's body.
+    pub fn body_defs(&self, npc: &str, slot: &str) -> Vec<u32> {
+        self.hero_items.get(&npc.to_ascii_lowercase()).into_iter().flatten()
+            .filter(|(_, (open, close))| {
+                crate::schema::slot_of(&self.text[*open..=*close]).as_deref().unwrap_or("weapon") == slot
+            })
+            .filter_map(|(def, _)| {
+                (slot == "hero_base" || self.gives_body(&ItemRef { index: Some(*def), ..Default::default() })).then_some(*def)
+            })
+            .collect()
+    }
+
+    /// Definition metadata for runtime inventory lookup; does not depend on the .soc cache.
+    pub fn taunt_definitions(&self) -> &[(String, ItemRef)] {
+        self.taunt_defs.get_or_init(|| {
+            let mut defs: Vec<u32> = self.items.keys().filter_map(|key| key.parse().ok()).collect();
+            defs.sort_unstable();
+            defs.into_iter().filter_map(|def| {
+                let item = ItemRef { index: Some(def), ..Default::default() };
+                let (open, close) = self.find(&item)?;
+                let block = &self.text[open..=close];
+                // Most real taunts inherit their slot from the "taunt" prefab
+                // (PL's Pole Position has no item_slot in its own block).
+                let slot = crate::schema::slot_of(block).or_else(|| {
+                    scalar(block, b"prefab")?.split_whitespace().any(|p| p == "taunt").then(|| "taunt".into())
+                })?;
+                if slot != "taunt" && slot != "taunt_persona_1" { return None; }
+                let npc = crate::schema::hero_of(block)?;
+                Some((npc, ItemRef { name: scalar(block, b"name").unwrap_or_default(), ..item }))
+            }).collect()
         })
     }
 
@@ -846,6 +919,7 @@ pub fn hero_overrides_and_glows(
             }
         }
     }
+    sibling_reqs.extend(body_model_restores(table, items, units, npcs, &reqs, &keep));
     let variants = variant_overrides(table, items, npcs, &reqs, owned);
     reqs.extend(variants);
     for r in sibling_reqs {
@@ -891,6 +965,110 @@ fn sibling_overrides(
             }
         }
     }
+    out
+}
+
+/// An owned arcana can still supply its body and refitted pieces even when the
+/// preset picks an ordinary weapon. Replace those models with the preset's look
+/// (or the original model when that slot is untouched), in every arcana style.
+fn body_model_restores(
+    table: &Table,
+    items: &[HeroItem],
+    units: &HashMap<String, String>,
+    npcs: &HashMap<String, String>,
+    reqs: &[Req],
+    keep: &std::collections::HashSet<String>,
+) -> Vec<Req> {
+    let mut desired = HashMap::new();
+    for h in items {
+        for hero in &h.heroes {
+            let Some(npc) = npcs.get(&crate::schema::norm(hero)) else { continue };
+            let Some((open, close)) = table.default_item(npc, &h.slot) else { continue };
+            if let (Some(base), Some(model)) = (scalar(&table.text[open..=close], b"model_player"), &h.model) {
+                desired.insert(compiled_path(&base), compiled_path(model));
+            }
+        }
+    }
+    // Explicit body/refit modifiers take precedence over a slot's model.
+    desired.extend(reqs.iter().filter(|r| r.dst.ends_with(".vmdl_c")).map(|r| (r.dst.clone(), r.src.clone())));
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for h in items {
+        for sib in h.siblings.iter().filter(|s| table.gives_body(s)) {
+            let Some(block) = table.find(sib) else { continue };
+            for m in table.modifiers_in(block) {
+                let (Some(asset), Some(model)) = (m.asset.as_deref(), m.modifier.as_deref()) else { continue };
+                if !model.ends_with(".vmdl") { continue; }
+                let base = match m.kind.as_str() {
+                    "entity_model" | "entity_clientside_model" if h.heroes.iter().any(|hero| {
+                        npcs.get(&crate::schema::norm(hero)).is_some_and(|npc| npc.eq_ignore_ascii_case(asset))
+                    }) => units.get(asset).map(String::as_str),
+                    "model" | "hero_model_change" if asset.ends_with(".vmdl") => Some(asset),
+                    _ => None,
+                };
+                let Some(base) = base else { continue };
+                let base = compiled_path(base);
+                let src = desired.get(&base).cloned().unwrap_or(base);
+                let dst = compiled_path(model);
+                if src != dst && !keep.contains(&dst) && seen.insert(dst.clone()) {
+                    out.push(Req { id: h.item.name.clone(), src, dst });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// In-match fallbacks for body-changing items the account may have equipped.
+/// Unlike the ordinary owned-item overrides, these must not depend on .soc:
+/// Dota can keep wearing Manifold Paradox even when that cache is empty.
+pub fn account_overrides(
+    table: &Table,
+    items: &[HeroItem],
+    units: &HashMap<String, String>,
+    npcs: &HashMap<String, String>,
+    reqs: &[Req],
+) -> Vec<Req> {
+    let keep: std::collections::HashSet<String> = reqs.iter().map(|r| r.src.clone()).collect();
+    let mut candidates = items.to_vec();
+    let mut out = Vec::new();
+    for h in &mut candidates {
+        h.siblings.clear();
+        if crate::catalog::is_body_slot(&h.slot) || crate::catalog::is_persona_slot(&h.slot) || table.gives_body(&h.item) {
+            continue;
+        }
+        let mut defs = std::collections::BTreeSet::new();
+        for hero in &h.heroes {
+            if let Some(npc) = npcs.get(&crate::schema::norm(hero)) {
+                defs.extend(table.body_defs(npc, &h.slot));
+            }
+        }
+        h.siblings = defs.into_iter().filter(|d| Some(*d) != h.item.index)
+            .map(|def| ItemRef { index: Some(def), ..Default::default() }).collect();
+        // Resolve styles and model refits exactly as the main override plan did.
+        let base = h.model.clone();
+        let defaults: std::collections::HashSet<String> = h.heroes.iter().filter_map(|hero| {
+            let npc = npcs.get(&crate::schema::norm(hero))?;
+            let (open, close) = table.default_item(npc, &h.slot)?;
+            Some(compiled_path(&scalar(&table.text[open..=close], b"model_player")?))
+        }).collect();
+        h.model = reqs.iter().find(|r| r.id == h.item.name && defaults.contains(&r.dst))
+            .map(|r| r.src.trim_end_matches("_c").to_string())
+            .or_else(|| table.style_model(&h.item)).or(base);
+        if let Some(model) = &h.model {
+            let src = compiled_path(model);
+            for sibling in &h.siblings {
+                if let Some(arcana) = table.player_model(sibling) {
+                    let dst = compiled_path(&arcana);
+                    if src != dst && !keep.contains(&dst) {
+                        out.push(Req { id: h.item.name.clone(), src: src.clone(), dst });
+                    }
+                }
+            }
+        }
+        out.extend(sibling_overrides(table, h, &[], &keep));
+    }
+    out.extend(body_model_restores(table, &candidates, units, npcs, reqs, &keep));
     out
 }
 
@@ -1060,6 +1238,63 @@ mod tests {
 
     fn pairs(reqs: &[Req]) -> Vec<(&str, &str)> {
         reqs.iter().map(|r| (r.src.as_str(), r.dst.as_str())).collect()
+    }
+
+    #[test]
+    fn replacing_owned_pa_arcana_restores_body_refits_and_particles() {
+        let table = Table::new(include_bytes!("testdata/loadout_items.txt"));
+        let mut weapon = HeroItem {
+            item: item("Hell's Usher", Some(8000)), heroes: vec!["Phantom Assassin".into()],
+            slot: "weapon".into(), model: Some("models/items/phantom_assassin/hells_guide/hells_guide.vmdl".into()),
+            siblings: vec![item("Manifold Paradox", Some(7247))],
+        };
+        let npcs = [("phantomassassin".into(), "npc_dota_hero_phantom_assassin".into())].into();
+        let units = [("npc_dota_hero_phantom_assassin".into(), "models/heroes/phantom_assassin/phantom_assassin.vmdl".into())].into();
+        let owned = [7247].into();
+        let (reqs, _) = hero_overrides_and_glows(&table, &[weapon.clone()], &units, &npcs, &owned);
+        let pairs = pairs(&reqs);
+        for body in ["pa_arcana", "pa_arcana_alt"] {
+            assert!(pairs.contains(&("models/heroes/phantom_assassin/phantom_assassin.vmdl_c",
+                format!("models/heroes/phantom_assassin/{body}.vmdl_c").as_str())));
+        }
+        assert!(pairs.contains(&("models/heroes/phantom_assassin/phantom_assassin_helmet.vmdl_c",
+            "models/heroes/phantom_assassin/pa_arcana_helmet.vmdl_c")));
+        assert!(pairs.contains(&("particles/error/null.vpcf_c", "particles/econ/pa/arcana.vpcf_c")));
+
+        // A selected helmet wins over the refit's original, and another selected
+        // body wins over the classic body. Never reset a model the preset uses.
+        let helmet = HeroItem { item: item("Picked Helmet", Some(8001)), slot: "head".into(),
+            model: Some("models/items/phantom_assassin/picked/helmet.vmdl".into()), siblings: vec![], ..weapon.clone() };
+        let costume = HeroItem { item: item("Picked Costume", Some(8002)), slot: "costume".into(),
+            model: None, siblings: vec![], ..weapon.clone() };
+        let (reqs, _) = hero_overrides_and_glows(&table, &[weapon.clone(), helmet, costume], &units, &npcs, &owned);
+        assert!(reqs.iter().any(|r| r.dst.ends_with("pa_arcana_helmet.vmdl_c") && r.src.ends_with("picked/helmet.vmdl_c")));
+        assert!(reqs.iter().any(|r| r.dst.ends_with("pa_arcana.vmdl_c") && r.src.ends_with("picked/body.vmdl_c")));
+        weapon.siblings.clear();
+        let (reqs, _) = hero_overrides_and_glows(&table, &[weapon], &units, &npcs, &Default::default());
+        assert!(reqs.is_empty(), "an unequipped arcana must keep its own preview");
+    }
+
+    #[test]
+    fn account_arcana_fallbacks_work_without_owned_items_or_siblings() {
+        let table = Table::new(include_bytes!("testdata/loadout_items.txt"));
+        let weapon = HeroItem {
+            item: item("Hell's Usher", Some(8000)), heroes: vec!["Phantom Assassin".into()],
+            slot: "weapon".into(), model: Some("models/items/phantom_assassin/hells_guide/hells_guide.vmdl".into()), siblings: vec![],
+        };
+        let npcs = [("phantomassassin".into(), "npc_dota_hero_phantom_assassin".into())].into();
+        let units = [("npc_dota_hero_phantom_assassin".into(), "models/heroes/phantom_assassin/phantom_assassin.vmdl".into())].into();
+        let rules = account_overrides(&table, &[weapon.clone()], &units, &npcs, &[]);
+        assert!(rules.iter().any(|r| r.dst.ends_with("pa_arcana_weapons.vmdl_c") && r.src.ends_with("hells_guide.vmdl_c")));
+        assert!(rules.iter().any(|r| r.dst.ends_with("pa_arcana.vmdl_c") && r.src.ends_with("phantom_assassin.vmdl_c")));
+        assert!(rules.iter().any(|r| r.dst.ends_with("arcana.vpcf_c") && r.src == "particles/error/null.vpcf_c"));
+        let styled = [Req { id: weapon.item.name.clone(), dst: "models/heroes/phantom_assassin/phantom_assassin_weapon.vmdl_c".into(),
+            src: "models/items/phantom_assassin/picked/style2.vmdl_c".into() }];
+        let rules = account_overrides(&table, &[weapon.clone()], &units, &npcs, &styled);
+        assert!(rules.iter().any(|r| r.dst.ends_with("pa_arcana_weapons.vmdl_c") && r.src.ends_with("style2.vmdl_c")));
+        let arcana = HeroItem { item: item("Manifold Paradox", Some(7247)), ..weapon };
+        assert!(account_overrides(&table, &[arcana], &units, &npcs, &[]).is_empty());
+        assert!(account_overrides(&table, &[], &units, &npcs, &[]).is_empty());
     }
 
     #[test]
