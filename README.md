@@ -8,7 +8,7 @@
 A launcher for local cosmetic customization in Dota 2  
 with presets, 3D previews, and in-game customization.
 
-**English** · [Русский](README_RU.md)
+**English** · [Русский](README.ru.md)
 
 `Windows x64` · `Rust / C++` · `RU / EN`
 
