@@ -46,6 +46,8 @@ pub struct Plan {
     /// Items whose swaps are the menu's only (a hero's classic items while the preset has
     /// its persona: Dota's switch shows the classic look at once, a match the persona).
     pub menu_only: std::collections::HashSet<String>,
+    /// Explicit per-ability cosmetic effect overrides (independent of worn wearables).
+    pub ability_effects: Vec<crate::ability_fx::AbilityEffectPick>,
 }
 
 pub fn spawn(plan: Plan, ctx: egui::Context) -> Receiver<Msg> {
@@ -114,7 +116,11 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
     }
     // memory mode: always, the item table with the stand-ins is mounted from
     // Dota's start whatever the preset
-    let needs_table = !plan.general.is_empty() || !plan.hero_items.is_empty() || plan.emblem.is_some() || plan.memory_swap;
+    let needs_table = !plan.general.is_empty()
+        || !plan.hero_items.is_empty()
+        || !plan.ability_effects.is_empty()
+        || plan.emblem.is_some()
+        || plan.memory_swap;
     let game_dir = if needs_table || !reqs.is_empty() {
         Some(
             vpk::game_dir_from_exe(&plan.dota_exe)
@@ -145,8 +151,16 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 }
             }
         }
+        for pick in &plan.ability_effects {
+            if let Some(npc) = npcs.get(&crate::schema::norm(&pick.hero)) {
+                let list = hero_of.entry(pick.item.name.clone()).or_default();
+                if !list.contains(npc) {
+                    list.push(npc.clone());
+                }
+            }
+        }
 
-        if !plan.general.is_empty() || !plan.hero_items.is_empty() {
+        if !plan.general.is_empty() || !plan.hero_items.is_empty() || !plan.ability_effects.is_empty() {
             step(crate::tr!("Подменяю эффекты предметов…", "Swapping item effects…"));
             let units = &data.units;
             // An arcana swapping another item's model (Bladeform Legacy turns the
@@ -174,7 +188,14 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                     r.src = to.clone();
                 }
             }
-            let (hero_reqs, glows) = crate::visuals::hero_overrides_and_glows(&index, &plan.hero_items, &units, &npcs, &plan.owned);
+            let (hero_reqs, glows) = crate::visuals::hero_overrides_and_glows_with_ability_fx(
+                &index,
+                &plan.hero_items,
+                &plan.ability_effects,
+                &units,
+                &npcs,
+                &plan.owned,
+            );
             reqs.extend(hero_reqs);
             // Glows no file can place: the DLL creates them on the hero in a match.
             if let (false, Some(cli)) = (glows.is_empty(), &plan.vrf_cli) {
@@ -226,7 +247,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 // the stance the preset's items give (an arcana's both swords in hand)
                 glow_lines.extend(crate::slot_icons::actmod_lines(data, &plan.hero_items));
                 // custom ability icons (`ability_icon` asset modifiers) in a match
-                glow_lines.extend(crate::slot_icons::ability_icon_lines(data, &plan.hero_items));
+                glow_lines.extend(crate::slot_icons::ability_icon_lines_with_overrides(data, &plan.hero_items, &plan.ability_effects));
                 // the items' styles: a match's wearables of your hero told them (changer.dll's
                 // StyleTick: the game then draws that style itself, its effects too)
                 glow_lines.extend(
@@ -300,6 +321,10 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                     }
                     if let Some(skin) = index.hud_skin(g) {
                         glow_lines.push(format!("hudskin|{skin}"));
+                        told.push(g.name.clone());
+                    }
+                    if let Some((slot, def)) = index.global_loadout_item(g) {
+                        glow_lines.push(format!("globalitem|{slot}|{def}"));
                         told.push(g.name.clone());
                     }
                     // a map effect: its materials set by the game's own setters (in

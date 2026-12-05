@@ -64,6 +64,8 @@ pub struct Modifier {
     /// Paradox's third style is its blades' CP 26 at 100)
     pub control_point: Option<u32>,
     pub cp_position: Option<String>,
+    /// Ability effects slot (`"apply_when_equipped_in_ability_effects_slot"`), e.g. 1..=4.
+    pub ability_slot: Option<u32>,
 }
 
 /// Items of the preset that belong to no hero (map items, emblem excluded):
@@ -446,9 +448,26 @@ impl<'a> Table<'a> {
     /// chosen style: `(ability_name_lowercase, texture_modifier)`. Style-specific
     /// modifiers take precedence over unstyled fallbacks for the same ability.
     pub fn ability_icons(&self, item: &ItemRef) -> Vec<(String, String)> {
+        self.ability_icons_matching(item, |_| true)
+    }
+
+    /// Like `ability_icons`, but only modifiers tagged for `ability_slot`.
+    pub fn ability_icons_for_slot(&self, item: &ItemRef, ability_slot: u32) -> Vec<(String, String)> {
+        self.ability_icons_matching(item, |m| m.ability_slot == Some(ability_slot))
+    }
+
+    /// Like `ability_icons`, skipping modifiers whose `ability_slot` is in `skip_slots`.
+    pub fn ability_icons_skipping(&self, item: &ItemRef, skip_slots: &std::collections::HashSet<u32>) -> Vec<(String, String)> {
+        if skip_slots.is_empty() {
+            return self.ability_icons(item);
+        }
+        self.ability_icons_matching(item, |m| m.ability_slot.is_none_or(|s| !skip_slots.contains(&s)))
+    }
+
+    fn ability_icons_matching(&self, item: &ItemRef, keep: impl Fn(&Modifier) -> bool) -> Vec<(String, String)> {
         let Some(mods) = self.modifiers(item) else { return Vec::new() };
         let mut by_ability: std::collections::BTreeMap<String, (bool, String)> = std::collections::BTreeMap::new();
-        for m in mods.into_iter().filter(|m| m.kind == "ability_icon") {
+        for m in mods.into_iter().filter(|m| m.kind == "ability_icon" && keep(m)) {
             let Some(asset) = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
                 continue;
             };
@@ -465,6 +484,60 @@ impl<'a> Table<'a> {
             }
         }
         by_ability.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    }
+
+    /// Per hero (`npc_dota_hero_*`, lowercase): ability effect slot (`1..=9`) ->
+    /// `(first_known_ability_name, item_defs)` across all non-default items.
+    pub fn ability_effect_slots(
+        &self,
+    ) -> HashMap<String, std::collections::BTreeMap<u32, (Option<String>, Vec<u32>)>> {
+        let mut out: HashMap<String, std::collections::BTreeMap<u32, (Option<String>, Vec<u32>)>> = HashMap::new();
+        for (npc, items) in &self.hero_items {
+            for &(def, block) in items {
+                let body = &self.text[block.0..=block.1];
+                if crate::schema::has_scalar(body, b"baseitem", b"1")
+                    || crate::schema::has_scalar(body, b"prefab", b"default_item")
+                {
+                    continue;
+                }
+                let mut slots_seen: std::collections::BTreeMap<u32, Option<String>> = Default::default();
+                for m in self.modifiers_in(block) {
+                    let Some(slot) = m.ability_slot else { continue };
+                    let supported = matches!(
+                        m.kind.as_str(),
+                        "particle" | "particle_clientside" | "ability_icon" | "entity_model" | "entity_clientside_model" | "model"
+                    );
+                    if !supported {
+                        continue;
+                    }
+                    let entry = slots_seen.entry(slot).or_insert(None);
+                    if entry.is_none() && m.kind == "ability_icon" {
+                        if let Some(a) = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            *entry = Some(a.to_ascii_lowercase());
+                        }
+                    }
+                }
+                if slots_seen.is_empty() {
+                    continue;
+                }
+                let hero_map = out.entry(npc.clone()).or_default();
+                for (slot, ability) in slots_seen {
+                    let slot_entry = hero_map.entry(slot).or_insert_with(|| (None, Vec::new()));
+                    if slot_entry.0.is_none() && ability.is_some() {
+                        slot_entry.0 = ability;
+                    }
+                    if !slot_entry.1.contains(&def) {
+                        slot_entry.1.push(def);
+                    }
+                }
+            }
+        }
+        for slots in out.values_mut() {
+            for (_, defs) in slots.values_mut() {
+                defs.sort_unstable();
+            }
+        }
+        out
     }
 
     /// Ability names that any item in `(npc, slot)` (in any style) can modify
@@ -677,6 +750,25 @@ impl<'a> Table<'a> {
         (!skin.is_empty()).then_some(skin)
     }
 
+    /// Global player-loadout items (`hero_id = 1000` in Dota 2) that the client reads
+    /// directly via `GetItemInLoadout(1000, slot)`: announcers, mega-kill announcers,
+    /// and music packs. Returns `(slot_name, item_def)`.
+    pub fn global_loadout_item(&self, item: &ItemRef) -> Option<(&'static str, u32)> {
+        let (open, close) = self.find(item)?;
+        let block = &self.text[open..=close];
+        let slot = scalar(block, b"item_slot").map(|s| s.trim().to_ascii_lowercase());
+        let prefab = scalar(block, b"prefab").map(|s| s.trim().to_ascii_lowercase());
+        let kind = match (slot.as_deref(), prefab.as_deref()) {
+            (Some("announcer"), _) => "announcer",
+            (Some("mega_kills"), _) => "mega_kills",
+            (Some("music"), _) | (_, Some("music")) => "music",
+            (None, Some("announcer")) => "announcer",
+            _ => return None,
+        };
+        let def = item.index.or_else(|| key_before(self.text, open)?.trim().parse().ok())?;
+        Some((kind, def))
+    }
+
     /// For each hero asset, the files the hero's items, in any style, put in its
     /// place: the player may wear one of those items. Keys are `p|<particle>` for
     /// particle swaps (item effects only, `particles/econ/...`) and `m|<asset>` for
@@ -732,6 +824,8 @@ impl<'a> Table<'a> {
                         loadout: scalar(body, b"spawn_in_loadout_only").and_then(|v| v.trim().parse().ok()),
                         control_point: scalar(body, b"control_point_number").and_then(|v| v.trim().parse().ok()),
                         cp_position: scalar(body, b"cp_position"),
+                        ability_slot: scalar(body, b"apply_when_equipped_in_ability_effects_slot")
+                            .and_then(|v| v.trim().parse().ok()),
                     }
                 })
                 .collect()
@@ -882,10 +976,42 @@ pub fn overrides(
     units: &HashMap<String, String>,
     report_empty: bool,
 ) -> (Vec<Req>, Vec<Skip>) {
+    overrides_with_filter(table, items, units, report_empty, |_, _| true)
+}
+
+fn modifier_dst(m: &Modifier, units: &HashMap<String, String>, couriers: &HashMap<(String, String), String>) -> Option<String> {
+    let (asset, modifier) = (m.asset.as_deref()?, m.modifier.as_deref()?);
+    match m.kind.as_str() {
+        "entity_model" | "entity_clientside_model" if modifier.ends_with(".vmdl") => {
+            unit_model(units, asset).cloned()
+        }
+        "particle" | "particle_clientside" if asset.ends_with(".vpcf") && modifier.ends_with(".vpcf") => {
+            Some(asset.to_string())
+        }
+        "model" | "hero_model_change" if asset.ends_with(".vmdl") && modifier.ends_with(".vmdl") => {
+            Some(asset.to_string())
+        }
+        "map_effect" if asset == "map_shader" && modifier.ends_with(".vmat") => {
+            Some(DEFAULT_MAP_SHADER.to_string())
+        }
+        "courier" | "courier_flying" if modifier.ends_with(".vmdl") => {
+            couriers.get(&(m.kind.clone(), asset.to_string())).cloned()
+        }
+        _ => None,
+    }
+}
+
+fn overrides_with_filter(
+    table: &Table,
+    items: &[ItemRef],
+    units: &HashMap<String, String>,
+    report_empty: bool,
+    keep_mod: impl Fn(usize, &Modifier) -> bool,
+) -> (Vec<Req>, Vec<Skip>) {
     let couriers = &table.couriers;
     let mut reqs = Vec::new();
     let mut skipped = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let Some(mods) = table.modifiers(item) else {
             if report_empty {
                 skipped.push(Skip::new(&item.name, crate::tr!("нет в таблице предметов игры", "not in the game's item table")));
@@ -896,32 +1022,11 @@ pub fn overrides(
         // A terrain is mostly its map, which no file swap can change.
         let whole_map = mods.iter().any(|m| m.kind == "map_override");
         for m in mods {
-            let (Some(asset), Some(modifier)) = (m.asset.as_deref(), m.modifier.as_deref()) else {
+            if !keep_mod(idx, &m) {
                 continue;
-            };
-            let dst = match m.kind.as_str() {
-                "entity_model" | "entity_clientside_model" if modifier.ends_with(".vmdl") => {
-                    unit_model(units, asset).cloned()
-                }
-                "particle" | "particle_clientside"
-                    if asset.ends_with(".vpcf") && modifier.ends_with(".vpcf") =>
-                {
-                    Some(asset.to_string())
-                }
-                "model" | "hero_model_change"
-                    if asset.ends_with(".vmdl") && modifier.ends_with(".vmdl") =>
-                {
-                    Some(asset.to_string())
-                }
-                "map_effect" if asset == "map_shader" && modifier.ends_with(".vmat") => {
-                    Some(DEFAULT_MAP_SHADER.to_string())
-                }
-                "courier" | "courier_flying" if modifier.ends_with(".vmdl") => {
-                    couriers.get(&(m.kind.clone(), asset.to_string())).cloned()
-                }
-                _ => None,
-            };
-            let Some(dst) = dst else { continue };
+            }
+            let Some(modifier) = m.modifier.as_deref() else { continue };
+            let Some(dst) = modifier_dst(&m, units, couriers) else { continue };
             let (src, dst) = (compiled_path(modifier), compiled_path(&dst));
             if src != dst {
                 reqs.push(Req { id: item.name.clone(), src, dst });
@@ -932,6 +1037,59 @@ pub fn overrides(
         }
     }
     (reqs, skipped)
+}
+
+/// Particle and summon-model overrides for explicit per-ability effect picks
+/// (independent of worn wearables), plus overrides over account-owned items
+/// modifying the same ability slot.
+pub fn ability_effect_overrides(
+    table: &Table,
+    picks: &[crate::ability_fx::AbilityEffectPick],
+    units: &HashMap<String, String>,
+    npcs: &HashMap<String, String>,
+    owned: &std::collections::HashSet<u32>,
+) -> Vec<Req> {
+    let mut reqs = Vec::new();
+    for pick in picks {
+        let Some(mods) = table.modifiers(&pick.item) else { continue };
+        let mut chosen_by_dst: Vec<(String, String)> = Vec::new();
+        for m in mods {
+            if m.ability_slot != Some(pick.slot) {
+                continue;
+            }
+            let Some(modifier) = m.modifier.as_deref() else { continue };
+            let Some(dst) = modifier_dst(&m, units, &table.couriers) else { continue };
+            let (src, dst_c) = (compiled_path(modifier), compiled_path(&dst));
+            if src != dst_c {
+                reqs.push(Req { id: pick.item.name.clone(), src: src.clone(), dst: dst_c.clone() });
+                chosen_by_dst.push((dst_c, src));
+            }
+        }
+        if chosen_by_dst.is_empty() {
+            continue;
+        }
+        let Some(npc) = npcs.get(&crate::schema::norm(&pick.hero)) else { continue };
+        for &(def, block) in table.hero_items.get(&npc.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or(&[]) {
+            if !owned.contains(&def) || pick.item.index == Some(def) {
+                continue;
+            }
+            for m in table.modifiers_in(block) {
+                if m.ability_slot != Some(pick.slot) {
+                    continue;
+                }
+                let Some(owned_mod) = m.modifier.as_deref() else { continue };
+                let Some(dst) = modifier_dst(&m, units, &table.couriers) else { continue };
+                let dst_c = compiled_path(&dst);
+                let owned_c = compiled_path(owned_mod);
+                if let Some((_, want_src)) = chosen_by_dst.iter().find(|(d, _)| *d == dst_c) {
+                    if *want_src != owned_c {
+                        reqs.push(Req { id: pick.item.name.clone(), src: want_src.clone(), dst: owned_c });
+                    }
+                }
+            }
+        }
+    }
+    reqs
 }
 
 /// Hero particles spawned in a match (the loadout-preview ones left out). A
@@ -983,8 +1141,36 @@ pub fn hero_overrides_and_glows(
     npcs: &HashMap<String, String>,
     owned: &std::collections::HashSet<u32>,
 ) -> (Vec<Req>, Vec<Glow>) {
+    hero_overrides_and_glows_with_ability_fx(table, items, &[], units, npcs, owned)
+}
+
+/// Like `hero_overrides_and_glows`, also applying explicit per-ability effect picks
+/// and suppressing the replaced ability slots on worn items for the same hero.
+pub fn hero_overrides_and_glows_with_ability_fx(
+    table: &Table,
+    items: &[HeroItem],
+    ability_effects: &[crate::ability_fx::AbilityEffectPick],
+    units: &HashMap<String, String>,
+    npcs: &HashMap<String, String>,
+    owned: &std::collections::HashSet<u32>,
+) -> (Vec<Req>, Vec<Glow>) {
+    let mut overridden_slots: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
+    for p in ability_effects {
+        overridden_slots
+            .entry(crate::schema::norm(&p.hero))
+            .or_default()
+            .insert(p.slot);
+    }
     let refs: Vec<ItemRef> = items.iter().map(|h| h.item.clone()).collect();
-    let (mut reqs, _) = overrides(table, &refs, units, false);
+    let mut reqs = ability_effect_overrides(table, ability_effects, units, npcs, owned);
+    let (worn_reqs, _) = overrides_with_filter(table, &refs, units, false, |idx, m| {
+        let Some(slot) = m.ability_slot else { return true };
+        !items[idx]
+            .heroes
+            .iter()
+            .any(|h| overridden_slots.get(&crate::schema::norm(h)).is_some_and(|s| s.contains(&slot)))
+    });
+    reqs.extend(worn_reqs);
     let mut glows = Vec::new();
     // files the picked items show themselves: never a sibling's place to fill
     let mut keep: std::collections::HashSet<String> = reqs.iter().map(|r| r.src.clone()).collect();
@@ -2009,4 +2195,138 @@ mod tests {
         assert!(reqs.is_empty() && skipped.is_empty());
     }
 
+    #[test]
+    fn global_loadout_audio_items() {
+        let text = r#""items_game"
+{
+	"items"
+	{
+		"10008"
+		{
+			"name"		"Announcer: Dr. Kleiner"
+			"prefab"		"announcer"
+			"item_slot"		"announcer"
+		}
+		"10009"
+		{
+			"name"		"Mega-Kills: Juggernaut"
+			"prefab"		"announcer"
+			"item_slot"		"mega_kills"
+		}
+		"10850"
+		{
+			"name"		"The International 2014 Music Pack"
+			"prefab"		"music"
+		}
+	}
+}
+"#;
+        let table = Table::new(text.as_bytes());
+        assert_eq!(table.global_loadout_item(&item("Announcer: Dr. Kleiner", Some(10008))), Some(("announcer", 10008)));
+        assert_eq!(table.global_loadout_item(&item("Mega-Kills: Juggernaut", None)), Some(("mega_kills", 10009)));
+        assert_eq!(table.global_loadout_item(&item("The International 2014 Music Pack", Some(10850))), Some(("music", 10850)));
+    }
+
+    #[test]
+    fn ability_effect_override_replaces_ability_only_without_wearable_ambient() {
+        let text = r#""items_game"
+{
+	"items"
+	{
+		"7692"
+		{
+			"name"		"Slumbering Terror"
+			"item_slot"		"shoulder"
+			"used_by_heroes"	{ "npc_dota_hero_bane" "1" }
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/units/heroes/hero_bane/bane_nightmare.vpcf"
+					"modifier"		"particles/econ/items/bane/slumbering_terror/bane_slumber_nightmare.vpcf"
+					"apply_when_equipped_in_ability_effects_slot"		"3"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/units/heroes/hero_bane/bane_ambient.vpcf"
+					"modifier"		"particles/econ/items/bane/slumbering_terror/bane_ambient_immortal.vpcf"
+				}
+				"asset_modifier2"
+				{
+					"type"		"ability_icon"
+					"asset"		"bane_nightmare"
+					"modifier"		"bane/slumbering_terror/bane_nightmare"
+					"apply_when_equipped_in_ability_effects_slot"		"3"
+				}
+			}
+		}
+		"8888"
+		{
+			"name"		"Other Bane Shoulder"
+			"item_slot"		"shoulder"
+			"used_by_heroes"	{ "npc_dota_hero_bane" "1" }
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"asset"		"particles/units/heroes/hero_bane/bane_nightmare.vpcf"
+					"modifier"		"particles/econ/items/bane/other/other_nightmare.vpcf"
+					"apply_when_equipped_in_ability_effects_slot"		"3"
+				}
+				"asset_modifier1"
+				{
+					"type"		"particle"
+					"asset"		"particles/units/heroes/hero_bane/bane_ambient.vpcf"
+					"modifier"		"particles/econ/items/bane/other/other_ambient.vpcf"
+				}
+			}
+		}
+	}
+}
+"#;
+        let table = Table::new(text.as_bytes());
+        let npcs = HashMap::from([("bane".to_string(), "npc_dota_hero_bane".to_string())]);
+        let worn = vec![HeroItem {
+            item: item("Other Bane Shoulder", Some(8888)),
+            heroes: vec!["Bane".into()],
+            slot: "shoulder".into(),
+            model: None,
+            siblings: Vec::new(),
+        }];
+        let picks = vec![crate::ability_fx::AbilityEffectPick {
+            hero: "Bane".into(),
+            slot: 3,
+            item: item("Slumbering Terror", Some(7692)),
+        }];
+        let (reqs, _) = hero_overrides_and_glows_with_ability_fx(
+            &table,
+            &worn,
+            &picks,
+            &HashMap::new(),
+            &npcs,
+            &std::collections::HashSet::new(),
+        );
+        let pairs: Vec<(&str, &str)> = reqs.iter().map(|r| (r.dst.as_str(), r.src.as_str())).collect();
+        // Nightmare uses Slumbering Terror's effect; ambient keeps worn item's effect (NOT Slumbering Terror's)
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "particles/units/heroes/hero_bane/bane_nightmare.vpcf_c",
+                    "particles/econ/items/bane/slumbering_terror/bane_slumber_nightmare.vpcf_c"
+                ),
+                (
+                    "particles/units/heroes/hero_bane/bane_ambient.vpcf_c",
+                    "particles/econ/items/bane/other/other_ambient.vpcf_c"
+                ),
+            ]
+        );
+        assert_eq!(
+            table.ability_icons_for_slot(&item("Slumbering Terror", Some(7692)), 3),
+            vec![("bane_nightmare".to_string(), "bane/slumbering_terror/bane_nightmare".to_string())]
+        );
+    }
 }

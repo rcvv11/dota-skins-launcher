@@ -312,6 +312,7 @@ fn plan_for(config: &Config, catalog: &Catalog, assets: &std::path::Path, profil
         owned,
         gems: crate::gems::chosen(catalog, &profile.gems),
         menu_only,
+        ability_effects: crate::ability_fx::chosen(catalog, &profile.ability_effects, &profile.styles),
     }
 }
 

@@ -119,6 +119,15 @@ pub struct LauncherApp {
     /// Letters typed on the hero picker (type-to-find) and when the last one came.
     hero_typed: String,
     hero_typed_at: Instant,
+    /// Background GitHub Releases version check.
+    update_check: Option<Receiver<Option<crate::update::Release>>>,
+    /// Newer launcher release on GitHub, if found.
+    update_available: Option<crate::update::Release>,
+    /// User dismissed the update notice for this session.
+    update_dismissed: bool,
+    /// Windows system tray icon and exit flag.
+    tray: Option<crate::tray::Tray>,
+    allow_exit: Arc<AtomicBool>,
 }
 
 enum PreviewRequest {
@@ -161,9 +170,7 @@ impl LauncherApp {
         if profiles.is_empty() {
             profiles.push(Profile {
                 name: crate::tr!("Основной", "Main").to_string(),
-                skins: Vec::new(),
-                styles: Default::default(),
-                gems: Default::default(),
+                ..Default::default()
             });
             // in-game picks read presets from disk
             let _ = config::save_profiles(&profiles);
@@ -205,11 +212,16 @@ impl LauncherApp {
         crate::styles::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
         // item sets (the Heroes tab's "Sets" tile)
         crate::bundles::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
+        // per-ability cosmetic effects (the Heroes tab's "Ability Effects" tile)
+        crate::ability_fx::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
 
         // The launcher always opens on the Heroes tab (last hero is restored).
         let view = View::Heroes;
         let hero_filter = config.ui_hero.clone();
         let vrf_cli_path = config.vrf_cli_path.clone();
+
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone(), allow_exit.clone()));
 
         Self {
             assets,
@@ -254,6 +266,11 @@ impl LauncherApp {
             hero_sets: None,
             hero_typed: String::new(),
             hero_typed_at: Instant::now(),
+            update_check: Some(crate::update::spawn_check(cc.egui_ctx.clone())),
+            update_available: None,
+            update_dismissed: false,
+            tray,
+            allow_exit,
         }
     }
 
@@ -649,6 +666,79 @@ impl LauncherApp {
         }
     }
 
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_check else { return };
+        match rx.try_recv() {
+            Ok(rel) => {
+                self.update_available = rel;
+                self.update_check = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_check = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if self.update_dismissed {
+            return;
+        }
+        let Some(rel) = self.update_available.clone() else { return };
+        let mut open_release = false;
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::none()
+                    .outer_margin(egui::Margin { left: 18.0, right: PANEL_GAP + 18.0, top: 10.0, bottom: 2.0 })
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .fill(theme::WARN.gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0_f32, theme::WARN.gamma_multiply(0.45)))
+                    .rounding(Rounding::same(theme::R_MD)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), Sense::hover());
+                    theme::dot(ui.painter(), dot.center(), theme::WARN);
+                    ui.label(
+                        egui::RichText::new(crate::trf!(
+                            "Вышла новая версия лаунчера {} (установлена v{}) — обновите лаунчер",
+                            "New launcher version {} is available (installed v{}) — please update",
+                            rel.tag,
+                            crate::update::CURRENT_VERSION
+                        ))
+                        .font(bold_font(12.5))
+                        .color(theme::TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if theme::icon_button(ui, Icon::Close, crate::tr!("Скрыть", "Dismiss")).clicked() {
+                            dismiss = true;
+                        }
+                        if theme::button(
+                            ui,
+                            Some(Icon::Download),
+                            crate::tr!("Скачать на GitHub", "Download on GitHub"),
+                            egui::Vec2::ZERO,
+                            Kind::Primary,
+                        )
+                        .clicked()
+                        {
+                            open_release = true;
+                        }
+                    });
+                });
+            });
+        if open_release {
+            crate::win::open_url(&rel.url);
+        }
+        if dismiss {
+            self.update_dismissed = true;
+        }
+    }
+
     fn poll_catalog_job(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.catalog_job else { return };
         let Ok(result) = rx.try_recv() else { return };
@@ -979,6 +1069,11 @@ impl LauncherApp {
             owned,
             gems: crate::gems::chosen(&self.catalog, &self.profiles[self.active_index()].gems),
             menu_only,
+            ability_effects: crate::ability_fx::chosen(
+                &self.catalog,
+                &self.profiles[self.active_index()].ability_effects,
+                &self.profiles[self.active_index()].styles,
+            ),
         }
     }
 
@@ -1469,9 +1564,7 @@ impl LauncherApp {
                     let name = crate::trf!("Пресет {}", "Preset {}", self.profiles.len() + 1);
                     self.profiles.push(Profile {
                         name,
-                        skins: Vec::new(),
-                        styles: Default::default(),
-                        gems: Default::default(),
+                        ..Default::default()
                     });
                     self.set_active(self.profiles.len() - 1);
                     self.profiles_dirty = true;
@@ -1661,6 +1754,20 @@ impl LauncherApp {
                         crate::i18n::set(&self.config.language);
                         save = true;
                         ui.ctx().request_repaint();
+                    }
+                    ui.add_space(10.0);
+                    if theme::toggle(
+                        ui,
+                        &mut self.config.minimize_to_tray,
+                        crate::tr!("Сворачивать в трей при закрытии", "Minimize to tray on close"),
+                    )
+                    .on_hover_text(crate::tr!(
+                        "Крестик скрывает окно в системный трей, чтобы выбор предметов в Dota продолжал работать; полный выход — через меню иконки в трее",
+                        "Closing the window hides it to the system tray so in-game item picks keep working; quit completely from the tray icon menu"
+                    ))
+                    .changed()
+                    {
+                        save = true;
                     }
                 });
                 ui.add_space(12.0);
@@ -1907,10 +2014,18 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.config.minimize_to_tray
+            && !self.allow_exit.load(Ordering::SeqCst)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.poll_job();
         self.first_start_setup(ctx);
         self.poll_catalog_job(ctx);
         self.poll_tools_job();
+        self.poll_update();
         if let Some(req) = self.pending_preview.take() {
             self.open_preview(ctx, frame.gl(), &req);
         }
@@ -1926,6 +2041,7 @@ impl eframe::App for LauncherApp {
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(panel, Rounding::same(theme::R_LG), theme::BG);
         let bar_bottom = self.top_bar(ctx);
+        self.update_banner(ctx);
         match self.view {
             View::Catalog => self.central(ctx),
             View::Heroes => self.heroes_central(ctx),
@@ -1976,6 +2092,9 @@ impl eframe::App for LauncherApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut tray) = self.tray.take() {
+            tray.shutdown();
+        }
         let _ = config::save_profiles(&self.profiles);
         let _ = config::save_config(&self.config);
     }

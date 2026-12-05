@@ -484,6 +484,7 @@ struct WearItem {
 };
 static std::vector<WearItem> g_wearItems;
 static std::vector<WearItem> g_loadoutItems;
+static std::map<std::string, int> g_globalItems;  // player loadout (hero 1000): announcer, mega_kills, music
 static ULONGLONG g_loadoutAppliedAt = 0;
 // A hero's slot holding items that give it another body (lines bodyslot|hero id|slot|default
 // item|item,item...): worn on the account and not dressed by the preset, the menu gives the
@@ -746,6 +747,7 @@ static bool LoadConfig(const std::string& path) {
     std::set<int> personaOn;
     std::vector<WearItem> wearItems;
     std::vector<WearItem> loadoutItems;
+    std::map<std::string, int> globalItems;
     ULONGLONG appliedAt = 0;
     std::vector<BodySlot> bodySlots;
     std::set<std::string> noMerge;
@@ -771,6 +773,13 @@ static bool LoadConfig(const std::string& path) {
         if (line.compare(0, 12, "accountswap|") == 0) {
             auto f = Split(line, '|');
             if (f.size() >= 4 && !f[1].empty()) AddRule(*fresh, f[2], f[3], f[1], kRuleAccount);
+            continue;
+        }
+        if (line.compare(0, 11, "globalitem|") == 0) {
+            // globalitem|<slot>|<item def> (hero 1000: announcer, mega_kills, music)
+            auto f = Split(line, '|');
+            int def = f.size() >= 3 ? atoi(f[2].c_str()) : 0;
+            if (f.size() >= 3 && !f[1].empty() && def > 0) globalItems[Normalize(f[1])] = def;
             continue;
         }
         if (line.compare(0, 11, "personadef|") == 0) {
@@ -1033,11 +1042,13 @@ static bool LoadConfig(const std::string& path) {
     {
         AcquireSRWLockExclusive(&g_personaLock);
         bool changed = personaDefs != g_personaDefs || personaOn != g_personaOn || wearItems != g_wearItems ||
-                       bodySlots != g_bodySlots || loadoutItems != g_loadoutItems || appliedAt != g_loadoutAppliedAt;
+                       bodySlots != g_bodySlots || loadoutItems != g_loadoutItems || globalItems != g_globalItems ||
+                       appliedAt != g_loadoutAppliedAt;
         g_personaDefs.swap(personaDefs);
         g_personaOn.swap(personaOn);
         g_wearItems.swap(wearItems);
         g_loadoutItems.swap(loadoutItems);
+        g_globalItems.swap(globalItems);
         g_loadoutAppliedAt = appliedAt;
         g_bodySlots.swap(bodySlots);
         g_noMerge.swap(noMerge);
@@ -3868,6 +3879,27 @@ static void* ItemView(int def, int style = 0) {
     return view;
 }
 
+// Synthetic CEconItemView for global player loadout items (hero 1000: announcer, mega_kills, music).
+// C_DOTA_Announcer and the music manager compare CEconItemView::GetItemID() (+0x18) against the
+// active item ID (initially 0), so a non-zero synthetic item ID is required to trigger switching.
+static void* GlobalItemView(int def) {
+    static std::map<int, void*> views;
+    auto it = views.find(def);
+    if (it != views.end()) return it->second;
+    void* view = nullptr;
+    if (g_ItemViewCtor && g_ItemViewInit) {
+        view = _aligned_malloc(0x200, 16);
+        if (view) {
+            memset(view, 0, 0x200);
+            g_ItemViewCtor(view);
+            g_ItemViewInit(view, def, 9999, 9999, 0, nullptr, 0);
+            *(uint64_t*)((uint8_t*)view + 0x18) = 0x0000D51000000000ULL | (uint64_t)(uint32_t)def;
+        }
+    }
+    views[def] = view;
+    return view;
+}
+
 static LONG g_quickSent[2] = {-1, -1};
 static void MaybeSendQuick(int kind, bool refresh = false) {
     void* panel = g_loopPanels[kind];
@@ -4151,11 +4183,13 @@ static void PersonaTick(int kind) {
     }
     ReleaseSRWLockShared(&g_personaLock);
     std::vector<WearItem> wear, loadout;
+    std::map<std::string, int> globalItems;
     ULONGLONG appliedAt;
     std::vector<BodySlot> bodySlots;
     AcquireSRWLockShared(&g_personaLock);
     wear = g_wearItems;
     loadout = g_loadoutItems;
+    globalItems = g_globalItems;
     appliedAt = g_loadoutAppliedAt;
     bodySlots = g_bodySlots;
     ReleaseSRWLockShared(&g_personaLock);
@@ -4211,6 +4245,13 @@ static void PersonaTick(int kind) {
         Log("[%c] Body items: hero %d %s uses default item %d over %zu body definitions (slot %d)", view ? '+' : '-',
             b.hero, b.slot.c_str(), b.classic, b.bodies.size(), slot);
     }
+    for (auto& g : globalItems) {
+        int type = SlotTypeOf(g.first);
+        int slot = SlotIndexOf(1000, type);
+        void* view = slot >= 0 ? GlobalItemView(g.second) : nullptr;
+        if (view) table->heroes[1000].push_back({slot, view, true, {}, false, g.second, 0});
+        Log("[%c] Global: %s item %d (type %d, slot %d)", view ? '+' : '-', g.first.c_str(), g.second, type, slot);
+    }
     // a match: the strategy screen's wardrobe told the look of the hero you play (when it
     // changes; the game sends it for a persona you own only)
     if (!g_inMenu && g_localHeroId) {
@@ -4245,11 +4286,14 @@ static void PersonaTick(int kind) {
     for (auto& n : ownGlows) dressedNpcs.erase(n);
     g_dressedNpcs = dressedNpcs;
     ReleaseSRWLockExclusive(&g_personaLock);
+    static std::map<std::string, int> lastGlobalItems;
+    bool globalChanged = globalItems != lastGlobalItems;
+    lastGlobalItems = globalItems;
     std::string script = "DSLPersonas = {" + keys + "};"
                          "DSLDressed = {" + dressed + "};";
     if (lookChanged || !acknowledged)
         script += "if (typeof DSLClearGlows === 'function') DSLClearGlows();";
-    if (lookChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame)))
+    if (lookChanged || globalChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame)))
         script += "$.DispatchEvent('DOTALoadoutChanged');";
     script += "if (typeof DSLSlotForce === 'function') DSLSlotForce();";
     t_inOurScript = true;

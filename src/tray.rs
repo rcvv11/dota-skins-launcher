@@ -1,0 +1,377 @@
+//! Windows system tray icon (`Shell_NotifyIconW`) running on a tiny message-only
+//! window thread. Left-click restores the launcher window; right-click opens a
+//! context menu with Open / Exit.
+
+#![allow(non_snake_case, clippy::upper_case_acronyms)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+
+use eframe::egui;
+
+use crate::win::{self, HWND};
+
+const WM_APP: u32 = 0x8000;
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const WM_CLOSE: u32 = 0x0010;
+const WM_DESTROY: u32 = 0x0002;
+const WM_COMMAND: u32 = 0x0111;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_CONTEXTMENU: u32 = 0x007B;
+
+const NIM_ADD: u32 = 0x0000_0000;
+const NIM_DELETE: u32 = 0x0000_0002;
+const NIF_MESSAGE: u32 = 0x0000_0001;
+const NIF_ICON: u32 = 0x0000_0002;
+const NIF_TIP: u32 = 0x0000_0004;
+
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTCOLOR: u32 = 0x0000;
+const IDI_APPLICATION: usize = 32512;
+
+const MF_STRING: u32 = 0x0000;
+const MF_SEPARATOR: u32 = 0x0800;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_RETURNCMD: u32 = 0x0100;
+const TPM_NONOTIFY: u32 = 0x0080;
+
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+
+const ID_OPEN: usize = 1001;
+const ID_EXIT: usize = 1002;
+const TRAY_UID: u32 = 1;
+
+#[repr(C)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: HWND,
+    message: u32,
+    wParam: usize,
+    lParam: isize,
+    time: u32,
+    pt: POINT,
+    lPrivate: u32,
+}
+
+type WndProc = extern "system" fn(HWND, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct WNDCLASSEXW {
+    cbSize: u32,
+    style: u32,
+    lpfnWndProc: WndProc,
+    cbClsExtra: i32,
+    cbWndExtra: i32,
+    hInstance: isize,
+    hIcon: isize,
+    hCursor: isize,
+    hbrBackground: isize,
+    lpszMenuName: *const u16,
+    lpszClassName: *const u16,
+    hIconSm: isize,
+}
+
+#[repr(C)]
+struct NOTIFYICONDATAW {
+    cbSize: u32,
+    hWnd: HWND,
+    uID: u32,
+    uFlags: u32,
+    uCallbackMessage: u32,
+    hIcon: isize,
+    szTip: [u16; 128],
+    dwState: u32,
+    dwStateMask: u32,
+    szInfo: [u16; 256],
+    uTimeoutOrVersion: u32,
+    szInfoTitle: [u16; 64],
+    dwInfoFlags: u32,
+    guidItem: [u8; 16],
+    hBalloonIcon: isize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+    fn CreateWindowExW(
+        exStyle: u32,
+        className: *const u16,
+        windowName: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HWND,
+        menu: isize,
+        instance: isize,
+        param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(hwnd: HWND) -> i32;
+    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const MSG) -> i32;
+    fn DispatchMessageW(msg: *const MSG) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn LoadImageW(hinst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+    fn LoadIconW(hinst: isize, name: *const u16) -> isize;
+    fn DestroyIcon(icon: isize) -> i32;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, item: *const u16) -> i32;
+    fn SetMenuDefaultItem(menu: isize, item: u32, by_pos: i32) -> i32;
+    fn TrackPopupMenu(menu: isize, flags: u32, x: i32, y: i32, reserved: i32, hwnd: HWND, rect: *const c_void) -> i32;
+    fn DestroyMenu(menu: isize) -> i32;
+    fn GetCursorPos(pt: *mut POINT) -> i32;
+    fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(msg: u32, data: *mut NOTIFYICONDATAW) -> i32;
+}
+
+struct TrayState {
+    ctx: egui::Context,
+    allow_exit: Arc<AtomicBool>,
+    taskbar_created: u32,
+    hicon: isize,
+    own_icon: bool,
+}
+
+static TRAY_STATE: OnceLock<TrayState> = OnceLock::new();
+
+pub struct Tray {
+    hwnd: Arc<AtomicIsize>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tray {
+    pub fn start(ctx: egui::Context, allow_exit: Arc<AtomicBool>) -> Self {
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let hwnd_bg = hwnd.clone();
+        let thread = std::thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || run_loop(ctx, allow_exit, hwnd_bg))
+            .ok();
+        Self { hwnd, thread }
+    }
+
+    pub fn shutdown(&mut self) {
+        let h = self.hwnd.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            unsafe { PostMessageW(h, WM_TRAY_QUIT, 0, 0) };
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn fill_nid(hwnd: HWND, hicon: isize) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = hicon;
+    let tip = win::wide("Dota Skins Launcher");
+    let n = tip.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    nid
+}
+
+fn show_main_window(state: &TrayState) {
+    if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
+        unsafe {
+            ShowWindow(main, SW_SHOW);
+            ShowWindow(main, SW_RESTORE);
+            SetForegroundWindow(main);
+        }
+    }
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    state.ctx.request_repaint();
+}
+
+fn exit_main_window(state: &TrayState) {
+    state.allow_exit.store(true, Ordering::SeqCst);
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    state.ctx.request_repaint();
+    if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
+        unsafe { PostMessageW(main, WM_CLOSE, 0, 0) };
+    }
+}
+
+fn show_context_menu(hwnd: HWND, state: &TrayState) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        let open_txt = win::wide(crate::tr!("Открыть", "Open"));
+        let exit_txt = win::wide(crate::tr!("Выход", "Exit"));
+        AppendMenuW(menu, MF_STRING, ID_OPEN, open_txt.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, exit_txt.as_ptr());
+        SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        ) as usize;
+        DestroyMenu(menu);
+        PostMessageW(hwnd, 0, 0, 0);
+
+        match cmd {
+            ID_OPEN => show_main_window(state),
+            ID_EXIT => exit_main_window(state),
+            _ => {}
+        }
+    }
+}
+
+extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if let Some(state) = TRAY_STATE.get() {
+        if msg == WM_TRAY_ICON {
+            let ev = (lparam as u32) & 0xFFFF;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(state),
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd, state),
+                _ => {}
+            }
+            return 0;
+        }
+        if msg == WM_TRAY_QUIT {
+            let mut nid = fill_nid(hwnd, 0);
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if msg == WM_COMMAND {
+            match wparam & 0xFFFF {
+                ID_OPEN => show_main_window(state),
+                ID_EXIT => exit_main_window(state),
+                _ => {}
+            }
+            return 0;
+        }
+        if state.taskbar_created != 0 && msg == state.taskbar_created {
+            let mut nid = fill_nid(hwnd, state.hicon);
+            unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) };
+            return 0;
+        }
+        if msg == WM_DESTROY {
+            if state.own_icon && state.hicon != 0 {
+                unsafe { DestroyIcon(state.hicon) };
+            }
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn run_loop(ctx: egui::Context, allow_exit: Arc<AtomicBool>, out_hwnd: Arc<AtomicIsize>) {
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cls = win::wide("DotaSkinsLauncherTrayWnd");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: wnd_proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: 0,
+            hCursor: 0,
+            hbrBackground: 0,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: 0,
+        };
+        RegisterClassExW(&wc);
+
+        let taskbar_msg = RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr());
+        let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+        let (hicon, own_icon) = if loaded != 0 {
+            (loaded, true)
+        } else {
+            (LoadIconW(0, IDI_APPLICATION as *const u16), false)
+        };
+
+        let _ = TRAY_STATE.set(TrayState {
+            ctx,
+            allow_exit,
+            taskbar_created: taskbar_msg,
+            hicon,
+            own_icon,
+        });
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            win::wide("DotaSkinsTray").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            hinst,
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            return;
+        }
+        out_hwnd.store(hwnd, Ordering::SeqCst);
+
+        let mut nid = fill_nid(hwnd, hicon);
+        Shell_NotifyIconW(NIM_ADD, &mut nid);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        out_hwnd.store(0, Ordering::SeqCst);
+    }
+}

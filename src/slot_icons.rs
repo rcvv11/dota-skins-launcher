@@ -236,18 +236,38 @@ pub fn actmod_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec
 /// replaces a slot where an account-owned item could otherwise supply a custom
 /// ability icon.
 pub fn ability_icon_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<String> {
+    ability_icon_lines_with_overrides(data, items, &[])
+}
+
+pub fn ability_icon_lines_with_overrides(
+    data: &crate::gamedata::GameData,
+    items: &[HeroItem],
+    ability_effects: &[crate::ability_fx::AbilityEffectPick],
+) -> Vec<String> {
     let mut icons: std::collections::BTreeMap<(String, u8, String), String> = std::collections::BTreeMap::new();
+    let mut overridden_slots: std::collections::HashMap<String, std::collections::HashSet<u32>> = Default::default();
+    for pick in ability_effects {
+        let Some(npc) = data.npcs.get(&crate::schema::norm(&pick.hero)) else { continue };
+        let npc = npc.to_ascii_lowercase();
+        overridden_slots.entry(npc.clone()).or_default().insert(pick.slot);
+        for (ability, modifier) in data.index.ability_icons_for_slot(&pick.item, pick.slot) {
+            icons.insert((npc.clone(), 0, ability), modifier);
+        }
+    }
+    let empty_slots = std::collections::HashSet::new();
     for h in items {
         let persona = u8::from(crate::catalog::is_persona_slot(&h.slot));
-        let mods = data.index.ability_icons(&h.item);
-        if mods.is_empty() {
-            continue;
-        }
         for hero in &h.heroes {
             let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
             let npc = npc.to_ascii_lowercase();
-            for (ability, modifier) in &mods {
-                icons.entry((npc.clone(), persona, ability.clone())).or_insert_with(|| modifier.clone());
+            let skip = if persona == 0 {
+                overridden_slots.get(&npc).unwrap_or(&empty_slots)
+            } else {
+                &empty_slots
+            };
+            let mods = data.index.ability_icons_skipping(&h.item, skip);
+            for (ability, modifier) in mods {
+                icons.entry((npc.clone(), persona, ability)).or_insert(modifier);
             }
         }
     }

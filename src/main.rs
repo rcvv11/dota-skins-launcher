@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ability_fx;
 mod app;
 mod apply;
 mod attach;
@@ -35,11 +36,15 @@ mod slot_icons;
 mod styles;
 mod taunts;
 mod theme;
+mod tray;
+mod update;
 mod visuals;
 mod vpk;
 mod win;
 
 use eframe::egui;
+
+pub const WINDOW_TITLE: &str = concat!("Dota Skins Launcher ", env!("CARGO_PKG_VERSION"));
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--companion") {
@@ -58,8 +63,7 @@ fn main() -> eframe::Result<()> {
 
     // one launcher at a time (checked in the process that stays: the one that asked
     // for the rights has exited already)
-    const TITLE: &str = concat!("Dota Skins Launcher ", env!("CARGO_PKG_VERSION"));
-    if !win::single_instance(TITLE) {
+    if !win::single_instance(WINDOW_TITLE) {
         return Ok(());
     }
 
@@ -69,7 +73,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 780.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title(TITLE)
+            .with_title(WINDOW_TITLE)
             .with_icon(window_icon()),
         // the 3D preview needs a depth buffer
         depth_buffer: 24,

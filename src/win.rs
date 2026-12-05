@@ -80,6 +80,14 @@ pub fn relaunch_elevated() -> bool {
     unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), params.as_ptr(), dir.as_ptr(), 1) > 32 }
 }
 
+/// Opens an `https://` URL in the user's default browser.
+pub fn open_url(url: &str) {
+    let (op, target) = (wide("open"), wide(url));
+    unsafe {
+        ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+    }
+}
+
 /// Ends the process that owns `hwnd` (never this process).
 pub fn terminate_window_process(hwnd: HWND) {
     const PROCESS_TERMINATE: u32 = 0x0001;
@@ -115,6 +123,7 @@ extern "system" {
 /// (Two launchers both put on every in-game pick and wrote the swap table twice.)
 pub fn single_instance(title: &str) -> bool {
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     let name = wide("Local\\DotaSkinsLauncher");
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -128,6 +137,7 @@ pub fn single_instance(title: &str) -> bool {
     }
     if let Some(hwnd) = find_window(title) {
         unsafe {
+            ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }

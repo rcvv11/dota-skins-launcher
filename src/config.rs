@@ -31,6 +31,8 @@ pub struct Config {
     /// hero has no default file for that slot (see extract::requests).
     #[serde(default)]
     pub override_targets: std::collections::BTreeMap<String, String>,
+    /// Clicking the window close button hides the launcher into the system tray.
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Config {
@@ -48,6 +50,7 @@ impl Default for Config {
             favorites: Default::default(),
             catalog_build: String::new(),
             override_targets: Default::default(),
+            minimize_to_tray: true,
         }
     }
 }
@@ -63,6 +66,10 @@ pub struct Profile {
     /// picked on Dota's item page (see gems.rs). Absent = the item's own gem.
     #[serde(default)]
     pub gems: std::collections::BTreeMap<String, String>,
+    /// Chosen ability-effect override per `"{hero}|{slot}"` -> catalog item id
+    /// (independent of the worn wearable model, like Dota 2's Ability Effects).
+    #[serde(default)]
+    pub ability_effects: std::collections::BTreeMap<String, String>,
 }
 
 /// %APPDATA%\dota-skins

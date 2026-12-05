@@ -12,6 +12,10 @@ with presets, 3D previews, and in-game customization.
 
 `Windows x64` · `Rust / C++` · `RU / EN`
 
+<a href="https://discord.gg/vyTYqfvQY2">
+  <img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Join our Discord community">
+</a>
+
 </div>
 
 ---

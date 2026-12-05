@@ -12,6 +12,10 @@
 
 `Windows x64` · `Rust / C++` · `RU / EN`
 
+<a href="https://discord.gg/vyTYqfvQY2">
+  <img src="https://img.shields.io/badge/Discord-%D0%9F%D1%80%D0%B8%D1%81%D0%BE%D0%B5%D0%B4%D0%B8%D0%BD%D0%B8%D1%82%D1%8C%D1%81%D1%8F-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Присоединиться к нашему Discord-сообществу">
+</a>
+
 </div>
 
 ---

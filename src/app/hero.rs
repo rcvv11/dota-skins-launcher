@@ -25,6 +25,8 @@ const SLOT_ORDER: &[&str] = &[
 
 /// The "Sets" tile's key among the slots.
 const SETS: &str = "__sets";
+/// The "Ability Effects" tile's key among the slots.
+const ABILITY_FX: &str = "__ability_fx";
 
 fn slot_rank(slot: &str) -> (usize, usize, String) {
     let (base, persona) = match slot.strip_suffix("_persona_1") {
@@ -41,6 +43,9 @@ use crate::catalog::is_persona_slot;
 fn tile_label(slot: &str) -> String {
     if slot == SETS {
         return crate::tr!("Наборы", "Sets").to_string();
+    }
+    if slot == ABILITY_FX {
+        return crate::tr!("Эффекты способностей", "Ability Effects").to_string();
     }
     match slot.strip_suffix("_persona_1") {
         Some(base) => catalog::slot_label(base),
@@ -81,30 +86,42 @@ impl LauncherApp {
     fn hero_picker(&mut self, ctx: &egui::Context) {
         let query = self.search.trim().to_lowercase();
 
-        // hero -> (portrait, item count); portraits come from single-hero items
-        let mut heroes: std::collections::BTreeMap<String, (Option<String>, usize)> =
+        let selected = self.selected_ids();
+        let active_ab_fx = &self.profiles[self.active_index()].ability_effects;
+        // hero -> (portrait, item count, equipped count); portraits come from single-hero items
+        let mut heroes: std::collections::BTreeMap<String, (Option<String>, usize, usize)> =
             Default::default();
-        let mut general = 0usize;
+        let mut general = (0usize, 0usize);
         for skin in &self.catalog.skins {
+            let eq = usize::from(selected.contains(&skin.id));
             if skin.is_general() {
-                general += 1;
+                general.0 += 1;
+                general.1 += eq;
                 continue;
             }
             let names = skin.hero_names();
             for h in &names {
                 let entry = heroes.entry(h.to_string()).or_default();
                 entry.1 += 1;
+                entry.2 += eq;
                 if entry.0.is_none() && names.len() == 1 {
                     entry.0 = skin.preview.clone();
                 }
             }
         }
-        let mut tiles: Vec<(String, Option<String>, usize)> = Vec::new();
-        if general > 0 {
-            tiles.push((NO_HERO.to_string(), None, general));
+        for key in active_ab_fx.keys() {
+            if let Some((h, _)) = key.rsplit_once('|') {
+                if let Some(entry) = heroes.get_mut(h) {
+                    entry.2 += 1;
+                }
+            }
         }
-        tiles.extend(heroes.into_iter().map(|(h, (p, n))| (h, p, n)));
-        tiles.retain(|(h, _, _)| query.is_empty() || hero_title(h).to_lowercase().contains(&query));
+        let mut tiles: Vec<(String, Option<String>, usize, usize)> = Vec::new();
+        if general.0 > 0 {
+            tiles.push((NO_HERO.to_string(), None, general.0, general.1));
+        }
+        tiles.extend(heroes.into_iter().map(|(h, (p, n, eq))| (h, p, n, eq)));
+        tiles.retain(|(h, _, _, _)| query.is_empty() || hero_title(h).to_lowercase().contains(&query));
 
         // type-to-find: letters typed while no text field has the keyboard light up
         // the heroes whose names fit and dim the rest; Backspace takes a letter back,
@@ -164,6 +181,7 @@ impl LauncherApp {
         let typed_text = self.hero_typed.clone();
 
         let mut picked: Option<String> = None;
+        let mut clear_from_grid: Option<String> = None;
         if open_typed {
             if let Some(i) = matched {
                 picked = Some(tiles[i].0.clone());
@@ -208,13 +226,24 @@ impl LauncherApp {
                 for row in range {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
-                        for (k, (hero, portrait, count)) in
+                        for (k, (hero, portrait, count, eq)) in
                             tiles[row * cols..((row + 1) * cols).min(tiles.len())].iter().enumerate()
                         {
                             let key = format!("hero:{hero}");
                             let tex = icons.get(&key, None, portrait.as_deref().map(|p| assets.join(p)));
                             let mark = (!typed.is_empty()).then(|| matches.contains(&(row * cols + k)));
-                            if hero_tile(ui, w, hero_title(hero), *count, tex.as_ref(), hero == NO_HERO, mark).clicked() {
+                            let resp = hero_tile(ui, w, hero_title(hero), *count, *eq, tex.as_ref(), hero == NO_HERO, mark);
+                            if *eq > 0 {
+                                resp.context_menu(|ui| {
+                                    ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                                    let lbl = crate::trf!("Снять всё с героя ({eq})", "Remove all from hero ({eq})");
+                                    if ui.button(lbl).clicked() {
+                                        clear_from_grid = Some(hero.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            if resp.clicked() {
                                 picked = Some(hero.clone());
                             }
                         }
@@ -231,10 +260,50 @@ impl LauncherApp {
             self.hero_typed.clear();
         }
 
+        if let Some(h) = clear_from_grid {
+            self.clear_hero_items(&h);
+        }
         if let Some(h) = picked {
             self.hero_filter = h;
             self.hero_slot = None;
         }
+    }
+
+    /// Removes every selected item, style and prismatic gem of `hero` from the active preset.
+    fn clear_hero_items(&mut self, hero: &str) {
+        let items: Vec<(String, String)> = self
+            .catalog
+            .skins
+            .iter()
+            .filter(|s| belongs(s, hero))
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect();
+        let id_set: std::collections::HashSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        let idx = self.active_index();
+        let profile = &mut self.profiles[idx];
+        let before = profile.skins.len();
+        profile.skins.retain(|id| !id_set.contains(id.as_str()));
+        let removed = before.saturating_sub(profile.skins.len());
+        for (id, name) in &items {
+            profile.styles.remove(name);
+            profile.styles.remove(id);
+            profile.gems.remove(name);
+            profile.gems.remove(id);
+        }
+        if hero != NO_HERO {
+            profile.gems.remove(hero);
+            let prefix = format!("{hero}|");
+            profile.ability_effects.retain(|k, _| !k.starts_with(&prefix));
+        }
+        self.profiles_dirty = true;
+        self.set_status(
+            StatusKind::Ok,
+            crate::trf!(
+                "С героя {} сняты все предметы ({removed})",
+                "Removed all items from {} ({removed})",
+                hero_title(hero)
+            ),
+        );
     }
 
     // ------------------------------------------------------------ hero slots
@@ -289,10 +358,46 @@ impl LauncherApp {
         }
         let sets: Vec<(Skin, Vec<String>)> = self.hero_sets.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
         let set_worn = |members: &Vec<String>| members.iter().all(|m| selected.contains(m));
+
+        let ability_slot_cards: Vec<(crate::ability_fx::SlotInfo, Vec<&Skin>)> = if hero != NO_HERO && !persona {
+            crate::ability_fx::for_hero(hero)
+                .into_iter()
+                .filter_map(|info| {
+                    let mut list: Vec<&Skin> = all_skins
+                        .iter()
+                        .copied()
+                        .filter(|s| s.index.is_some_and(|d| info.defs.contains(&d)))
+                        .filter(|s| rarity.as_ref().map_or(true, |r| s.rarity == *r))
+                        .filter(|s| query.is_empty() || query.split_whitespace().all(|w| s.search.contains(w)))
+                        .collect();
+                    let has_any = all_skins
+                        .iter()
+                        .any(|s| s.index.is_some_and(|d| info.defs.contains(&d)));
+                    if !has_any {
+                        return None;
+                    }
+                    sort_skins(&mut list, self.sort);
+                    Some((info, list))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_ability_fx = self.profiles[self.active_index()].ability_effects.clone();
+        let ability_fx_prefix = format!("{hero}|");
+        let ability_fx_equipped = active_ability_fx
+            .keys()
+            .filter(|k| k.starts_with(&ability_fx_prefix))
+            .count();
+
         let active_slot = self
             .hero_slot
             .clone()
-            .filter(|s| slots.contains(s) || (s == SETS && !sets.is_empty()))
+            .filter(|s| {
+                slots.contains(s)
+                    || (s == SETS && !sets.is_empty())
+                    || (s == ABILITY_FX && !ability_slot_cards.is_empty())
+            })
             .or_else(|| slots.first().cloned())
             .unwrap_or_default();
         let set_cards: Vec<&(Skin, Vec<String>)> = sets
@@ -309,6 +414,7 @@ impl LauncherApp {
                 .find(|s| s.slot == slot && selected.contains(&s.id))
         };
         let equipped_count = slots.iter().filter(|s| equipped(s).is_some()).count();
+        let total_hero_equipped = all_skins.iter().filter(|s| selected.contains(&s.id)).count() + ability_fx_equipped;
 
         let mut options: Vec<&Skin> = skins
             .iter()
@@ -336,6 +442,8 @@ impl LauncherApp {
         let mut new_sort: Option<SortMode> = None;
         let mut open_hero_3d = false;
         let mut set_events: Vec<(String, Vec<String>)> = Vec::new();
+        let mut ability_fx_events: Vec<(u32, Option<String>)> = Vec::new();
+        let mut clear_all_ability_fx = false;
         let favorites = &self.config.favorites;
         let active_styles = self.profiles[self.active_index()].styles.clone();
         let has_cli = self.vrf_cli.is_some();
@@ -398,9 +506,12 @@ impl LauncherApp {
                     } else {
                         crate::tr!("Снять всё с героя", "Remove everything from the hero")
                     };
-                    if equipped_count > 0
-                        && theme::button(ui, None, label, egui::Vec2::ZERO, Kind::Danger)
-                            .on_hover_text(crate::tr!("Снять с героя все предметы этого пресета", "Take all of this preset's items off the hero"))
+                    if total_hero_equipped > 0
+                        && theme::button(ui, Some(Icon::Revert), label, egui::Vec2::ZERO, Kind::Danger)
+                            .on_hover_text(crate::tr!(
+                                "Снять с героя все предметы, стили и гемы текущего пресета",
+                                "Remove all of this preset's items, styles and gems from the hero"
+                            ))
                             .clicked()
                     {
                         clear_hero = true;
@@ -443,19 +554,33 @@ impl LauncherApp {
                         tiles.push(SETS.to_string());
                     }
                     tiles.extend(slots.iter().cloned());
+                    if !ability_slot_cards.is_empty() {
+                        tiles.push(ABILITY_FX.to_string());
+                    }
                     for row in tiles.chunks(cols) {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = GAP;
                             for slot in row {
                                 let item = if slot == SETS {
                                     sets.iter().find(|(_, m)| set_worn(m)).map(|(c, _)| c)
+                                } else if slot == ABILITY_FX {
+                                    ability_slot_cards.iter().find_map(|(info, _)| {
+                                        let id = active_ability_fx.get(&crate::ability_fx::key(hero, info.slot))?;
+                                        all_skins.iter().copied().find(|s| &s.id == id)
+                                    })
                                 } else {
                                     equipped(slot)
                                 };
                                 let tex = item.and_then(|s| {
                                     icons.get(&s.id, s.icon.as_deref(), s.preview.as_deref().map(|p| assets.join(p)))
                                 });
-                                let count = if slot == SETS { sets.len() } else { skins.iter().filter(|s| &s.slot == slot).count() };
+                                let count = if slot == SETS {
+                                    sets.len()
+                                } else if slot == ABILITY_FX {
+                                    ability_slot_cards.len()
+                                } else {
+                                    skins.iter().filter(|s| &s.slot == slot).count()
+                                };
                                 if slot_tile(ui, w, slot, item, tex.as_ref(), count, *slot == active_slot)
                                     .clicked()
                                 {
@@ -478,7 +603,13 @@ impl LauncherApp {
                         ui.label(
                             egui::RichText::new(crate::trf!(
                                 "вариантов: {}", "variants: {}",
-                                if active_slot == SETS { set_cards.len() } else { options.len() }
+                                if active_slot == SETS {
+                                    set_cards.len()
+                                } else if active_slot == ABILITY_FX {
+                                    ability_slot_cards.iter().map(|(_, list)| list.len()).sum()
+                                } else {
+                                    options.len()
+                                }
                             ))
                             .size(12.5)
                             .color(theme::TEXT_FAINT),
@@ -488,7 +619,23 @@ impl LauncherApp {
                             if let Some(s) = sort_combo(ui, "hero_sort", sort) {
                                 new_sort = Some(s);
                             }
-                            if let Some(id) = &current {
+                            if active_slot == ABILITY_FX && ability_fx_equipped > 0 {
+                                if theme::button(
+                                    ui,
+                                    Some(Icon::Revert),
+                                    crate::tr!("Сбросить все эффекты", "Reset all effects"),
+                                    egui::Vec2::ZERO,
+                                    Kind::Secondary,
+                                )
+                                .on_hover_text(crate::tr!(
+                                    "Вернуть эффекты способностей от надетых предметов",
+                                    "Use ability effects from worn items again"
+                                ))
+                                .clicked()
+                                {
+                                    clear_all_ability_fx = true;
+                                }
+                            } else if let Some(id) = &current {
                                 if theme::button(ui, Some(Icon::Revert), crate::tr!("Вернуть стандартный", "Back to default"), egui::Vec2::ZERO, Kind::Secondary)
                                     .on_hover_text(crate::tr!("Убрать выбранный предмет из этого слота", "Remove the selected item from this slot"))
                                     .clicked()
@@ -514,6 +661,89 @@ impl LauncherApp {
                     });
                     ui.add_space(14.0);
 
+                    if active_slot == ABILITY_FX {
+                        ui.label(
+                            egui::RichText::new(crate::tr!(
+                                "Выберите эффекты и иконки способностей отдельно от надетых моделей (как в арсенале Dota 2).",
+                                "Choose spell effects and ability icons independently from worn models (like Dota 2's armory)."
+                            ))
+                            .size(12.5)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(10.0);
+                        let avail = ui.available_width() - 8.0;
+                        let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
+                        let card_w = (avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
+                        for (info, list) in &ability_slot_cards {
+                            if list.is_empty() {
+                                continue;
+                            }
+                            let key = crate::ability_fx::key(hero, info.slot);
+                            let chosen_id = active_ability_fx.get(&key);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(info.label())
+                                        .font(bold_font(14.5))
+                                        .color(theme::TEXT),
+                                );
+                                if chosen_id.is_some() {
+                                    ui.add_space(6.0);
+                                    if theme::button(
+                                        ui,
+                                        Some(Icon::Revert),
+                                        crate::tr!("От надетого предмета", "From worn item"),
+                                        egui::vec2(0.0, 24.0),
+                                        Kind::Ghost,
+                                    )
+                                    .clicked()
+                                    {
+                                        ability_fx_events.push((info.slot, None));
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(crate::tr!("(от надетого предмета)", "(from worn item)"))
+                                            .size(12.0)
+                                            .color(theme::TEXT_FAINT),
+                                    );
+                                }
+                            });
+                            ui.add_space(6.0);
+                            for row in list.chunks(cols) {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = CARD_GAP;
+                                    for skin in row {
+                                        let is_selected = chosen_id.is_some_and(|id| id == &skin.id);
+                                        let probe = ui.available_rect_before_wrap();
+                                        let visible = ui.is_rect_visible(Rect::from_min_size(
+                                            probe.min,
+                                            egui::vec2(card_w, CARD_H),
+                                        ));
+                                        let tex = if visible {
+                                            icons.get(&skin.id, skin.icon.as_deref(), skin.preview.as_deref().map(|p| assets.join(p)))
+                                        } else {
+                                            None
+                                        };
+                                        let can_3d = has_cli && cat.can_preview(skin);
+                                        let is_fav = favorites.contains(&skin.id);
+                                        let styles = crate::styles::of(&skin.name);
+                                        let style = active_styles.get(&skin.name).copied().unwrap_or(0);
+                                        let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style);
+                                        match action {
+                                            CardAction::Toggle => {
+                                                let next = if is_selected { None } else { Some(skin.id.clone()) };
+                                                ability_fx_events.push((info.slot, next));
+                                            }
+                                            CardAction::None => {}
+                                            other => events.push((skin.id.clone(), other)),
+                                        }
+                                    }
+                                });
+                                ui.add_space(CARD_GAP);
+                            }
+                            ui.add_space(6.0);
+                        }
+                        return;
+                    }
                     if active_slot == SETS {
                         let avail = ui.available_width() - 8.0;
                         let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
@@ -589,17 +819,60 @@ impl LauncherApp {
             self.rarity_filter = r;
         }
         if clear_hero {
-            let ids: Vec<String> = self
-                .catalog
-                .skins
-                .iter()
-                .filter(|s| belongs(s, hero))
-                .map(|s| s.id.clone())
-                .collect();
+            self.clear_hero_items(hero);
+        }
+        if clear_all_ability_fx {
             let idx = self.active_index();
-            self.profiles[idx].skins.retain(|id| !ids.contains(id));
+            let prefix = format!("{hero}|");
+            self.profiles[idx].ability_effects.retain(|k, _| !k.starts_with(&prefix));
             self.profiles_dirty = true;
-            self.set_status(StatusKind::Ok, crate::trf!("С героя {} сняты все предметы", "All items removed from {}", hero_title(hero)));
+            self.set_status(
+                StatusKind::Ok,
+                crate::trf!(
+                    "Эффекты способностей {} сброшены к надетым предметам",
+                    "{} ability effects reset to worn items",
+                    hero_title(hero)
+                ),
+            );
+        }
+        for (slot, next) in ability_fx_events {
+            let idx = self.active_index();
+            let key = crate::ability_fx::key(hero, slot);
+            match next {
+                Some(id) => {
+                    let name = self
+                        .catalog
+                        .skins
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    self.profiles[idx].ability_effects.insert(key, id);
+                    self.set_status(
+                        StatusKind::Ok,
+                        crate::trf!(
+                            "Эффект способности {} ({}): {}",
+                            "Ability {} effect ({}): {}",
+                            slot,
+                            hero_title(hero),
+                            name
+                        ),
+                    );
+                }
+                None => {
+                    self.profiles[idx].ability_effects.remove(&key);
+                    self.set_status(
+                        StatusKind::Ok,
+                        crate::trf!(
+                            "Эффект способности {} ({}) возвращён к надетому предмету",
+                            "Ability {} effect ({}) reset to worn item",
+                            slot,
+                            hero_title(hero)
+                        ),
+                    );
+                }
+            }
+            self.profiles_dirty = true;
         }
         for id in toggles {
             self.toggle_skin(&id);
@@ -627,11 +900,13 @@ fn content_panel(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A hero in the picker: the picture fills the tile, the name sits on its shaded
 /// bottom; the general items' tile has no picture.
+#[allow(clippy::too_many_arguments)]
 fn hero_tile(
     ui: &mut egui::Ui,
     w: f32,
     name: &str,
     count: usize,
+    equipped: usize,
     tex: Option<&egui::TextureHandle>,
     general: bool,
     mark: Option<bool>,
@@ -680,7 +955,25 @@ fn hero_tile(
             Color32::WHITE,
         );
         let outline = theme::lerp_color(Color32::from_white_alpha(14), Color32::from_white_alpha(80), hover);
+        let outline = if equipped > 0 {
+            theme::lerp_color(theme::EQUIPPED.gamma_multiply(0.55), theme::EQUIPPED, hover)
+        } else {
+            outline
+        };
         p.rect_stroke(rect, r, Stroke::new(1.0_f32, theme::lerp_color(outline, theme::ACCENT_HI, lit_t)));
+        if equipped > 0 {
+            let txt = equipped.to_string();
+            let eg = theme::galley(ui, &txt, bold_font(10.5), Color32::WHITE, 40.0);
+            let pill_w = (eg.size().x + 12.0).max(20.0);
+            let pill = Rect::from_min_size(Pos2::new(rect.max.x - pill_w - 7.0, rect.min.y + 7.0), egui::vec2(pill_w, 18.0));
+            p.rect_filled(pill, Rounding::same(9.0), Color32::from_black_alpha(190));
+            p.rect_stroke(pill, Rounding::same(9.0), Stroke::new(1.0_f32, theme::EQUIPPED.gamma_multiply(0.85)));
+            p.galley(
+                Pos2::new(pill.center().x - eg.size().x / 2.0, pill.center().y - eg.size().y / 2.0),
+                eg,
+                theme::EQUIPPED,
+            );
+        }
         if lit_t > 0.01 {
             p.rect_stroke(rect, r, Stroke::new(2.0 * lit_t, theme::ACCENT_HI));
         }
