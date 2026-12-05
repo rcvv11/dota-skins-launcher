@@ -42,6 +42,10 @@ extern "system" {
     fn GetCurrentProcess() -> isize;
     fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
+    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> isize;
+    fn FindNextChangeNotification(handle: isize) -> i32;
+    fn FindCloseChangeNotification(handle: isize) -> i32;
+    fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -283,4 +287,66 @@ pub fn read_hkcu_string(subkey: &str, value: &str) -> Option<String> {
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Event-driven directory watcher (`FindFirstChangeNotificationW`) for file
+/// creation, rename, and write events without periodic stat polling.
+pub struct DirWatcher(isize);
+
+impl DirWatcher {
+    pub fn new(dir: &std::path::Path) -> Option<Self> {
+        const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+        const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+        let path = wide(&dir.to_string_lossy());
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                path.as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        };
+        if h == 0 || h == -1 {
+            None
+        } else {
+            Some(Self(h))
+        }
+    }
+
+    /// Blocks until a file changes in the watched directory or `timeout_ms` elapses.
+    /// Returns `true` when woken by a filesystem change.
+    pub fn wait(&self, timeout_ms: u32) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        let r = unsafe { WaitForSingleObject(self.0, timeout_ms) };
+        if r == WAIT_OBJECT_0 {
+            unsafe { FindNextChangeNotification(self.0) };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != -1 {
+            unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
+}
+
+/// Blocks until `pid` exits using a `SYNCHRONIZE` wait handle (zero polling).
+/// Returns `true` if we waited on the process handle, or `false` if the handle
+/// could not be opened.
+pub fn wait_for_process_exit(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let _ = WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+        true
+    }
 }

@@ -31,8 +31,8 @@ pub struct Config {
     /// hero has no default file for that slot (see extract::requests).
     #[serde(default)]
     pub override_targets: std::collections::BTreeMap<String, String>,
-    /// Clicking the window close button hides the launcher into the system tray.
-    pub minimize_to_tray: bool,
+    /// Hide the launcher into the system tray after launching Dota 2.
+    pub minimize_to_tray_on_launch: bool,
 }
 
 impl Default for Config {
@@ -50,7 +50,7 @@ impl Default for Config {
             favorites: Default::default(),
             catalog_build: String::new(),
             override_targets: Default::default(),
-            minimize_to_tray: true,
+            minimize_to_tray_on_launch: false,
         }
     }
 }

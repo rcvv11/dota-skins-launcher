@@ -52,6 +52,11 @@ fn run(ctx: egui::Context) {
     let mut enabled = config::load_config().memory_swap;
     let mut slow_check = Instant::now();
     let mut equips_mtime: Option<SystemTime> = None;
+    let equips_path = crate::picks::equips_path();
+    let mut watcher = equips_path.parent().and_then(|dir| {
+        let _ = std::fs::create_dir_all(dir);
+        win::DirWatcher::new(dir)
+    });
     // presses made before the launcher started are not replayed
     let mut handled = crate::picks::latest_equip().map_or(0, |p| p.tick);
 
@@ -61,7 +66,7 @@ fn run(ctx: egui::Context) {
             enabled = config::load_config().memory_swap;
         }
 
-        let mtime = std::fs::metadata(crate::picks::equips_path()).and_then(|m| m.modified()).ok();
+        let mtime = std::fs::metadata(&equips_path).and_then(|m| m.modified()).ok();
         if mtime != equips_mtime {
             equips_mtime = mtime;
             // every press since last time, in order: while one was being applied,
@@ -140,7 +145,17 @@ fn run(ctx: egui::Context) {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(30));
+        if let Some(w) = &watcher {
+            if w.wait(2000) {
+                // Brief settle so temp-file write + rename finishes before reading.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(dir) = equips_path.parent() {
+                watcher = win::DirWatcher::new(dir);
+            }
+        }
     }
 }
 

@@ -95,8 +95,11 @@ struct Rules {
     // npc -> wearable definition -> the selected slot's effective model. Applied
     // to local live entities only, regardless of the account's cached inventory.
     std::unordered_map<std::string, std::unordered_map<int, std::string>> wearableModels;
+    bool hasOtherExt = false;
+    uint64_t epoch = 0;
 };
 static Rules* g_rules = new Rules();
+static volatile LONG g_rulesHasOtherExt = 0;
 static std::string g_lang = "ru";  // language of the interface buttons
 static SRWLOCK g_rulesLock = SRWLOCK_INIT;
 static const char* kHiddenModel = "models/development/invisiblebox.vmdl";
@@ -115,30 +118,49 @@ static std::string HeroKey(const std::string& name);
 
 enum RuleMode { kRuleAlways, kRuleMatch, kRuleMenu, kRuleAccount };
 
+static inline bool EndsWithI(const char* s, size_t len, const char* suf, size_t sufLen) {
+    return len > sufLen && _stricmp(s + len - sufLen, suf) == 0;
+}
+
+static inline bool HasSwappableExt(const char* s, size_t len) {
+    if (len >= 5 && (EndsWithI(s, len, ".vmdl", 5) || EndsWithI(s, len, ".vpcf", 5) || EndsWithI(s, len, ".vmat", 5)))
+        return true;
+    if (len >= 7 && (EndsWithI(s, len, ".vmdl_c", 7) || EndsWithI(s, len, ".vpcf_c", 7) || EndsWithI(s, len, ".vmat_c", 7)))
+        return true;
+    return false;
+}
+
 static void AddRule(Rules& rules, const std::string& from, const std::string& to, const std::string& heroes, RuleMode mode) {
     std::string f = Normalize(from), t = Normalize(to);
     if (f.empty() || t.empty() || f == t) return;
+    rules.epoch++;
     if (f == "hide") {
         if (t.back() != '/') t += '/';
         rules.hiddenPrefixes.push_back(t);
     } else if (t == "keep") {
         rules.keep.insert(f);
-    } else if (mode == kRuleAccount) {
-        if (rules.accountReplacements.emplace(f, t).second)
-            for (auto& h : Split(heroes, ','))
-                if (!h.empty()) rules.accountHeroes[f].push_back(Normalize(h));
-    } else if (mode == kRuleMatch) {
-        if (rules.matchReplacements.emplace(f, t).second) {
-            for (auto& h : Split(heroes, ','))
-                if (!h.empty()) rules.matchHeroes[f].push_back(Normalize(h));
-            if (!rules.heroes.count(f)) rules.heroes[f] = rules.matchHeroes[f];
+    } else {
+        if (!HasSwappableExt(f.c_str(), f.size())) {
+            rules.hasOtherExt = true;
+            InterlockedExchange(&g_rulesHasOtherExt, 1);
         }
-    } else if (rules.replacements.emplace(f, t).second) {  // the first swap of a file wins, as in the file mode
-        auto& list = rules.heroes[f];
-        list.clear();
-        for (auto& h : Split(heroes, ','))
-            if (!h.empty()) list.push_back(Normalize(h));
-        if (mode == kRuleMenu) rules.menuOnly.insert(f);
+        if (mode == kRuleAccount) {
+            if (rules.accountReplacements.emplace(f, t).second)
+                for (auto& h : Split(heroes, ','))
+                    if (!h.empty()) rules.accountHeroes[f].push_back(Normalize(h));
+        } else if (mode == kRuleMatch) {
+            if (rules.matchReplacements.emplace(f, t).second) {
+                for (auto& h : Split(heroes, ','))
+                    if (!h.empty()) rules.matchHeroes[f].push_back(Normalize(h));
+                if (!rules.heroes.count(f)) rules.heroes[f] = rules.matchHeroes[f];
+            }
+        } else if (rules.replacements.emplace(f, t).second) {  // the first swap of a file wins, as in the file mode
+            auto& list = rules.heroes[f];
+            list.clear();
+            for (auto& h : Split(heroes, ','))
+                if (!h.empty()) list.push_back(Normalize(h));
+            if (mode == kRuleMenu) rules.menuOnly.insert(f);
+        }
     }
 }
 
@@ -1001,6 +1023,7 @@ static bool LoadConfig(const std::string& path) {
     g_lang = (lang == "en") ? "en" : "ru";
     Rules* old = g_rules;
     g_rules = fresh;
+    InterlockedExchange(&g_rulesHasOtherExt, fresh->hasOtherExt ? 1 : 0);
     ReleaseSRWLockExclusive(&g_rulesLock);
     InterlockedIncrement(&g_rulesVersion);
     {
@@ -1111,8 +1134,18 @@ static DWORD WINAPI WatchConfig(LPVOID) {
     FILETIME requestTime{};
     FileTime(catalog, catalogTime);
     FileTime(cfg, last);
+    HANDLE dirWatch = FindFirstChangeNotificationA(
+        g_appDir.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
     for (;;) {
-        Sleep(50);
+        if (dirWatch != INVALID_HANDLE_VALUE) {
+            DWORD w = WaitForSingleObject(dirWatch, 500);
+            if (w == WAIT_OBJECT_0) {
+                FindNextChangeNotification(dirWatch);
+                Sleep(10);  // coalesce temp-file write + rename
+            }
+        } else {
+            Sleep(50);
+        }
         FILETIME now;
         if (FileTime(catalog, now) && CompareFileTime(&now, &catalogTime) != 0) {
             if (LoadQuickCatalog(catalog)) catalogTime = now;
@@ -1181,6 +1214,9 @@ static const char kOwnPrefix[] = "dsl_own/";
 static const size_t kOwnPrefixLen = sizeof(kOwnPrefix) - 1;
 
 static void RememberRead(const char* fileName, const std::string& replacement) {
+    if (!fileName) return;
+    size_t rawLen = strlen(fileName);
+    if (rawLen < 7 || !HasSwappableExt(fileName, rawLen) || _strnicmp(fileName, kOwnPrefix, kOwnPrefixLen) == 0) return;
     std::string name = Normalize(fileName);
     if (name.size() < 7 || name.compare(name.size() - 2, 2, "_c") != 0 || name.compare(0, kOwnPrefixLen, kOwnPrefix) == 0) return;
     name.resize(name.size() - 2);
@@ -1205,42 +1241,30 @@ static bool ReadAsOther(const std::string& name) {
 }
 
 static void HookedInitForFileRead(void* self, void* binding, uintptr_t priority, uintptr_t flag, const char* fileName) {
-    std::string replacement;
-    {
-        // an own copy ("dsl_own/<name>"): the file of <name> itself
-        std::string own;
-        if (fileName && fileName[0]) {
-            own = fileName;
-        } else {
-            StackBufferString name;
-            auto getName = (*(GetFileNameFn**)g_ResourceSystem)[0x180 / 8];
-            getName(g_ResourceSystem, binding, &name, 0);
-            own = BufStr_Get(&name);
-        }
-        if (_strnicmp(own.c_str(), kOwnPrefix, kOwnPrefixLen) == 0) {
-            std::string real = own.substr(kOwnPrefixLen);
-            Log("[+] %s: its own file %s", own.c_str(), real.c_str());
-            return g_OrigInitForFileRead(self, binding, priority, flag, real.c_str());
-        }
-    }
-    if (fileName && fileName[0]) {
-        bool swapped = FindReplacementFile(fileName, replacement);
-        RememberRead(fileName, swapped ? replacement : std::string());
-        if (swapped) {
-            Log("[+] %s -> %s", fileName, replacement.c_str());
-            return g_OrigInitForFileRead(self, binding, priority, flag, replacement.c_str());
-        }
-    } else {
-        StackBufferString name;
+    StackBufferString nameBuf;
+    const char* cur = fileName;
+    if (!cur || !cur[0]) {
         auto getName = (*(GetFileNameFn**)g_ResourceSystem)[0x180 / 8];
-        getName(g_ResourceSystem, binding, &name, 0);
-        const char* cur = BufStr_Get(&name);
-        bool swapped = cur[0] && FindReplacementFile(cur, replacement);
-        if (cur[0]) RememberRead(cur, swapped ? replacement : std::string());
-        if (swapped) {
-            Log("[+] %s -> %s", cur, replacement.c_str());
-            return g_OrigInitForFileRead(self, binding, priority, flag, replacement.c_str());
-        }
+        getName(g_ResourceSystem, binding, &nameBuf, 0);
+        cur = BufStr_Get(&nameBuf);
+    }
+    if (!cur || !cur[0]) return g_OrigInitForFileRead(self, binding, priority, flag, fileName);
+    // an own copy ("dsl_own/<name>"): the file of <name> itself
+    if (_strnicmp(cur, kOwnPrefix, kOwnPrefixLen) == 0) {
+        const char* real = cur + kOwnPrefixLen;
+        Log("[+] %s: its own file %s", cur, real);
+        return g_OrigInitForFileRead(self, binding, priority, flag, real);
+    }
+    size_t len = strlen(cur);
+    bool swappable = HasSwappableExt(cur, len);
+    if (!swappable && !g_rulesHasOtherExt)
+        return g_OrigInitForFileRead(self, binding, priority, flag, fileName);
+    std::string replacement;
+    bool swapped = FindReplacementFile(cur, replacement);
+    if (swappable) RememberRead(cur, swapped ? replacement : std::string());
+    if (swapped) {
+        Log("[+] %s -> %s", cur, replacement.c_str());
+        return g_OrigInitForFileRead(self, binding, priority, flag, replacement.c_str());
     }
     g_OrigInitForFileRead(self, binding, priority, flag, fileName);
 }
@@ -1408,9 +1432,17 @@ static void LoadStandInNow(void* rs, ResourceName* name) {
 static bool PersonaModelFor(const char* name, std::string& out);
 
 static void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
-    if (name) LoadStandInNow(rs, name);
-    if (name && g_SetResourceName && g_BlockingLoad && !t_inJitLoad && CurrentUiState() != kUiLoading) {
-        std::string path = Normalize(BufStr_Get(name));
+    if (!name) return g_OrigFindOrRegister(rs, name, flag);
+    const char* cur = BufStr_Get(name);
+    size_t len = strlen(cur);
+    if (len <= 5) return g_OrigFindOrRegister(rs, name, flag);
+    bool isVmdl = EndsWithI(cur, len, ".vmdl", 5) || EndsWithI(cur, len, ".vmdl_c", 7);
+    bool isVmat = !isVmdl && (EndsWithI(cur, len, ".vmat", 5) || EndsWithI(cur, len, ".vmat_c", 7));
+    bool isVpcf = !isVmdl && !isVmat && (EndsWithI(cur, len, ".vpcf", 5) || EndsWithI(cur, len, ".vpcf_c", 7));
+    if (!isVmdl && !isVmat && !isVpcf) return g_OrigFindOrRegister(rs, name, flag);
+    if (isVmdl) LoadStandInNow(rs, name);
+    if (isVmdl && (g_inMenu || g_preGame) && g_SetResourceName && g_BlockingLoad && !t_inJitLoad && CurrentUiState() != kUiLoading) {
+        std::string path = Normalize(cur);
         if (path.size() > 2 && path.compare(path.size() - 2, 2, "_c") == 0) path.resize(path.size() - 2);
         // A previous preset may have cached this file with another item's data.
         // Models requested by the newly equipped item get an independent binding.
@@ -1442,16 +1474,16 @@ static void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) 
     // made again, the hero at its spawn, its illusions) so wears the persona from the start,
     // its pieces on the persona's bones. (Never read into the files, and not put on live:
     // a body changed under its pieces left them on the old bones.)
-    if (name && g_SetResourceName && !g_inMenu && !g_preGame && CurrentUiState() != kUiLoading) {
+    if (isVmdl && g_SetResourceName && !g_inMenu && !g_preGame && CurrentUiState() != kUiLoading) {
         std::string repl;
-        if (PersonaModelFor(BufStr_Get(name), repl)) {
+        if (PersonaModelFor(cur, repl)) {
             ResourceName other;
             if (g_SetResourceName(&other, repl.c_str())) {
                 void* r = g_OrigFindOrRegister(rs, &other, flag);
                 if (r) {
                     static std::set<std::string> noted;
                     static SRWLOCK notedLock = SRWLOCK_INIT;
-                    std::string from = Normalize(BufStr_Get(name));
+                    std::string from = Normalize(cur);
                     AcquireSRWLockExclusive(&notedLock);
                     bool first = noted.insert(from).second;
                     ReleaseSRWLockExclusive(&notedLock);
@@ -1463,9 +1495,7 @@ static void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) 
     }
     // in the menu and in a match: a resource loaded before the pick (emblem ring, screen
     // shader) stays in the cache with the old swap otherwise
-    if (name && g_SetResourceName) {
-        const char* cur = BufStr_Get(name);
-        size_t len = strlen(cur);
+    if (g_SetResourceName && IsSwappableResource(cur)) {
         std::string repl;
         // not effects in a match: a regular match gives only what its manifest holds, and
         // an item's effect asked for by its own name came back as the error effect (red
@@ -1474,15 +1504,15 @@ static void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) 
         // match's loading screen either, though the script still says "menu" there: the
         // match registers its resources then (lane creeps), and an original handed out as
         // its replacement was never registered: "not in the system", the error model
-        bool material = len > 5 && _stricmp(cur + len - 5, ".vmat") == 0;
-        if (len > 5 && IsSwappableResource(cur) && (MenuShown() || material) && FindReplacementFile(cur, repl) && IsResident(repl)) {
+        bool material = EndsWithI(cur, len, ".vmat", 5);
+        bool menu = MenuShown();
+        if ((menu || material) && FindReplacementFile(cur, repl) && IsResident(repl)) {
             ResourceName other;
             if (g_SetResourceName(&other, repl.c_str())) {
                 void* r = g_OrigFindOrRegister(rs, &other, flag);
                 if (r) { InterlockedIncrement(&g_substituted); return r; }
             }
-        } else if (len > 5 && IsSwappableResource(cur) && MenuShown() && _strnicmp(cur, kOwnPrefix, kOwnPrefixLen) != 0 &&
-                   !FindReplacementFile(cur, repl)) {
+        } else if (menu && _strnicmp(cur, kOwnPrefix, kOwnPrefixLen) != 0 && !FindReplacementFile(cur, repl)) {
             // no swap now, its file read as an item's before (the item taken out): its own copy
             std::string n = Normalize(cur);
             std::string own = kOwnPrefix + n;
@@ -2131,16 +2161,34 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
     return n.indexOf("npc_dota_hero_") === 0 ? n : "";
   };
   function tick() {
+    var nextDelay = 0.5;
     try {
       if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
       root.SetAttributeString("dsl_hb", "" + Date.now());
-      var pages = root.FindChildrenWithClassTraverse("DashboardPage");
-      // the strategy screen's «Loadout» tabs: the hero page's cosmetic picker in the HUD
-      if (loopKind === "hud") {
-        ["HeroCosmeticPicker", "GlobalCosmeticPicker"].forEach(function (id) {
-          var pk = root.FindChildTraverse(id);
-          if (pk) pages.push(pk);
-        });
+      var inMenu = false;
+      try { inMenu = typeof Game !== "undefined" && Game.GetState() === 0; } catch (e2) {}
+      if (inMenu !== lastMenu) { lastMenu = inMenu; $.Msg("DSL_MENU " + (inMenu ? 1 : 0)); }
+      // a match before its game starts (pick, strategy): the strategy screen's persona switch
+      var preGame = false;
+      if (!inMenu) {
+        preGame = true;
+        try { preGame = Game.GameStateIsBefore(DOTA_GameState.DOTA_GAMERULES_STATE_PRE_GAME); } catch (eG) {}
+        if (preGame !== lastPreGame) { lastPreGame = preGame; $.Msg("DSL_PREGAME " + (preGame ? 1 : 0)); }
+      } else {
+        lastPreGame = null;
+      }
+      var inActiveMatch = !inMenu && !preGame;
+      var dashHidden = inActiveMatch && loopKind === "dash" && (!root.visible || root.BHasClass("Hidden"));
+      var pages = [];
+      if (!inActiveMatch || (loopKind === "dash" && !dashHidden)) {
+        pages = root.FindChildrenWithClassTraverse("DashboardPage");
+        // the strategy screen's «Loadout» tabs: the hero page's cosmetic picker in the HUD
+        if (loopKind === "hud") {
+          ["HeroCosmeticPicker", "GlobalCosmeticPicker"].forEach(function (id) {
+            var pk = root.FindChildTraverse(id);
+            if (pk) pages.push(pk);
+          });
+        }
       }
       var types = [];
       for (var i = 0; i < pages.length; i++) {
@@ -2341,17 +2389,6 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
         }
         if (added) types.push(hp.paneltype + " buttons +" + added);
       }
-      var inMenu = false;
-      try { inMenu = typeof Game !== "undefined" && Game.GetState() === 0; } catch (e2) {}
-      if (inMenu !== lastMenu) { lastMenu = inMenu; $.Msg("DSL_MENU " + (inMenu ? 1 : 0)); }
-      // a match before its game starts (pick, strategy): the strategy screen's persona switch
-      if (!inMenu) {
-        var preGame = true;
-        try { preGame = Game.GameStateIsBefore(DOTA_GameState.DOTA_GAMERULES_STATE_PRE_GAME); } catch (eG) {}
-        if (preGame !== lastPreGame) { lastPreGame = preGame; $.Msg("DSL_PREGAME " + (preGame ? 1 : 0)); }
-      } else {
-        lastPreGame = null;
-      }
       // your hero in a match (for taunts): entity index and unit name
       if (!inMenu) {
         var heroWhy = "";
@@ -2399,7 +2436,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
           }
         } catch (e12) { $.Msg("DSL_LOG persona error " + e12); }
         try { DSLGemTick(root); DSLGemStoreTick(root); } catch (e13) { $.Msg("DSL_LOG gem error " + e13); }
-      } else if (loopKind === "hud") {
+      } else if (loopKind === "hud" && preGame) {
         // the strategy screen's switch (the hero you play)
         try {
           var strat = root.FindChildTraverse("StrategyScreen");
@@ -2410,18 +2447,19 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
         } catch (e14) { $.Msg("DSL_LOG strategy persona error " + e14); }
       }
       // item glows: on your own hero in a match, on the hero models in the menu
-      $.Msg("DSL_GTICK " + loopKind);
+      if (!inActiveMatch || loopKind === "hud") $.Msg("DSL_GTICK " + loopKind);
       // glows from one loop: the menu's in the menu, the HUD's in a match (the other one
       // forgets its effects: their models go away with the map change)
       // (in a match the DLL creates them: the game gives scripts no entities there)
       if (loopKind === "dash" && inMenu) DSLGlowTick(inMenu); else DSLForgetGlows();
-      if (inMenu || loopKind === "hud") DSLSlotTick();
+      if (inMenu || (preGame && loopKind === "hud")) DSLSlotTick();
+      if (dashHidden) nextDelay = 2.0;
       var log = types.filter(function (t) { return t.indexOf("DOTA") !== 0; }).join(", ");
       if (log && log !== last) { last = log; $.Msg("DSL_LOG " + log); }
     } catch (e) {
       $.Msg("DSL_LOG error " + e);
     }
-    $.Schedule(0.5, tick);
+    $.Schedule(nextDelay, tick);
   }
   // the row's item definition index: a property of the DOTAEconItem element
   DSLItemDef = function (row) {
@@ -3052,6 +3090,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
   // have unlocked only), and the dots show the preset's style
   var setStyleTicks = 0;
   function setStylesTick() {
+    if (!lastMenu || loopKind !== "dash") return;
     if (++setStyleTicks % 2) return;
     var root = $.GetContextPanel();
     while (root.GetParent()) root = root.GetParent();
@@ -3116,6 +3155,25 @@ if (typeof DSLTxt === "undefined") DSLTxt = { select: "SELECT", selected: "SELEC
     }
   }
   function hoverTick() {
+    var inActiveMatch = lastMenu === false && lastPreGame === false;
+    if (inActiveMatch) {
+      if (loopKind === "dash" && (!root.IsValid() || !root.visible || root.BHasClass("Hidden"))) {
+        $.Schedule(0.5, hoverTick);
+        return;
+      }
+      if (loopKind === "hud") {
+        if (root.IsValid() && root.GetAttributeString("dsl_loop", "") === me)
+          $.Msg("DSL_TICK " + loopKind + "|" + (DSLTextInputActive(root) ? "1" : "0"));
+        if (!lastPicked) {
+          try {
+            var pickedHero0 = Players.GetPlayerSelectedHero ? Players.GetPlayerSelectedHero(Players.GetLocalPlayer()) : "";
+            if (pickedHero0 && pickedHero0.indexOf("npc_dota_hero_") === 0) { lastPicked = pickedHero0; $.Msg("DSL_PICKED " + pickedHero0); }
+          } catch (ePick0) {}
+        }
+        $.Schedule(0.15, hoverTick);
+        return;
+      }
+    }
     ownStyleTick();
     hidePrices();
     setStylesTick();
@@ -5232,17 +5290,23 @@ static int EntityIndexOf(const uint8_t* ent) {
     return id ? (int)(*(const uint32_t*)(id + 0x10) & 0x7fff) : -1;
 }
 
+static inline bool PlausiblePtr(const void* p) {
+    uintptr_t v = (uintptr_t)p;
+    return v >= 0x10000ULL && v < 0x00007FFFFFFFFFFFULL;
+}
+
 // Whether an object with a vtable is a `cls` (MSVC RTTI type name, ".?AVCSkeletonInstance@@")
 // or derives from it: the complete object locator before its vtable lists the class and
 // all its bases (x64: RVAs from the module base, which the locator gives as its own RVA).
 // Answers are kept per vtable: there are few.
 static bool IsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>& seen) {
-    if (!obj || IsBadReadPtr(obj, 8)) return false;
+    if (!PlausiblePtr(obj)) return false;
     const uint8_t* vt = *(const uint8_t* const*)obj;
+    if (!PlausiblePtr(vt)) return false;
     auto it = seen.find(vt);
     if (it != seen.end()) return it->second;
     bool is = false;
-    const uint8_t* col = (vt && !IsBadReadPtr(vt - 8, 8)) ? *(const uint8_t* const*)(vt - 8) : nullptr;
+    const uint8_t* col = !IsBadReadPtr(vt - 8, 8) ? *(const uint8_t* const*)(vt - 8) : nullptr;
     if (col && !IsBadReadPtr(col, 0x18) && *(const uint32_t*)col == 1) {
         const uint8_t* base = col - *(const int32_t*)(col + 0x14);
         const uint8_t* hier = base + *(const int32_t*)(col + 0x10);
@@ -5266,21 +5330,119 @@ static bool IsA(const void* obj, const char* cls, std::unordered_map<const void*
 // same place in its body component, and is smaller (reading the model state past its
 // end crashed the game).
 static std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut) {
-    static std::unordered_map<const void*, bool> entities, skeletons;
+    thread_local std::unordered_map<const void*, bool> entities, skeletons;
+    thread_local std::unordered_map<const char*, std::pair<std::string, std::string>> modelCache;
     if (!IsA(ent, ".?AVC_BaseEntity@@", entities)) return std::string();
     const uint8_t* body = *(const uint8_t* const*)(ent + g_ih.body);
-    if (!body || IsBadReadPtr(body, g_ih.sceneNode + 8)) return std::string();
+    if (!PlausiblePtr(body)) return std::string();
     const uint8_t* node = *(const uint8_t* const*)(body + g_ih.sceneNode);
-    if (!node || node != body + g_ih.skeleton || !IsA(node, ".?AVCSkeletonInstance@@", skeletons)) return std::string();
+    if (!PlausiblePtr(node) || node != body + g_ih.skeleton || !IsA(node, ".?AVCSkeletonInstance@@", skeletons)) return std::string();
     *nodeOut = node;
     // (no fallback to the model handle's resource name: asking the resource system
     // for it with that handle crashed the game)
     const char* name = *(const char* const*)(node + g_ih.modelState + g_ih.modelName);
-    if (!name || IsBadReadPtr(name, 1)) return std::string();
-    std::string model = Normalize(std::string(name, strnlen(name, 260)));
+    if (!PlausiblePtr(name) || !name[0]) return std::string();
+    auto cached = modelCache.find(name);
+    if (cached != modelCache.end() && strcmp(cached->second.first.c_str(), name) == 0)
+        return cached->second.second;
+    std::string raw(name, strnlen(name, 260));
+    std::string model = Normalize(raw);
     if (model.size() > 2 && model.compare(model.size() - 2, 2, "_c") == 0) model.resize(model.size() - 2);
     if (model.compare(0, kOwnPrefixLen, kOwnPrefix) == 0) model.erase(0, kOwnPrefixLen);
+    if (modelCache.size() >= 2048) modelCache.clear();
+    modelCache[name] = {std::move(raw), model};
     return model;
+}
+
+// Single-pass world entity snapshot shared across all sub-ticks of one DSL_GTICK
+// so EntityList (32,768 slots) and ModelOf() are evaluated once instead of 5x.
+struct ScannedEntity {
+    int index;
+    uint32_t handle;
+    const uint8_t* ent;
+};
+struct ScannedModel {
+    int index;
+    uint32_t handle;
+    const uint8_t* ent;
+    const uint8_t* node;
+    std::string model;
+};
+struct WorldScan {
+    std::vector<ScannedEntity> entities;
+    std::vector<ScannedModel> models;
+    bool modelsValid = false;
+};
+static WorldScan* g_tickScan = nullptr;
+
+static void BuildWorldScan(WorldScan& out) {
+    out.entities.clear();
+    out.models.clear();
+    out.modelsValid = false;
+    if (!g_itemHostsReady || !g_entityList) return;
+    uint8_t** chunks = (uint8_t**)*g_entityList;
+    for (int c = 0; chunks && c < 64; c++) {
+        uint8_t* chunk = chunks[c];
+        if (!chunk) continue;
+        for (int i = 0; i < 512; i++) {
+            uint8_t* e = chunk + i * 0x70;
+            const uint8_t* ent = *(const uint8_t* const*)e;
+            uint32_t handle = *(const uint32_t*)(e + 0x10);
+            int index = c * 512 + i;
+            if (!ent || (int)(handle & 0x7fff) != index) continue;
+            out.entities.push_back({index, handle, ent});
+            const uint8_t* node = nullptr;
+            std::string model = ModelOf(ent, &node);
+            if (!model.empty() && node)
+                out.models.push_back({index, handle, ent, node, std::move(model)});
+        }
+    }
+    out.modelsValid = true;
+}
+
+template <typename Fn>
+static void ForEachWorldEntity(Fn&& fn) {
+    if (g_tickScan) {
+        for (const auto& se : g_tickScan->entities) fn(se.index, se.handle, se.ent);
+        return;
+    }
+    uint8_t** chunks = (uint8_t**)*g_entityList;
+    for (int c = 0; chunks && c < 64; c++) {
+        uint8_t* chunk = chunks[c];
+        if (!chunk) continue;
+        for (int i = 0; i < 512; i++) {
+            uint8_t* e = chunk + i * 0x70;
+            const uint8_t* ent = *(const uint8_t* const*)e;
+            uint32_t handle = *(const uint32_t*)(e + 0x10);
+            int index = c * 512 + i;
+            if (!ent || (int)(handle & 0x7fff) != index) continue;
+            fn(index, handle, ent);
+        }
+    }
+}
+
+template <typename Fn>
+static void ForEachWorldModel(Fn&& fn) {
+    if (g_tickScan && g_tickScan->modelsValid) {
+        for (const auto& m : g_tickScan->models) fn(m.index, m.handle, m.ent, m.node, m.model);
+        return;
+    }
+    uint8_t** chunks = (uint8_t**)*g_entityList;
+    for (int c = 0; chunks && c < 64; c++) {
+        uint8_t* chunk = chunks[c];
+        if (!chunk) continue;
+        for (int i = 0; i < 512; i++) {
+            uint8_t* e = chunk + i * 0x70;
+            const uint8_t* ent = *(const uint8_t* const*)e;
+            uint32_t handle = *(const uint32_t*)(e + 0x10);
+            int index = c * 512 + i;
+            if (!ent || (int)(handle & 0x7fff) != index) continue;
+            const uint8_t* node = nullptr;
+            std::string model = ModelOf(ent, &node);
+            if (model.empty() || !node) continue;
+            fn(index, handle, ent, node, model);
+        }
+    }
 }
 
 struct ModelRef {
@@ -5334,26 +5496,15 @@ static std::string ScanItemHosts() {
     std::map<std::string, std::string> found;  // item model -> "[entity,handle,parent,owner],…"
     std::string attached;                      // models on other entities (for the log)
     int attachedCount = 0;
-    uint8_t** chunks = wanted.empty() ? nullptr : (uint8_t**)*g_entityList;
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + i * 0x70;
-            const uint8_t* ent = *(const uint8_t* const*)e;
-            uint32_t handle = *(const uint32_t*)(e + 0x10);
-            int index = c * 512 + i;
-            if (!ent || (int)(handle & 0x7fff) != index) continue;
-            const uint8_t* node = nullptr;
-            std::string model = ModelOf(ent, &node);
-            if (model.empty()) continue;
+    if (!wanted.empty()) {
+        ForEachWorldModel([&](int index, uint32_t handle, const uint8_t* ent, const uint8_t* node, const std::string& model) {
             // the hero it hangs on: its scene node's parent (a wearable follows the
             // hero's bones), and its owner entity
             const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
             auto it = wanted.find(model);
             if (it == wanted.end()) {
                 if (parentNode && attachedCount++ < 40) attached += " " + std::to_string(index) + ":" + model;
-                continue;
+                return;
             }
             int parent = parentNode ? EntityIndexOf(*(const uint8_t* const*)(parentNode + g_ih.owner)) : -1;
             uint32_t ownerHandle = *(const uint32_t*)(ent + g_ih.ownerEntity);
@@ -5365,7 +5516,7 @@ static std::string ScanItemHosts() {
             if (g_ih.modelHandle >= 0) ref.binding = *(void* const*)(node + g_ih.modelState + g_ih.modelHandle);
             g_hosts.push_back({it->second, index, handle, parent, owner, (uint8_t*)ent,
                                std::move(ref), EntityRefAt(parent >= 0 ? parent : owner)});
-        }
+        });
     }
     // no item model in the world while models hang on heroes: say which ones (once per
     // glow table), so a name the swap table does not know shows in the log
@@ -6259,121 +6410,108 @@ static void MatGroupTick(bool force) {
         return tk->second;
     };
     std::set<uint32_t> seen;
-    uint8_t** chunks = (uint8_t**)*g_entityList;
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + i * 0x70;
-            const uint8_t* ent = *(const uint8_t* const*)e;
-            int index = c * 512 + i;
-            if (!ent || (int)(*(const uint32_t*)(e + 0x10) & 0x7fff) != index) continue;
-            const uint8_t* node = nullptr;
-            std::string model = ModelOf(ent, &node);
-            if (model.empty() || !node) continue;
-            uint32_t handle = *(const uint32_t*)(e + 0x10);
-            seen.insert(handle);
-            std::string quickGroup;
-            bool quickOwned = QuickGroupFor(model, quickGroup);
-            // the model the file holds: the swap table's replacement of it
-            std::string key = model;
-            if (!quickOwned) {
-                AcquireSRWLockShared(&g_rulesLock);
-                if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
-                ReleaseSRWLockShared(&g_rulesLock);
-            }
-            std::string wantGroup;
-            if (quickOwned) {
-                wantGroup = quickGroup;
-            } else {
-                auto g = groups.find(key);
-                if (g == groups.end()) {
-                    std::string uncombined = UncombinedName(key);
-                    if (uncombined != key) {
-                        auto ug = groups.find(uncombined);
-                        if (ug != groups.end()) { key = uncombined; g = ug; }
-                    }
-                }
-                if (g != groups.end()) wantGroup = g->second;
-            }
-            auto gr = grouped.find(handle);
-            if (gr != grouped.end() && gr->second.model != key) {
-                if (wantGroup.empty() && g_GroupChanged) {
-                    uint32_t resetTok = gr->second.orig ? gr->second.orig : tokenFor("default");
-                    uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
-                    if (cur != resetTok) {
-                        g_GroupChanged((void*)node, nullptr, &resetTok);
-                        Log("[*] Style: entity %d now %s (was %s): group %08x -> %08x (default)", index, key.c_str(),
-                            gr->second.model.c_str(), cur, resetTok);
-                    }
-                }
-                grouped.erase(gr);
-                gr = grouped.end();
-            }
-            auto mk = masks.find(key);
-            auto am = appliedMasks.find(key);
-            bool matWork = !wantGroup.empty() || gr != grouped.end();
-            bool maskWork = !quickOwned && (mk != masks.end() || am != appliedMasks.end());
-            if (!matWork && !maskWork) continue;
-            // (a hero the game dresses itself in the menu too: the game shows the items it is
-            // given so in their first style only, Monkey King's arcana's water style not)
-            if (!g_inMenu && index < 0x4000) {
-                // a match: your hero, its illusions, and what they wear
-                const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-                const uint8_t* holderEnt = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : ent;
-                int holder = parentNode ? EntityIndexOf(holderEnt) : index;
-                AcquireSRWLockShared(&g_rulesLock);
-                bool mine = holderEnt && IsLocalHeroNpc(holderEnt, holder);
-                ReleaseSRWLockShared(&g_rulesLock);
-                if (!mine) continue;
-            }
-            if (maskWork) {
-                uint8_t* state = (uint8_t*)node + g_ih.modelState;
-                uint64_t cur = *(const uint64_t*)(state + g_maskOffset);
-                uint64_t want = mk != masks.end() ? (cur & ~mk->second.clear) | mk->second.set
-                                                  : (cur & ~am->second.clear) | am->second.reset;
-                if (cur != want) {
-                    g_MaskChanged(state, (void*)ent, &want);
-                    uint64_t after = *(const uint64_t*)(state + g_maskOffset);
-                    char tag[32];
-                    snprintf(tag, sizeof tag, "|%llx", (unsigned long long)want);
-                    if (logged.insert(key + tag).second)
-                        Log("[*] Style: %s mesh mask %llx -> %llx (now %llx)", key.c_str(), (unsigned long long)cur,
-                            (unsigned long long)want, (unsigned long long)after);
-                }
-                if (mk != masks.end()) appliedMasks[key] = mk->second;
-                else appliedMasks.erase(key);
-            }
-            if (!matWork || !g_GroupChanged) continue;
-            uint32_t want = !wantGroup.empty()
-                ? tokenFor(wantGroup)
-                : ((gr != grouped.end() && gr->second.orig) ? gr->second.orig : tokenFor("default"));
-            uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
-            if (!wantGroup.empty()) {
-                if (gr == grouped.end()) {
-                    uint32_t orig = (cur != 0 && cur != want) ? cur : tokenFor("default");
-                    grouped[handle] = {key, orig};
-                } else {
-                    gr->second.model = key;
-                }
-            } else if (gr != grouped.end()) {
-                grouped.erase(gr);
-            }
-            if (cur == want) continue;
-            g_GroupChanged((void*)node, nullptr, &want);
-            {
-                static std::set<std::string> told;
-                uint32_t after = *(const uint32_t*)(node + g_groupOffset);
-                char tag[64];
-                snprintf(tag, sizeof tag, "|%08x|%08x", cur, want);
-                if (told.insert(key + tag).second)
-                    Log("[*] Style: %s group %08x -> %08x (%s), now %08x", key.c_str(), cur, want,
-                        !wantGroup.empty() ? wantGroup.c_str() : "default", after);
-            }
-            if (!wantGroup.empty() && loggedGroup.insert(key).second)
-                Log("[*] Style: %s gets material group %s", key.c_str(), wantGroup.c_str());
+    ForEachWorldModel([&](int index, uint32_t handle, const uint8_t* ent, const uint8_t* node, const std::string& model) {
+        seen.insert(handle);
+        std::string quickGroup;
+        bool quickOwned = QuickGroupFor(model, quickGroup);
+        // the model the file holds: the swap table's replacement of it
+        std::string key = model;
+        if (!quickOwned) {
+            AcquireSRWLockShared(&g_rulesLock);
+            if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
+            ReleaseSRWLockShared(&g_rulesLock);
         }
-    }
+        std::string wantGroup;
+        if (quickOwned) {
+            wantGroup = quickGroup;
+        } else {
+            auto g = groups.find(key);
+            if (g == groups.end()) {
+                std::string uncombined = UncombinedName(key);
+                if (uncombined != key) {
+                    auto ug = groups.find(uncombined);
+                    if (ug != groups.end()) { key = uncombined; g = ug; }
+                }
+            }
+            if (g != groups.end()) wantGroup = g->second;
+        }
+        auto gr = grouped.find(handle);
+        if (gr != grouped.end() && gr->second.model != key) {
+            if (wantGroup.empty() && g_GroupChanged) {
+                uint32_t resetTok = gr->second.orig ? gr->second.orig : tokenFor("default");
+                uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
+                if (cur != resetTok) {
+                    g_GroupChanged((void*)node, nullptr, &resetTok);
+                    Log("[*] Style: entity %d now %s (was %s): group %08x -> %08x (default)", index, key.c_str(),
+                        gr->second.model.c_str(), cur, resetTok);
+                }
+            }
+            grouped.erase(gr);
+            gr = grouped.end();
+        }
+        auto mk = masks.find(key);
+        auto am = appliedMasks.find(key);
+        bool matWork = !wantGroup.empty() || gr != grouped.end();
+        bool maskWork = !quickOwned && (mk != masks.end() || am != appliedMasks.end());
+        if (!matWork && !maskWork) return;
+        // (a hero the game dresses itself in the menu too: the game shows the items it is
+        // given so in their first style only, Monkey King's arcana's water style not)
+        if (!g_inMenu && index < 0x4000) {
+            // a match: your hero, its illusions, and what they wear
+            const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
+            const uint8_t* holderEnt = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : ent;
+            int holder = parentNode ? EntityIndexOf(holderEnt) : index;
+            AcquireSRWLockShared(&g_rulesLock);
+            bool mine = holderEnt && IsLocalHeroNpc(holderEnt, holder);
+            ReleaseSRWLockShared(&g_rulesLock);
+            if (!mine) return;
+        }
+        if (maskWork) {
+            uint8_t* state = (uint8_t*)node + g_ih.modelState;
+            uint64_t cur = *(const uint64_t*)(state + g_maskOffset);
+            uint64_t want = mk != masks.end() ? (cur & ~mk->second.clear) | mk->second.set
+                                              : (cur & ~am->second.clear) | am->second.reset;
+            if (cur != want) {
+                g_MaskChanged(state, (void*)ent, &want);
+                uint64_t after = *(const uint64_t*)(state + g_maskOffset);
+                char tag[32];
+                snprintf(tag, sizeof tag, "|%llx", (unsigned long long)want);
+                if (logged.insert(key + tag).second)
+                    Log("[*] Style: %s mesh mask %llx -> %llx (now %llx)", key.c_str(), (unsigned long long)cur,
+                        (unsigned long long)want, (unsigned long long)after);
+            }
+            if (mk != masks.end()) appliedMasks[key] = mk->second;
+            else appliedMasks.erase(key);
+        }
+        if (!matWork || !g_GroupChanged) return;
+        uint32_t want = !wantGroup.empty()
+            ? tokenFor(wantGroup)
+            : ((gr != grouped.end() && gr->second.orig) ? gr->second.orig : tokenFor("default"));
+        uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
+        if (!wantGroup.empty()) {
+            if (gr == grouped.end()) {
+                uint32_t orig = (cur != 0 && cur != want) ? cur : tokenFor("default");
+                grouped[handle] = {key, orig};
+            } else {
+                gr->second.model = key;
+            }
+        } else if (gr != grouped.end()) {
+            grouped.erase(gr);
+        }
+        if (cur == want) return;
+        g_GroupChanged((void*)node, nullptr, &want);
+        {
+            static std::set<std::string> told;
+            uint32_t after = *(const uint32_t*)(node + g_groupOffset);
+            char tag[64];
+            snprintf(tag, sizeof tag, "|%08x|%08x", cur, want);
+            if (told.insert(key + tag).second)
+                Log("[*] Style: %s group %08x -> %08x (%s), now %08x", key.c_str(), cur, want,
+                    !wantGroup.empty() ? wantGroup.c_str() : "default", after);
+        }
+        if (!wantGroup.empty() && loggedGroup.insert(key).second)
+            Log("[*] Style: %s gets material group %s", key.c_str(), wantGroup.c_str());
+    });
     for (auto it = grouped.begin(); it != grouped.end();) it = seen.count(it->first) ? std::next(it) : grouped.erase(it);
 }
 
@@ -6519,51 +6657,42 @@ static void GemTick() {
     std::unordered_map<const void*, uint32_t> want;
     std::vector<std::pair<uint8_t*, uint32_t>> recolor;  // hero, the colour for its effects
     std::set<const void*> alive;  // every entity in the list (a hero's model may be loading)
-    uint8_t** chunks = (uint8_t**)*g_entityList;
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + i * 0x70;
-            const uint8_t* ent = *(const uint8_t* const*)e;
-            int index = c * 512 + i;
-            if (!ent || (int)(*(const uint32_t*)(e + 0x10) & 0x7fff) != index) continue;
-            alive.insert(ent);
-            if (!IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs)) continue;
-            uint32_t pick = 0;
-            std::string key;
-            bool ours = GemFor(ent, pick, &key);
-            auto g = ours ? gems.find(key) : gems.end();
-            uint8_t* npc = (uint8_t*)ent;
-            uint32_t* color = (uint32_t*)(npc + g_gemOffset);
-            uint8_t* has = npc + g_hasGemOffset;
-            auto gv = given.find(ent);
-            if (g != gems.end() && ours) {
-                want[ent] = g->second;
-                if (gv == given.end()) gv = given.emplace(ent, Given{*color, *has, *has ? *color : 0u}).first;
-                // the game works it out again when the hero's items change: ours again
-                if (*color != g->second || !*has) {
-                    *color = g->second;
-                    *has = 1;
-                }
-                if (gv->second.shown != g->second) {
-                    gv->second.shown = g->second;
-                    recolor.push_back({npc, g->second});
-                    char tag[96];
-                    snprintf(tag, sizeof tag, "|%08x", g->second);
-                    if (logged.insert(g->first + tag).second)
-                        Log("[*] Gem: %s gets colour %02X%02X%02X", g->first.c_str(), g->second & 0xFF,
-                            (g->second >> 8) & 0xFF, (g->second >> 16) & 0xFF);
-                }
-            } else if (gv != given.end()) {
-                // the colour left: the hero's own again, on its effects too
-                *color = gv->second.color;
-                *has = gv->second.has;
-                recolor.push_back({npc, gv->second.color});
-                given.erase(gv);
+    ForEachWorldEntity([&](int, uint32_t, const uint8_t* ent) {
+        alive.insert(ent);
+        if (!IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs)) return;
+        uint32_t pick = 0;
+        std::string key;
+        bool ours = GemFor(ent, pick, &key);
+        auto g = ours ? gems.find(key) : gems.end();
+        uint8_t* npc = (uint8_t*)ent;
+        uint32_t* color = (uint32_t*)(npc + g_gemOffset);
+        uint8_t* has = npc + g_hasGemOffset;
+        auto gv = given.find(ent);
+        if (g != gems.end() && ours) {
+            want[ent] = g->second;
+            if (gv == given.end()) gv = given.emplace(ent, Given{*color, *has, *has ? *color : 0u}).first;
+            // the game works it out again when the hero's items change: ours again
+            if (*color != g->second || !*has) {
+                *color = g->second;
+                *has = 1;
             }
+            if (gv->second.shown != g->second) {
+                gv->second.shown = g->second;
+                recolor.push_back({npc, g->second});
+                char tag[96];
+                snprintf(tag, sizeof tag, "|%08x", g->second);
+                if (logged.insert(g->first + tag).second)
+                    Log("[*] Gem: %s gets colour %02X%02X%02X", g->first.c_str(), g->second & 0xFF,
+                        (g->second >> 8) & 0xFF, (g->second >> 16) & 0xFF);
+            }
+        } else if (gv != given.end()) {
+            // the colour left: the hero's own again, on its effects too
+            *color = gv->second.color;
+            *has = gv->second.has;
+            recolor.push_back({npc, gv->second.color});
+            given.erase(gv);
         }
-    }
+    });
     for (auto it = given.begin(); it != given.end();) it = alive.count(it->first) ? std::next(it) : given.erase(it);
     std::vector<GemFx> fx;
     AcquireSRWLockExclusive(&g_gemLock);
@@ -6973,22 +7102,19 @@ static bool TellStyle(uint8_t* ent, const char* when) {
 
 static void StyleTick() {
     if (g_inMenu || g_attrManagerOffset <= 0 || !g_itemHostsReady || !g_entityList) return;
+    static ULONGLONG last = 0;
+    static LONG lastPersonaVer = -1;
+    ULONGLONG now = GetTickCount64();
+    if (lastPersonaVer == g_personaVersion && now - last < (g_preGame ? 250ULL : 1000ULL)) return;
+    last = now;
+    lastPersonaVer = g_personaVersion;
     AcquireSRWLockShared(&g_personaLock);
     bool any = !g_itemStyles.empty();
     ReleaseSRWLockShared(&g_personaLock);
     if (!any) return;
-    uint8_t** chunks = (uint8_t**)*g_entityList;
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + i * 0x70;
-            uint8_t* ent = *(uint8_t* const*)e;
-            int index = c * 512 + i;
-            if (!ent || (int)(*(const uint32_t*)(e + 0x10) & 0x7fff) != index) continue;
-            TellStyle(ent, "tick");
-        }
-    }
+    ForEachWorldEntity([&](int, uint32_t, const uint8_t* ent) {
+        TellStyle((uint8_t*)ent, "tick");
+    });
 }
 
 
@@ -7557,123 +7683,146 @@ static void LiveModelTick() {
     std::vector<EntityRef> originals;  // bodies made with a persona's model: shown with their pieces
     std::vector<EntityRef> unhide;     // pieces merged into a body put on live since
     static std::unordered_map<const void*, bool> npcs;  // (this thread's only)
-    uint8_t** chunks = (uint8_t**)*g_entityList;
-    std::set<std::string> noMerge;
+    std::set<std::string> baseNoMerge;
     AcquireSRWLockShared(&g_personaLock);
-    noMerge = g_noMerge;
+    baseNoMerge = g_noMerge;
     ReleaseSRWLockShared(&g_personaLock);
     AcquireSRWLockShared(&g_rulesLock);
     // Bodies may already have been handed out under the replacement's name.
     const bool nativePreview = g_preGame && QuickNpc(g_localNpc);
-    // Also carry skip-combine visibility through style/arcana refit rules:
-    // Bloodfeather Frock's base model and its arcana refit are the same item.
-    std::set<std::string> bodyModels;
-    for (auto* swaps : {&g_rules->replacements, &g_rules->matchReplacements, &g_rules->accountReplacements})
-        for (auto& r : *swaps) {
-            const std::string* to = RuleFor(*g_rules, r.first);
-            if (IsHeroModelRule(*g_rules, r.first, to)) bodyModels.insert(*to);
-            if (to && noMerge.count(r.first)) noMerge.insert(*to);
-        }
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + i * 0x70;
-            const uint8_t* ent = *(const uint8_t* const*)e;
-            uint32_t handle = *(const uint32_t*)(e + 0x10);
-            int index = c * 512 + i;
-            if (!ent || (int)(handle & 0x7fff) != index) continue;
-            const uint8_t* node = nullptr;
-            std::string model = ModelOf(ent, &node);
-            if (model.empty()) continue;
-            seen.insert(handle);
-            // the model its swap is looked up by: the one the game gave it
-            std::string base = model;
-            auto o = g_liveOrig.find(handle);
-            if (o != g_liveOrig.end()) {
-                if (model == o->second.first || model == o->second.second) base = o->second.first;
-                else g_liveOrig.erase(o);  // the game gave it another model since
+    // Cache bodyModels and refit-expanded noMerge across ticks while rules & match state are unchanged.
+    struct LiveRuleCache {
+        const Rules* rules = nullptr;
+        uint64_t epoch = 0;
+        size_t repSz = 0, matchSz = 0, accSz = 0;
+        LONG rulesVer = -1, personaVer = -1, quickVer = -1, inMenu = -1, preGame = -1;
+        std::string localNpc;
+        std::set<std::string> baseNoMerge;
+        std::set<std::string> bodyModels;
+        std::set<std::string> noMerge;
+    };
+    static LiveRuleCache ruleCache;
+    if (ruleCache.rules != g_rules || ruleCache.epoch != g_rules->epoch ||
+        ruleCache.repSz != g_rules->replacements.size() ||
+        ruleCache.matchSz != g_rules->matchReplacements.size() ||
+        ruleCache.accSz != g_rules->accountReplacements.size() ||
+        ruleCache.rulesVer != g_rulesVersion || ruleCache.personaVer != g_personaVersion ||
+        ruleCache.quickVer != g_quickVersion || ruleCache.inMenu != g_inMenu ||
+        ruleCache.preGame != g_preGame || ruleCache.localNpc != g_localNpc ||
+        ruleCache.baseNoMerge != baseNoMerge) {
+        ruleCache.rules = g_rules;
+        ruleCache.epoch = g_rules->epoch;
+        ruleCache.repSz = g_rules->replacements.size();
+        ruleCache.matchSz = g_rules->matchReplacements.size();
+        ruleCache.accSz = g_rules->accountReplacements.size();
+        ruleCache.rulesVer = g_rulesVersion;
+        ruleCache.personaVer = g_personaVersion;
+        ruleCache.quickVer = g_quickVersion;
+        ruleCache.inMenu = g_inMenu;
+        ruleCache.preGame = g_preGame;
+        ruleCache.localNpc = g_localNpc;
+        ruleCache.baseNoMerge = baseNoMerge;
+        ruleCache.bodyModels.clear();
+        ruleCache.noMerge = baseNoMerge;
+        // Also carry skip-combine visibility through style/arcana refit rules:
+        // Bloodfeather Frock's base model and its arcana refit are the same item.
+        for (auto* swaps : {&g_rules->replacements, &g_rules->matchReplacements, &g_rules->accountReplacements})
+            for (auto& r : *swaps) {
+                const std::string* to = RuleFor(*g_rules, r.first);
+                if (IsHeroModelRule(*g_rules, r.first, to)) ruleCache.bodyModels.insert(*to);
+                if (to && ruleCache.noMerge.count(r.first)) ruleCache.noMerge.insert(*to);
             }
-            bool npc = IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs);
-            // a hero in a match wears its body merged with its pieces (legion_commander_c_1):
-            // its swap is the body's
-            const std::string lookup = npc ? UncombinedName(base) : base;
-            const std::string* to = RuleFor(*g_rules, lookup);
-            if (!npc)
-                if (const std::string* worn = WearableModelFor(*g_rules, ent)) to = worn;
-            bool persona = to && IsPersonaRule(*g_rules, lookup, to);
-            bool body = npc && IsHeroModelRule(*g_rules, lookup, to);
-            // wearing a model of ours and no swap now (an item taken out, a persona switched
-            // off): the game's again
-            bool restore = !to && g_liveOrig.count(handle);
-            const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-            if (nativePreview) {
-                if (npc && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) continue;
-                if (parentNode) {
-                    const uint8_t* holder = *(const uint8_t* const*)(parentNode + g_ih.owner);
-                    int holderIndex = EntityIndexOf(holder);
-                    if (holderIndex >= 0x4000 || IsLocalHeroNpc(holder, holderIndex)) continue;
-                }
-            }
-            if (parentNode && !npc && g_hiddenByCombinerOffset > 0 && g_SetHiddenByCombiner &&
-                *(const uint8_t*)(ent + g_hiddenByCombinerOffset)) {
-                const uint8_t* holderEnt = *(const uint8_t* const*)(parentNode + g_ih.owner);
-                const uint8_t* id = holderEnt ? *(const uint8_t* const*)(holderEnt + g_ih.entity) : nullptr;
-                const int holder = EntityIndexOf(holderEnt);
-                const bool mine = holder >= 0x4000 || IsLocalHeroNpc(holderEnt, holder);
-                const uint8_t* holderModelNode = nullptr;
-                if (mine && id && (g_bodyLive.count(*(const uint32_t*)(id + 0x10)) ||
-                                  bodyModels.count(ModelOf(holderEnt, &holderModelNode))))
-                    unhide.push_back({(void*)ent, handle});
-                // a piece of your hero not merged into its model (see g_noMerge)
-                else if (mine && (noMerge.count(model) || (to && noMerge.count(*to))))
-                    unhide.push_back({(void*)ent, handle});
-            }
-            if (g_heroIndex > 0 && index == g_heroIndex) {
-                // what your hero has, when it changes (a persona's body put on or not)
-                static std::string lastNote;
-                std::string note = model + "|" + (to ? *to : std::string("-")) + (persona ? "|p" : "") +
-                                   (parentNode ? "|parented" : "");
-                if (note != lastNote) {
-                    lastNote = note;
-                    Log("[*] Your hero's model: %s (swap %s%s%s)", model.c_str(), to ? to->c_str() : "none",
-                        persona ? ", the persona's" : "", parentNode ? ", parented" : "");
-                }
-            }
-            // A hero's body (the planning preview, yours, your illusions'): any
-            // hero-scoped body swap must preserve its separate wearables.
-            if (npc && (body || (restore && g_bodyLive.count(handle)))) {
-                if (index < 0x4000 && !IsLocalHeroNpc(ent, index)) continue;
-                const std::string want = body ? *to : base;
-                if (want.size() < 6 || want.compare(want.size() - 5, 5, ".vmdl") != 0) continue;
-                todo.push_back({node, ent, index, handle, model, base, want, false, 1});
-                continue;
-            }
-            // One made directly with a replacement body: its pieces must remain
-            // visible even when no SetModel call is needed on this entity.
-            if (npc && bodyModels.count(model) && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) {
-                originals.push_back({(void*)ent, handle});
-                continue;
-            }
-            if (!to && !restore) continue;
-            const std::string desired = to ? *to : base;
-            if (desired.size() < 5 || desired.compare(desired.size() - 5, 5, ".vmdl") != 0) continue;
-            if (parentNode) {
-                // a wearable: on a hero's bones (its scene node's parent): the strategy
-                // screen's, yours or your illusions'
-                const uint8_t* holderEnt = *(const uint8_t* const*)(parentNode + g_ih.owner);
-                int holder = EntityIndexOf(holderEnt);
-                if (holder < 0x4000 && !IsLocalHeroNpc(holderEnt, holder)) continue;
-            } else {
-                // a unit of its own (lane creeps, towers, couriers, wards): a general swap only.
-                // Its model may be loaded from a match before the preset changed: the new one
-                // goes on the units then, with no restart
-                auto heroes = g_rules->heroes.find(base);
-                if (heroes != g_rules->heroes.end() && !heroes->second.empty()) continue;
-            }
-            todo.push_back({node, ent, index, handle, model, base, desired, parentNode != nullptr, 0});
-        }
     }
+    const std::set<std::string>& bodyModels = ruleCache.bodyModels;
+    const std::set<std::string>& noMerge = ruleCache.noMerge;
+    ForEachWorldModel([&](int index, uint32_t handle, const uint8_t* ent, const uint8_t* node, const std::string& model) {
+        seen.insert(handle);
+        // the model its swap is looked up by: the one the game gave it
+        std::string base = model;
+        auto o = g_liveOrig.find(handle);
+        if (o != g_liveOrig.end()) {
+            if (model == o->second.first || model == o->second.second) base = o->second.first;
+            else g_liveOrig.erase(o);  // the game gave it another model since
+        }
+        bool npc = IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs);
+        // a hero in a match wears its body merged with its pieces (legion_commander_c_1):
+        // its swap is the body's
+        const std::string lookup = npc ? UncombinedName(base) : base;
+        const std::string* to = RuleFor(*g_rules, lookup);
+        if (!npc)
+            if (const std::string* worn = WearableModelFor(*g_rules, ent)) to = worn;
+        bool persona = to && IsPersonaRule(*g_rules, lookup, to);
+        bool body = npc && IsHeroModelRule(*g_rules, lookup, to);
+        // wearing a model of ours and no swap now (an item taken out, a persona switched
+        // off): the game's again
+        bool restore = !to && g_liveOrig.count(handle);
+        const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
+        if (nativePreview) {
+            if (npc && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) return;
+            if (parentNode) {
+                const uint8_t* holder = *(const uint8_t* const*)(parentNode + g_ih.owner);
+                int holderIndex = EntityIndexOf(holder);
+                if (holderIndex >= 0x4000 || IsLocalHeroNpc(holder, holderIndex)) return;
+            }
+        }
+        if (parentNode && !npc && g_hiddenByCombinerOffset > 0 && g_SetHiddenByCombiner &&
+            *(const uint8_t*)(ent + g_hiddenByCombinerOffset)) {
+            const uint8_t* holderEnt = *(const uint8_t* const*)(parentNode + g_ih.owner);
+            const uint8_t* id = holderEnt ? *(const uint8_t* const*)(holderEnt + g_ih.entity) : nullptr;
+            const int holder = EntityIndexOf(holderEnt);
+            const bool mine = holder >= 0x4000 || IsLocalHeroNpc(holderEnt, holder);
+            const uint8_t* holderModelNode = nullptr;
+            if (mine && id && (g_bodyLive.count(*(const uint32_t*)(id + 0x10)) ||
+                              bodyModels.count(ModelOf(holderEnt, &holderModelNode))))
+                unhide.push_back({(void*)ent, handle});
+            // a piece of your hero not merged into its model (see g_noMerge)
+            else if (mine && (noMerge.count(model) || (to && noMerge.count(*to))))
+                unhide.push_back({(void*)ent, handle});
+        }
+        if (g_heroIndex > 0 && index == g_heroIndex) {
+            // what your hero has, when it changes (a persona's body put on or not)
+            static std::string lastNote;
+            std::string note = model + "|" + (to ? *to : std::string("-")) + (persona ? "|p" : "") +
+                               (parentNode ? "|parented" : "");
+            if (note != lastNote) {
+                lastNote = note;
+                Log("[*] Your hero's model: %s (swap %s%s%s)", model.c_str(), to ? to->c_str() : "none",
+                    persona ? ", the persona's" : "", parentNode ? ", parented" : "");
+            }
+        }
+        // A hero's body (the planning preview, yours, your illusions'): any
+        // hero-scoped body swap must preserve its separate wearables.
+        if (npc && (body || (restore && g_bodyLive.count(handle)))) {
+            if (index < 0x4000 && !IsLocalHeroNpc(ent, index)) return;
+            const std::string want = body ? *to : base;
+            if (want.size() < 6 || want.compare(want.size() - 5, 5, ".vmdl") != 0) return;
+            todo.push_back({node, ent, index, handle, model, base, want, false, 1});
+            return;
+        }
+        // One made directly with a replacement body: its pieces must remain
+        // visible even when no SetModel call is needed on this entity.
+        if (npc && bodyModels.count(model) && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) {
+            originals.push_back({(void*)ent, handle});
+            return;
+        }
+        if (!to && !restore) return;
+        const std::string desired = to ? *to : base;
+        if (desired.size() < 5 || desired.compare(desired.size() - 5, 5, ".vmdl") != 0) return;
+        if (parentNode) {
+            // a wearable: on a hero's bones (its scene node's parent): the strategy
+            // screen's, yours or your illusions'
+            const uint8_t* holderEnt = *(const uint8_t* const*)(parentNode + g_ih.owner);
+            int holder = EntityIndexOf(holderEnt);
+            if (holder < 0x4000 && !IsLocalHeroNpc(holderEnt, holder)) return;
+        } else {
+            // a unit of its own (lane creeps, towers, couriers, wards): a general swap only.
+            // Its model may be loaded from a match before the preset changed: the new one
+            // goes on the units then, with no restart
+            auto heroes = g_rules->heroes.find(base);
+            if (heroes != g_rules->heroes.end() && !heroes->second.empty()) return;
+        }
+        todo.push_back({node, ent, index, handle, model, base, desired, parentNode != nullptr, 0});
+    });
     ReleaseSRWLockShared(&g_rulesLock);
     for (auto it = g_liveOrig.begin(); it != g_liveOrig.end();) it = seen.count(it->first) ? std::next(it) : g_liveOrig.erase(it);
     for (auto it = g_bodyLive.begin(); it != g_bodyLive.end();) it = seen.count(*it) ? std::next(it) : g_bodyLive.erase(it);
@@ -7703,6 +7852,7 @@ static void LiveModelTick() {
             else g_bodyLive.erase(s.handle);
             if (current == binding) continue;
             g_SkeletonSetModel((void*)s.node, binding);
+            if (g_tickScan) g_tickScan->modelsValid = false;
             InterlockedIncrement(&g_modelVersion);
             Log("[*] Live body: entity %d %s -> %s", s.index, s.model.c_str(), s.desired.c_str());
             continue;
@@ -7726,6 +7876,7 @@ static void LiveModelTick() {
         void* current = g_ih.modelHandle >= 0 ? *(void* const*)(s.node + g_ih.modelState + g_ih.modelHandle) : nullptr;
         if (current == binding) continue;
         g_SkeletonSetModel((void*)s.node, binding);
+        if (g_tickScan) g_tickScan->modelsValid = false;
         InterlockedIncrement(&g_modelVersion);
         // once per model and replacement (a wave of creeps is many units); a hero's
         // wearable once per entity
@@ -8106,6 +8257,11 @@ static bool CheckDslMessage(const char* msg) {
         // the costly world work; otherwise every entity was scanned twice.
         if (kind != (g_inMenu ? kDash : kHud)) return true;
         if (CurrentUiState() == kUiLoading) return true;
+        static WorldScan s_tickScan;
+        if (g_itemHostsReady && g_entityList) {
+            BuildWorldScan(s_tickScan);
+            g_tickScan = &s_tickScan;
+        }
         StyleTick();
         LiveModelTick();
         MatchParticlePreloadTick();
@@ -8115,6 +8271,7 @@ static bool CheckDslMessage(const char* msg) {
         AttackFxTick();
         MatGroupTick();
         GemTick();
+        g_tickScan = nullptr;
     }
     else if (strncmp(p, "DSL_LOOP", 8) == 0) {
         // a new script context: it has neither the glow table nor the item models yet

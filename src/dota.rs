@@ -17,16 +17,25 @@ pub fn is_running() -> bool {
 }
 
 /// Background thread that keeps a "Dota is running" flag fresh.
+/// While Dota 2 is running, blocks on its process handle instead of polling
+/// the Windows process table every 1.5 s.
 pub fn spawn_watcher(ctx: eframe::egui::Context) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(is_running()));
     let out = Arc::clone(&flag);
     std::thread::Builder::new()
         .name("dota-watcher".into())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(1500));
-            let now = is_running();
+            let pids = win::find_processes(EXE);
+            let now = !pids.is_empty();
             if flag.swap(now, Ordering::SeqCst) != now {
                 ctx.request_repaint();
+            }
+            if let Some(&pid) = pids.first() {
+                if !win::wait_for_process_exit(pid) {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1500));
             }
         })
         .ok();

@@ -29,7 +29,6 @@ pub struct AbilityEffectPick {
 #[derive(Clone, Debug)]
 pub struct SlotInfo {
     pub slot: u32,
-    pub ability: String,
     pub title_ru: String,
     pub title_en: String,
     pub defs: Vec<u32>,
@@ -160,7 +159,6 @@ fn build_index(data: &crate::gamedata::GameData, game_dir: &std::path::Path) -> 
                 .unwrap_or_else(|| title_en.clone());
             list.push(SlotInfo {
                 slot,
-                ability,
                 title_ru,
                 title_en,
                 defs,

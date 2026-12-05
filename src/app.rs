@@ -125,9 +125,10 @@ pub struct LauncherApp {
     update_available: Option<crate::update::Release>,
     /// User dismissed the update notice for this session.
     update_dismissed: bool,
-    /// Windows system tray icon and exit flag.
+    /// Windows system tray icon.
     tray: Option<crate::tray::Tray>,
-    allow_exit: Arc<AtomicBool>,
+    /// Hide the launcher into the tray once the current launch job succeeds.
+    hide_after_job: bool,
 }
 
 enum PreviewRequest {
@@ -220,8 +221,7 @@ impl LauncherApp {
         let hero_filter = config.ui_hero.clone();
         let vrf_cli_path = config.vrf_cli_path.clone();
 
-        let allow_exit = Arc::new(AtomicBool::new(false));
-        let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone(), allow_exit.clone()));
+        let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone()));
 
         Self {
             assets,
@@ -270,7 +270,7 @@ impl LauncherApp {
             update_available: None,
             update_dismissed: false,
             tray,
-            allow_exit,
+            hide_after_job: false,
         }
     }
 
@@ -1082,6 +1082,8 @@ impl LauncherApp {
             return;
         }
         let _ = config::save_config(&self.config);
+        let will_launch = !self.running() || restart;
+        self.hide_after_job = self.config.minimize_to_tray_on_launch && will_launch;
         self.job = Some(job::spawn(self.build_plan(restart), ctx.clone()));
         self.set_status(StatusKind::Warn, crate::tr!("Выполняется…", "Working…"));
     }
@@ -1141,14 +1143,20 @@ impl LauncherApp {
         }
         let args = gsi::with_launch_flag(&self.config.launch_args);
         match dota::launch(&self.config.dota_path, &args) {
-            Ok(msg) => self.set_status(StatusKind::Ok, msg),
+            Ok(msg) => {
+                self.set_status(StatusKind::Ok, msg);
+                if self.config.minimize_to_tray_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            }
             Err(e) => self.set_status(StatusKind::Error, crate::trf!("Не удалось запустить: {e}", "Could not start: {e}")),
         }
     }
 
-    fn poll_job(&mut self) {
+    fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.job else { return };
         let mut finished = false;
+        let mut succeeded = false;
         let mut latest: Option<(StatusKind, String)> = None;
         while let Ok(msg) = rx.try_recv() {
             match msg {
@@ -1156,6 +1164,7 @@ impl LauncherApp {
                 job::Msg::Done(Ok(s)) => {
                     latest = Some((StatusKind::Ok, s));
                     finished = true;
+                    succeeded = true;
                 }
                 job::Msg::Done(Err(e)) => {
                     latest = Some((StatusKind::Error, e));
@@ -1168,6 +1177,11 @@ impl LauncherApp {
         }
         if finished {
             self.job = None;
+            let hide = std::mem::take(&mut self.hide_after_job);
+            if hide && succeeded {
+                crate::tray::set_window_hidden(true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         }
     }
 
@@ -1758,12 +1772,12 @@ impl LauncherApp {
                     ui.add_space(10.0);
                     if theme::toggle(
                         ui,
-                        &mut self.config.minimize_to_tray,
-                        crate::tr!("Сворачивать в трей при закрытии", "Minimize to tray on close"),
+                        &mut self.config.minimize_to_tray_on_launch,
+                        crate::tr!("Сворачивать в трей при запуске игры", "Minimize to tray when launching the game"),
                     )
                     .on_hover_text(crate::tr!(
-                        "Крестик скрывает окно в системный трей, чтобы выбор предметов в Dota продолжал работать; полный выход — через меню иконки в трее",
-                        "Closing the window hides it to the system tray so in-game item picks keep working; quit completely from the tray icon menu"
+                        "После запуска Dota 2 окно лаунчера скроется в системный трей; развернуть можно кликом по иконке в трее",
+                        "Hides the launcher window into the system tray after starting Dota 2; click the tray icon to restore it"
                     ))
                     .changed()
                     {
@@ -2014,14 +2028,10 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.config.minimize_to_tray
-            && !self.allow_exit.load(Ordering::SeqCst)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if ctx.input(|i| i.focused) {
+            crate::tray::set_window_hidden(false);
         }
-        self.poll_job();
+        self.poll_job(ctx);
         self.first_start_setup(ctx);
         self.poll_catalog_job(ctx);
         self.poll_tools_job();
@@ -2086,8 +2096,12 @@ impl eframe::App for LauncherApp {
                 self.set_status(StatusKind::Ok, crate::tr!("Пресет изменён из игры.", "Preset changed from the game."));
             }
         }
-        if self.job.is_some() || self.running() {
-            ctx.request_repaint_after(Duration::from_secs(2));
+        let hidden_or_min = crate::tray::is_window_hidden()
+            || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self.running() && !hidden_or_min {
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
     }
 

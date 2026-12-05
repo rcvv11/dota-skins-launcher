@@ -151,13 +151,21 @@ extern "system" {
 
 struct TrayState {
     ctx: egui::Context,
-    allow_exit: Arc<AtomicBool>,
     taskbar_created: u32,
     hicon: isize,
     own_icon: bool,
 }
 
 static TRAY_STATE: OnceLock<TrayState> = OnceLock::new();
+static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_window_hidden(hidden: bool) {
+    WINDOW_HIDDEN.store(hidden, Ordering::SeqCst);
+}
+
+pub fn is_window_hidden() -> bool {
+    WINDOW_HIDDEN.load(Ordering::SeqCst)
+}
 
 pub struct Tray {
     hwnd: Arc<AtomicIsize>,
@@ -165,12 +173,12 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn start(ctx: egui::Context, allow_exit: Arc<AtomicBool>) -> Self {
+    pub fn start(ctx: egui::Context) -> Self {
         let hwnd = Arc::new(AtomicIsize::new(0));
         let hwnd_bg = hwnd.clone();
         let thread = std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || run_loop(ctx, allow_exit, hwnd_bg))
+            .spawn(move || run_loop(ctx, hwnd_bg))
             .ok();
         Self { hwnd, thread }
     }
@@ -207,6 +215,7 @@ fn fill_nid(hwnd: HWND, hicon: isize) -> NOTIFYICONDATAW {
 }
 
 fn show_main_window(state: &TrayState) {
+    set_window_hidden(false);
     if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
         unsafe {
             ShowWindow(main, SW_SHOW);
@@ -221,13 +230,16 @@ fn show_main_window(state: &TrayState) {
 }
 
 fn exit_main_window(state: &TrayState) {
-    state.allow_exit.store(true, Ordering::SeqCst);
+    set_window_hidden(false);
+    if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
+        unsafe {
+            ShowWindow(main, SW_SHOW);
+            PostMessageW(main, WM_CLOSE, 0, 0);
+        }
+    }
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     state.ctx.request_repaint();
-    if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
-        unsafe { PostMessageW(main, WM_CLOSE, 0, 0) };
-    }
 }
 
 fn show_context_menu(hwnd: HWND, state: &TrayState) {
@@ -309,7 +321,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn run_loop(ctx: egui::Context, allow_exit: Arc<AtomicBool>, out_hwnd: Arc<AtomicIsize>) {
+fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>) {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let cls = win::wide("DotaSkinsLauncherTrayWnd");
@@ -339,7 +351,6 @@ fn run_loop(ctx: egui::Context, allow_exit: Arc<AtomicBool>, out_hwnd: Arc<Atomi
 
         let _ = TRAY_STATE.set(TrayState {
             ctx,
-            allow_exit,
             taskbar_created: taskbar_msg,
             hicon,
             own_icon,

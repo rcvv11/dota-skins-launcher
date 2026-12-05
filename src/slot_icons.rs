@@ -235,6 +235,7 @@ pub fn actmod_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec
 /// A `-` modifier explicitly restores the default icon when a preset item
 /// replaces a slot where an account-owned item could otherwise supply a custom
 /// ability icon.
+#[cfg(test)]
 pub fn ability_icon_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<String> {
     ability_icon_lines_with_overrides(data, items, &[])
 }
