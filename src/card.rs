@@ -36,11 +36,18 @@ fn run(ctx: egui::Context) {
     }
     // the game's item table, parsed in advance: the first pick is fast too
     crate::gamedata::warm_up(config::load_config().dota_path);
-    // and every item's glows and colourings, read with Source2Viewer-CLI once (a pick
-    // of a new item otherwise waited ~2 s for those reads)
-    if let Some(cli) = crate::preview::find_cli(&config::load_config().vrf_cli_path) {
-        let all: Vec<&Skin> = catalog.skins.iter().collect();
-        crate::glow::warm_up(config::load_config().dota_path, cli, crate::visuals::hero_items(&all));
+    // Warm only the active preset. Scanning the entire catalog competes with
+    // actual equips for disk/CPU and can keep CLI processes busy for minutes.
+    let cfg = config::load_config();
+    if let Some(cli) = crate::preview::find_cli(&cfg.vrf_cli_path) {
+        let profiles = config::load_profiles();
+        let index = cfg.active_profile.min(profiles.len().saturating_sub(1));
+        if let Some(profile) = profiles.get(index) {
+            let selected: Vec<&Skin> = catalog.skins.iter().filter(|s| profile.skins.contains(&s.id)).collect();
+            if !selected.is_empty() {
+                crate::glow::warm_up(cfg.dota_path, cli, crate::visuals::hero_items(&selected));
+            }
+        }
     }
     let mut enabled = config::load_config().memory_swap;
     let mut slow_check = Instant::now();
@@ -60,6 +67,7 @@ fn run(ctx: egui::Context) {
             // every press since last time, in order: while one was being applied,
             // more may have come; their items are put on in one apply
             let mut picks: Vec<(Vec<String>, Option<u32>)> = Vec::new();
+            let mut picks_tick = 0;
             for press in crate::picks::presses_after(handled) {
                 handled = press.tick;
                 crate::picks::trace(&format!("press {} seen ({} ms after it)", press.tick, crate::picks::now_ms().saturating_sub(press.tick)));
@@ -70,7 +78,7 @@ fn run(ctx: egui::Context) {
                 // («-»: the item's own gem again), the item's names on the page
                 if press.labels.first().map(String::as_str) == Some("@gem") {
                     if !picks.is_empty() {
-                        let _ = wear(&ctx, &std::mem::take(&mut picks));
+                        let _ = wear(&ctx, &std::mem::take(&mut picks), picks_tick);
                     }
                     let color = press.labels.get(1).filter(|c| c.as_str() != "-").cloned().unwrap_or_default();
                     let names_on_page: Vec<String> = press.labels.iter().skip(2).cloned().collect();
@@ -97,7 +105,7 @@ fn run(ctx: egui::Context) {
                 // other look than the preset's)
                 if press.labels.first().map(String::as_str) == Some("@persona") {
                     if !picks.is_empty() {
-                        let _ = wear(&ctx, &std::mem::take(&mut picks));
+                        let _ = wear(&ctx, &std::mem::take(&mut picks), picks_tick);
                     }
                     let hero = press.labels.get(1).cloned().unwrap_or_default();
                     let want = match press.labels.get(2).map(|s| s.trim()) {
@@ -113,19 +121,22 @@ fn run(ctx: egui::Context) {
                 crate::picks::trace(&format!("  items: {}", ids.join(", ")));
                 if !ids.is_empty() {
                     // the style picked with the arrows on Dota's item card («2 / 2»)
-                    picks.push((ids, crate::styles::from_labels(&press.labels)));
+                    let style = crate::styles::from_labels(&press.labels);
+                    crate::quick_equip::request(&catalog, &ids, style, press.tick);
+                    picks.push((ids, style));
+                    picks_tick = press.tick;
                 } else if let Some((npc, slot)) = default_item_slot(press.def).or_else(|| default_named(&press.labels, names.get())) {
                     // a slot's default item («Razor's Weapon»): the preset's item there out
                     if !picks.is_empty() {
-                        let _ = wear(&ctx, &std::mem::take(&mut picks));
+                        let _ = wear(&ctx, &std::mem::take(&mut picks), picks_tick);
                     }
                     crate::picks::trace(&format!("  default item {} of {npc}: «{slot}» back to it", press.def));
-                    let _ = unwear_slot(&ctx, &npc, &slot);
+                    let _ = unwear_slot(&ctx, &npc, &slot, press.tick);
                 }
             }
             if !picks.is_empty() {
                 // blocks until applied; presses meanwhile are taken next time
-                let _ = wear(&ctx, &picks);
+                let _ = wear(&ctx, &picks, picks_tick);
             }
         }
 
@@ -159,7 +170,7 @@ fn default_named(labels: &[String], names: Option<&crate::sets::NameIndex>) -> O
 
 /// Takes the active preset's items of a hero's slot out (Dota's own default item in it
 /// again) and applies the preset. Ok(whether any was taken out).
-pub fn unwear_slot(ctx: &egui::Context, npc: &str, slot: &str) -> Result<bool, ()> {
+pub fn unwear_slot(ctx: &egui::Context, npc: &str, slot: &str, apply_tick: u64) -> Result<bool, ()> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
         return Err(());
@@ -181,7 +192,9 @@ pub fn unwear_slot(ctx: &egui::Context, npc: &str, slot: &str) -> Result<bool, (
     if profile.skins.len() == before {
         return Ok(false);
     }
-    let plan = plan_for(&cfg, &catalog, &assets, profile);
+    crate::quick_equip::request_default(data, npc, slot, apply_tick);
+    let mut plan = plan_for(&cfg, &catalog, &assets, profile);
+    plan.apply_tick = apply_tick;
     config::save_profiles(&profiles).map_err(|_| ())?;
     let rx = job::spawn(plan, ctx.clone());
     let ok = rx.iter().find_map(|m| match m {
@@ -283,6 +296,7 @@ fn plan_for(config: &Config, catalog: &Catalog, assets: &std::path::Path, profil
     crate::visuals::with_siblings(&mut hero_items, catalog, &owned);
     crate::visuals::with_styles(&mut general, &mut hero_items, &profile.styles);
     job::Plan {
+        apply_tick: 0,
         install: Install::new(&chosen, assets, config::resolve_mod_dir(config), config.pack_vpk),
         overrides,
         schema_picks,
@@ -303,7 +317,7 @@ fn plan_for(config: &Config, catalog: &Catalog, assets: &std::path::Path, profil
 
 /// Puts items into the active preset and applies it in memory, blocking until
 /// done. Ok(false) = already worn.
-pub fn wear(ctx: &egui::Context, picks: &[(Vec<String>, Option<u32>)]) -> Result<bool, ()> {
+pub fn wear(ctx: &egui::Context, picks: &[(Vec<String>, Option<u32>)], apply_tick: u64) -> Result<bool, ()> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
         return Err(());
@@ -338,7 +352,8 @@ pub fn wear(ctx: &egui::Context, picks: &[(Vec<String>, Option<u32>)]) -> Result
     if !changed {
         return Ok(false);
     }
-    let plan = plan_for(&cfg, &catalog, &assets, profile);
+    let mut plan = plan_for(&cfg, &catalog, &assets, profile);
+    plan.apply_tick = apply_tick;
     config::save_profiles(&profiles).map_err(|_| ())?;
     let start = std::time::Instant::now();
     crate::picks::trace("apply: preset saved, job started");

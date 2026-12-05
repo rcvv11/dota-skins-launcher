@@ -125,6 +125,9 @@ pub fn parse(text: &[u8]) -> HashMap<String, Vec<String>> {
 
 /// Style picked in Dota's item card: its «2 / 3» label (1-based), if any.
 pub fn from_labels(labels: &[String]) -> Option<u32> {
+    if let Some(style) = labels.iter().find_map(|l| l.strip_prefix("@style=")?.parse::<u32>().ok().filter(|s| *s <= 255)) {
+        return Some(style);
+    }
     labels.iter().find_map(|l| {
         let (a, b) = l.split_once('/')?;
         let (a, b): (u32, u32) = (a.trim().parse().ok()?, b.trim().parse().ok()?);

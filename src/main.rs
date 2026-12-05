@@ -25,6 +25,7 @@ mod job;
 mod mount;
 mod owned;
 mod picks;
+mod quick_equip;
 mod preview;
 mod schema;
 mod schema_mount;

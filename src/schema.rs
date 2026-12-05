@@ -107,6 +107,40 @@ pub fn wearable_slot(slot: &str) -> bool {
     )
 }
 
+/// Classic hero cosmetic, body, summon, shapeshift and ability slots handled by
+/// Dota's native hero loadout immediately (excluding taunts, personas, voice,
+/// effigies and global slots).
+pub fn quick_equip_slot(slot: &str) -> bool {
+    let s = slot.to_ascii_lowercase();
+    wearable_slot(&s)
+        || matches!(
+            s.as_str(),
+            "hero_base"
+                | "costume"
+                | "weapon2"
+                | "offhand_weapon2"
+                | "shapeshift"
+                | "summon"
+                | "ability1"
+                | "ability2"
+                | "ability3"
+                | "ability4"
+                | "ability_ultimate"
+                | "ability_attack"
+                | "ambient_effects"
+                | "head_effect"
+                | "ability_effects_1"
+                | "ability_effects_2"
+                | "ability_effects_3"
+                | "ability_effects_4"
+                | "ability_effects_5"
+                | "ability_effects_6"
+                | "ability_effects_7"
+                | "ability_effects_8"
+                | "ability_effects_9"
+        )
+}
+
 /// The table with a stand-in `model_player` in each default item of `slots`
 /// (`(npc, slot)`) that has no model, and the slots that got one. One pass:
 /// all edits are collected, then the text is rebuilt once.

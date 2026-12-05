@@ -14,6 +14,8 @@ pub enum Msg {
 }
 
 pub struct Plan {
+    /// Last in-game click included in this snapshot; zero for manual applies.
+    pub apply_tick: u64,
     pub install: Install,
     /// Overrides built from the item catalog: game VPK file -> default slot file.
     pub overrides: Vec<crate::extract::Req>,
@@ -125,6 +127,10 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
         // parsed once per game version (gamedata.rs)
         let data = crate::gamedata::load(game_dir)?;
         let (table, index, npcs) = (data.table, &data.index, &data.npcs);
+        if plan.memory_swap {
+            crate::quick_equip::write_catalog(data, game_dir)?;
+            glow_lines.extend(crate::quick_equip::loadout_lines(data, &plan.hero_items));
+        }
         for h in &plan.hero_items {
             let list: Vec<String> = h.heroes.iter().filter_map(|x| npcs.get(&crate::schema::norm(x)).cloned()).collect();
             if !list.is_empty() {
@@ -575,6 +581,7 @@ fn run_in_memory(
     // the weather for the running game too (the DLL sets cl_weather): autoexec.cfg only
     // gives it when Dota starts
     let mut lines = glows.to_vec();
+    lines.push(format!("applied|{}", plan.apply_tick));
     lines.push(format!("weather|{}", weather.unwrap_or(0)));
     // a persona's swaps are for a match: in the menu the game shows it as worn
     let personas: std::collections::HashSet<String> =

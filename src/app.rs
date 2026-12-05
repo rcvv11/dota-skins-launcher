@@ -958,6 +958,7 @@ impl LauncherApp {
         crate::visuals::with_siblings(&mut hero_items, &self.catalog, &owned);
         crate::visuals::with_styles(&mut general, &mut hero_items, &self.profiles[self.active_index()].styles);
         job::Plan {
+            apply_tick: 0,
             install: Install::new(
                 &chosen,
                 &self.assets,

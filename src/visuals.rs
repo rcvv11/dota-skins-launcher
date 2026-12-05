@@ -89,6 +89,14 @@ pub struct HeroItem {
     pub siblings: Vec<ItemRef>,
 }
 
+pub struct EquipDefinition {
+    pub def: u32,
+    pub npc: String,
+    pub slot: String,
+    pub assets: Vec<String>,
+    pub restore_account: bool,
+}
+
 /// Hero items of the preset: their effects are applied on top of the model.
 pub fn hero_items(chosen: &[&Skin]) -> Vec<HeroItem> {
     chosen
@@ -432,6 +440,49 @@ impl<'a> Table<'a> {
             })
             .map(|(def, _)| *def)
             .collect()
+    }
+
+    /// Metadata for immediate local loadout changes; generated once per game build.
+    pub fn equip_definitions(&self) -> Vec<EquipDefinition> {
+        let mut out = Vec::new();
+        for (npc, items) in &self.hero_items {
+            let mut refits: HashMap<String, Vec<String>> = HashMap::new();
+            for (_, block) in items {
+                for m in self.modifiers_in(*block) {
+                    if !matches!(m.kind.as_str(), "model" | "hero_model_change") { continue; }
+                    if let (Some(asset), Some(model)) = (m.asset, m.modifier) {
+                        if asset.ends_with(".vmdl") && model.ends_with(".vmdl") {
+                            refits.entry(asset).or_default().push(model);
+                        }
+                    }
+                }
+            }
+            for (def, block) in items {
+                let restore_account = crate::schema::has_scalar(&self.text[block.0..=block.1], b"prefab", b"default_item");
+                let slot = crate::schema::slot_of(&self.text[block.0..=block.1]).unwrap_or_else(|| "weapon".into());
+                if !crate::schema::quick_equip_slot(&slot) { continue; }
+                let item = ItemRef { index: Some(*def), ..Default::default() };
+                let mut assets = self.style_models(*block);
+                assets.extend(self.player_model(&item));
+                assets.extend(self.modifiers_in(*block).into_iter().filter_map(|m| m.modifier)
+                    .filter(|m| m.ends_with(".vmdl") || m.ends_with(".vpcf") || m.ends_with(".vmat")));
+                let mut seen: std::collections::HashSet<String> = assets.iter().cloned().collect();
+                let mut i = 0;
+                while i < assets.len() {
+                    if let Some(models) = refits.get(&assets[i]) {
+                        for model in models {
+                            if seen.insert(model.clone()) { assets.push(model.clone()); }
+                        }
+                    }
+                    i += 1;
+                }
+                assets.sort();
+                assets.dedup();
+                out.push(EquipDefinition { def: *def, npc: npc.clone(), slot, assets, restore_account });
+            }
+        }
+        out.sort_by(|a, b| (&a.npc, a.def).cmp(&(&b.npc, b.def)));
+        out
     }
 
     /// Body-changing definitions in this slot, including items missing from an older catalog.

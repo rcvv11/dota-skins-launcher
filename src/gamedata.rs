@@ -76,6 +76,7 @@ pub fn warm_up(dota_exe: String) {
         if let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) {
             // and the items with a prismatic gem socket (a pass over the whole table)
             if let Ok(data) = load(&dir) {
+                let _ = crate::quick_equip::write_catalog(data, &dir);
                 let _ = data.index.gem_items();
             }
         }
