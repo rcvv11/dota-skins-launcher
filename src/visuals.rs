@@ -285,7 +285,7 @@ impl<'a> Table<'a> {
         scalar(&self.text[open..=close], b"image_inventory").filter(|s| !s.trim().is_empty())
     }
 
-    fn player_model(&self, item: &ItemRef) -> Option<String> {
+    pub fn player_model(&self, item: &ItemRef) -> Option<String> {
         let (open, close) = self.find(item)?;
         scalar(&self.text[open..=close], b"model_player").filter(|p| p.ends_with(".vmdl"))
     }
@@ -424,15 +424,22 @@ impl<'a> Table<'a> {
         })
     }
 
-    /// Body-changing definitions in this slot, including items missing from an older catalog.
-    /// Summoned units' entity models do not change the hero's body.
-    pub fn body_defs(&self, npc: &str, slot: &str) -> Vec<u32> {
+    /// Definitions in a hero's wearable slot, independent of the inventory cache.
+    pub fn slot_defs(&self, npc: &str, slot: &str) -> Vec<u32> {
         self.hero_items.get(&npc.to_ascii_lowercase()).into_iter().flatten()
             .filter(|(_, (open, close))| {
                 crate::schema::slot_of(&self.text[*open..=*close]).as_deref().unwrap_or("weapon") == slot
             })
-            .filter_map(|(def, _)| {
-                (slot == "hero_base" || self.gives_body(&ItemRef { index: Some(*def), ..Default::default() })).then_some(*def)
+            .map(|(def, _)| *def)
+            .collect()
+    }
+
+    /// Body-changing definitions in this slot, including items missing from an older catalog.
+    /// Summoned units' entity models do not change the hero's body.
+    pub fn body_defs(&self, npc: &str, slot: &str) -> Vec<u32> {
+        self.slot_defs(npc, slot).into_iter()
+            .filter(|def| {
+                slot == "hero_base" || self.gives_body(&ItemRef { index: Some(*def), ..Default::default() })
             })
             .collect()
     }

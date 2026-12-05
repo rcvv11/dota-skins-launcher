@@ -174,6 +174,32 @@ pub fn body_slot_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> 
     lines
 }
 
+/// A wearable's actual definition identifies its slot even when the account's
+/// equipped item is missing from .soc. Only live local wearables use these models;
+/// shared files and wardrobe cards keep their usual replacements.
+pub fn model_lines(data: &crate::gamedata::GameData, items: &[HeroItem], reqs: &[crate::extract::Req]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for h in items.iter().filter(|h| crate::schema::wearable_slot(&h.slot)) {
+        for hero in &h.heroes {
+            let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
+            let default = data.index.default_def(npc, &h.slot)
+                .and_then(|def| data.index.player_model(&crate::visuals::ItemRef { index: Some(def), ..Default::default() }))
+                .map(|m| crate::extract::compiled_path(&m));
+            let model = reqs.iter().find(|r| r.id == h.item.name && default.as_deref() == Some(r.dst.as_str()))
+                .map(|r| r.src.trim_end_matches("_c").to_string())
+                .or_else(|| data.index.style_model(&h.item)).or_else(|| h.model.clone());
+            let Some(model) = model.filter(|m| m.ends_with(".vmdl")) else { continue };
+            let mut defs = data.index.slot_defs(npc, &h.slot);
+            defs.sort_unstable();
+            defs.dedup();
+            if !defs.is_empty() {
+                lines.push(format!("slotmodel|{npc}|{model}|{}", defs.iter().map(u32::to_string).collect::<Vec<_>>().join(",")));
+            }
+        }
+    }
+    lines
+}
+
 /// The stance the preset's items give the hero in the menu (changer.dll): their activity
 /// modifiers, `actmod|<npc>|<hero id>|<modifier>|<1: a persona's>` (Legion Commander's
 /// arcana: `dualwield` and `arcana`, both swords in hand). A taunt's is its animation, not
@@ -268,6 +294,34 @@ mod tests {
     }
 
     #[test]
+    fn slot_models_use_selected_refit_without_owned_inventory() {
+        let table = br#""items_game" { "items" {
+            "1" { "prefab" "default_item" "item_slot" "shoulder" "model_player" "models/default.vmdl" "used_by_heroes" { "npc_dota_hero_queenofpain" "1" } }
+            "2" { "item_slot" "shoulder" "model_player" "models/account.vmdl" "used_by_heroes" { "npc_dota_hero_queenofpain" "1" } }
+            "23697" { "item_slot" "shoulder" "model_player" "models/frock.vmdl" "used_by_heroes" { "npc_dota_hero_queenofpain" "1" } }
+            "4" { "item_slot" "head" "used_by_heroes" { "npc_dota_hero_queenofpain" "1" } }
+        } }"#;
+        let mut data = data();
+        data.table = table;
+        data.index = Table::new(table);
+        data.npcs.insert("queenofpain".into(), "npc_dota_hero_queenofpain".into());
+        let mut frock = skin("Queen of Pain", "shoulder", 23697);
+        frock.name = "Bloodfeather Frock".into();
+        frock.model = Some("models/frock.vmdl".into());
+        let items = visuals::hero_items(&[&frock]);
+        let reqs = vec![crate::extract::Req {
+            id: frock.name.clone(), src: "models/frock_refit.vmdl_c".into(), dst: "models/default.vmdl_c".into(),
+        }];
+        assert_eq!(model_lines(&data, &items, &reqs), vec![
+            "slotmodel|npc_dota_hero_queenofpain|models/frock_refit.vmdl|1,2,23697",
+        ]);
+        assert_eq!(model_lines(&data, &items, &[]), vec![
+            "slotmodel|npc_dota_hero_queenofpain|models/frock.vmdl|1,2,23697",
+        ]);
+        assert!(model_lines(&data, &[], &reqs).is_empty());
+    }
+
+    #[test]
     #[ignore = "requires DOTA_GAME_DIR and DOTA_ASSETS_DIR for read-only checks against an installed game"]
     fn installed_loadout_definitions_and_pa_models() {
         let game = std::path::PathBuf::from(std::env::var_os("DOTA_GAME_DIR").expect("DOTA_GAME_DIR"));
@@ -295,6 +349,25 @@ mod tests {
             let model = crate::extract::compiled_path(m.modifier.as_deref().unwrap());
             assert!(reqs.iter().any(|r| r.dst == model && r.src == "models/heroes/phantom_assassin/phantom_assassin.vmdl_c"));
         }
+        // The account shoulder seen in the QoP log must resolve to the selected
+        // Frock's arcana refit without any inventory-cache sibling information.
+        let frock = catalog.skins.iter().find(|s| s.index == Some(23697)).unwrap();
+        let qop_arcana = catalog.skins.iter().find(|s| s.index == Some(12930)).unwrap();
+        let qop_items = visuals::hero_items(&[frock, qop_arcana]);
+        let refits = visuals::model_swaps(&data.index, &qop_items);
+        let refit = &refits[&crate::extract::compiled_path(frock.model.as_deref().unwrap())];
+        assert!(refit.ends_with("qop_2022_immortal_arcana_refit.vmdl_c"));
+        let default = data.index.default_def("npc_dota_hero_queenofpain", "shoulder").unwrap();
+        let default = data.index.player_model(&visuals::ItemRef { index: Some(default), ..Default::default() }).unwrap();
+        let lines = model_lines(data, &qop_items, &[crate::extract::Req {
+            id: frock.name.clone(), src: refit.clone(), dst: crate::extract::compiled_path(&default),
+        }]);
+        let line = lines.iter().find(|l| l.contains("qop_2022_immortal_arcana_refit.vmdl|")).unwrap();
+        let account_def = data.index.slot_defs("npc_dota_hero_queenofpain", "shoulder").into_iter().find(|def| {
+            data.index.player_model(&visuals::ItemRef { index: Some(*def), ..Default::default() }).as_deref()
+                == Some("models/items/queenofpain/queen_of_pain_armor/queen_of_pain_armor.vmdl")
+        }).expect("account shoulder definition in installed schema");
+        assert!(line.rsplit('|').next().unwrap().split(',').any(|d| d == account_def.to_string()));
     }
 
     #[test]

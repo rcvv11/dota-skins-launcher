@@ -300,6 +300,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
         }
 
         if plan.memory_swap {
+            glow_lines.extend(crate::slot_icons::model_lines(data, &plan.hero_items, &reqs));
             for r in crate::visuals::account_overrides(index, &plan.hero_items, &data.units, npcs, &reqs) {
                 if let Some(heroes) = hero_of.get(&r.id).filter(|n| !n.is_empty()) {
                     glow_lines.push(format!("accountswap|{}|{}|{}", heroes.join(","),

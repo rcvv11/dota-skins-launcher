@@ -92,11 +92,15 @@ struct Rules {
     // or participating in the persona switch.
     std::unordered_map<std::string, std::string> accountReplacements;
     std::unordered_map<std::string, std::vector<std::string>> accountHeroes;
+    // npc -> wearable definition -> the selected slot's effective model. Applied
+    // to local live entities only, regardless of the account's cached inventory.
+    std::unordered_map<std::string, std::unordered_map<int, std::string>> wearableModels;
 };
 static Rules* g_rules = new Rules();
 static std::string g_lang = "ru";  // language of the interface buttons
 static SRWLOCK g_rulesLock = SRWLOCK_INIT;
 static const char* kHiddenModel = "models/development/invisiblebox.vmdl";
+static const char* kNullParticle = "particles/error/null.vpcf";
 
 static std::string Normalize(std::string p) {
     std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return (char)tolower(c); });
@@ -153,12 +157,21 @@ static volatile LONG g_preGame = 1;
 // 3 the dashboard; -1 not seen yet. The interface script's "menu" (the game state 0) lasts
 // through a match's loading screen, where the match's own resources are registered.
 static volatile LONG g_uiState = -1;
+static const volatile LONG* volatile g_clientUiState = nullptr;
 static const LONG kUiLoading = 1, kUiInGame = 2;
+
+static LONG CurrentUiState() {
+    if (g_clientUiState) {
+        LONG state = *g_clientUiState;
+        if (state >= 0 && state <= 3) return state;
+    }
+    return g_uiState;
+}
 
 // The real menu: the script's menu with no match loading or running behind it (unknown
 // state: the script's word alone)
 static bool MenuShown() {
-    LONG s = g_uiState;
+    LONG s = CurrentUiState();
     return g_inMenu && s != kUiLoading && s != kUiInGame;
 }
 
@@ -516,6 +529,16 @@ static bool LoadConfig(const std::string& path) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         if (line.compare(0, 5, "lang|") == 0) { lang = line.substr(5); continue; }
+        if (line.compare(0, 10, "slotmodel|") == 0) {
+            auto f = Split(line, '|');
+            if (f.size() >= 4) {
+                std::string model = Normalize(f[2]);
+                if (model.size() > 5 && model.compare(model.size() - 5, 5, ".vmdl") == 0)
+                    for (auto& d : Split(f[3], ','))
+                        if (int def = atoi(d.c_str()); def > 0) fresh->wearableModels[Normalize(f[1])].emplace(def, model);
+            }
+            continue;
+        }
         if (line.compare(0, 12, "accountswap|") == 0) {
             auto f = Split(line, '|');
             if (f.size() >= 4 && !f[1].empty()) AddRule(*fresh, f[2], f[3], f[1], kRuleAccount);
@@ -970,6 +993,14 @@ static std::set<std::string> g_preloadQueue;  // replacements still to load
 static std::set<std::string> g_resident;      // replacements already loaded: their name can be handed out
 static SRWLOCK g_preloadLock = SRWLOCK_INIT;
 
+static bool ResourceResidentNow(const std::string& resource) {
+    if (!g_SetResourceName || !g_ResourceSystem) return false;
+    ResourceName name;
+    if (!g_SetResourceName(&name, resource.c_str())) return false;
+    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
+    return status(g_ResourceSystem, &name) == kResourceResident;
+}
+
 // Resources handed out as their replacement by name in the menu (bypassing the cache): models and effects
 static bool IsSwappableResource(const char* name) {
     size_t len = strlen(name);
@@ -982,12 +1013,15 @@ static bool IsSwappableResource(const char* name) {
 // persona), and one let go was handed out by name no more (RunPreloads loads it again)
 static void QueuePreloads(const Rules& rules, const std::set<std::string>& extra) {
     AcquireSRWLockExclusive(&g_preloadLock);
+    g_preloadQueue.insert(kNullParticle);
     for (auto& r : rules.replacements) {
         const std::string& t = r.second;
         if (IsSwappableResource(t.c_str())) g_preloadQueue.insert(t);
     }
     for (auto& r : rules.accountReplacements)
         if (IsSwappableResource(r.second.c_str())) g_preloadQueue.insert(r.second);
+    for (auto& hero : rules.wearableModels)
+        for (auto& item : hero.second) g_preloadQueue.insert(item.second);
     for (auto& t : extra)
         if (IsSwappableResource(t.c_str())) g_preloadQueue.insert(t);
     ReleaseSRWLockExclusive(&g_preloadLock);
@@ -1028,7 +1062,7 @@ static bool IsResident(const std::string& model) {
     AcquireSRWLockShared(&g_preloadLock);
     bool r = g_resident.count(model) != 0;
     ReleaseSRWLockShared(&g_preloadLock);
-    return r;
+    return r && ResourceResidentNow(model);
 }
 
 // Interface thread (script tick): loads a few replacements per tick, synchronously
@@ -1103,7 +1137,7 @@ static void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) 
     // made again, the hero at its spawn, its illusions) so wears the persona from the start,
     // its pieces on the persona's bones. (Never read into the files, and not put on live:
     // a body changed under its pieces left them on the old bones.)
-    if (name && g_SetResourceName && !g_inMenu && !g_preGame && g_uiState != kUiLoading) {
+    if (name && g_SetResourceName && !g_inMenu && !g_preGame && CurrentUiState() != kUiLoading) {
         std::string repl;
         if (PersonaModelFor(BufStr_Get(name), repl)) {
             ResourceName other;
@@ -3744,7 +3778,7 @@ static void ReadSchemaOffsets(const Section& rdata, const Section& data, SchemaF
 // Off the interface thread: the scans take a moment and client.dll may still be loading.
 static void ResolveParticles(const Section& text, const Section& rdata);
 static void ResolveProjectiles(const Section& text, const Section& rdata);
-static void ResolveUiState(const Section& text, const Section& rdata);
+static void ResolveUiState(const Section& text, const Section& rdata, const Section& data);
 static void ResolveWeather(HMODULE cl, const Section& text, const Section& rdata);
 static void ResolveTerrainAndHud(const Section& text);
 static void ResolveShaders(const Section& text);
@@ -4106,7 +4140,7 @@ static DWORD WINAPI ResolveItemHosts(LPVOID) {
         o.parent, o.owner, o.entity, o.ownerEntity);
     ResolveParticles(text, rdata);
     ResolveProjectiles(text, rdata);
-    ResolveUiState(text, rdata);
+    ResolveUiState(text, rdata, data);
     ResolveWeather(cl, text, rdata);
     ResolveTerrainAndHud(text);
     ResolveShaders(text);
@@ -4219,6 +4253,7 @@ struct ItemHost {
     EntityRef holder;
 };
 static std::vector<ItemHost> g_hosts;
+static LONG g_modelVersion = 0;
 
 // The item models of the glows in the world, as the script's table:
 // {"item model":[[entity,handle,parent,owner],…],…}
@@ -4298,9 +4333,11 @@ static std::string g_itemHostsJs = "{}";
 static void RefreshItemHosts(bool force = false) {
     if (!g_itemHostsReady || !g_entityList) return;
     static ULONGLONG lastScan = 0;
+    static LONG scannedVersion = -1;
     ULONGLONG now = GetTickCount64();
-    if (!force && now - lastScan < 200) return;
+    if (!force && scannedVersion == g_modelVersion && now - lastScan < 200) return;
     lastScan = now;
+    scannedVersion = g_modelVersion;
     g_itemHostsJs = ScanItemHosts();
 }
 static void MaybeSendItemHosts(int kind) {
@@ -4494,7 +4531,7 @@ static uint64_t HookedChangeUiState(void* self, int state) {
     return g_OrigChangeUiState(self, state);
 }
 
-static void ResolveUiState(const Section& text, const Section& rdata) {
+static void ResolveUiState(const Section& text, const Section& rdata, const Section& data) {
     uint8_t* fn = FunctionStart(FindRipRef(text, FindString(rdata, "ChangeGameUIState: %s -> %s\n")));
     // push rbp; push rsi; push r14; sub rsp,40h; movsxd r14,dword [rcx+130h] (16 bytes, no RIP-relative)
     static const uint8_t kProlog[] = {0x40, 0x55, 0x56, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40,
@@ -4503,6 +4540,38 @@ static void ResolveUiState(const Section& text, const Section& rdata) {
                   InstallHook(fn, sizeof(kProlog), (void*)&HookedChangeUiState, (void**)&g_OrigChangeUiState);
     Log("[%c] Interface state: ChangeGameUIState %p %s", hooked ? '+' : '-', (void*)fn,
         hooked ? "hooked" : fn ? "(another layout: not hooked)" : "not found");
+    if (hooked) return;
+    // Current clients moved UI state into CDOTAClientUI and renamed the log.
+    // Locate its static instance by RTTI, then derive the field from its own
+    // validated state-transition method. Read it directly; no new code hook.
+    const uint8_t* message = FindString(rdata, "ChangeUIState: %s -> %s\n");
+    if (!message) return;
+    std::unordered_map<const void*, bool> types;
+    const volatile LONG* stateField = nullptr;
+    for (size_t i = 0; i + 0x80 <= data.size; i += 8) {
+        uint8_t* object = data.start + i;
+        auto vt = *(const uint8_t* const* const*)object;
+        if ((const uint8_t*)vt < rdata.start || (const uint8_t*)(vt + 32) > rdata.start + rdata.size ||
+            !IsA(object, ".?AVCDOTAClientUI@@", types)) continue;
+        for (int slot = 0; slot < 32; slot++) {
+            const uint8_t* method = vt[slot];
+            if (method < text.start || method >= text.start + text.size) continue;
+            Section body{(uint8_t*)method, std::min<size_t>(0x400, text.start + text.size - method)};
+            if (!FindRipRef(body, message)) continue;
+            for (size_t j = 0; j + 7 <= body.size; j++) {
+                const uint8_t* p = method + j;
+                if (p[0] != 0xC7 || p[1] != 0x43 || p[2] < 8 || p[2] > 0x7C || *(const uint32_t*)(p + 3) != 3) continue;
+                uint8_t read[] = {0x8B, 0x6B, p[2]};  // mov ebp,[rbx+state]
+                if (!HasBytes(method, body.size, read, sizeof read)) continue;
+                auto candidate = (const volatile LONG*)(object + p[2]);
+                if (*candidate < 0 || *candidate > 3) continue;
+                if (stateField && stateField != candidate) return;  // ambiguous: leave the fallback alone
+                stateField = candidate;
+            }
+        }
+    }
+    g_clientUiState = stateField;
+    Log("[%c] Interface state: CDOTAClientUI state %p (read only)", stateField ? '+' : '-', (const void*)stateField);
 }
 
 // --- Terrain ---
@@ -5229,21 +5298,33 @@ static SRWLOCK g_econFxLock = SRWLOCK_INIT;
 static std::set<std::pair<const void*, std::string>> g_gameMade;
 
 // Loads a resource now (a match: into its just-in-time manifest), true when it is resident
+static std::map<std::string, ULONGLONG> g_resourceRetry;  // interface thread only
+static std::set<std::string> g_worldResources;
+static volatile LONG g_blankWorldReady = 0;
 static bool LoadNow(const std::string& res) {
-    static std::map<std::string, bool> done;  // (the interface thread's only)
-    auto it = done.find(res);
-    if (it != done.end()) return it->second;
-    bool ok = false;
-    if (g_SetResourceName && g_BlockingLoad && g_ResourceSystem) {
-        ResourceName name;
-        if (g_SetResourceName(&name, res.c_str())) {
-            auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
-            if (status(g_ResourceSystem, &name) != kResourceResident) g_BlockingLoad(g_ResourceSystem, &name, 0);
-            ok = status(g_ResourceSystem, &name) == kResourceResident;
-        }
+    if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return false;
+    ResourceName name;
+    if (!g_SetResourceName(&name, res.c_str())) return false;
+    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
+    // Residency belongs to the current resource system, not the whole process:
+    // disconnecting can unload an effect that succeeded on the previous map.
+    if (status(g_ResourceSystem, &name) == kResourceResident && g_worldResources.count(res)) {
+        g_resourceRetry.erase(res);
+        return true;
     }
-    done[res] = ok;
-    Log("[%c] Loaded %s%s", ok ? '+' : '-', res.c_str(), ok ? "" : " (not resident)");
+    ULONGLONG now = GetTickCount64();
+    auto retry = g_resourceRetry.find(res);
+    if (retry != g_resourceRetry.end() && now < retry->second) return false;
+    // A definition can remain globally resident but be missing from the new
+    // match's manifest. Register it once per world even if it is already loaded.
+    g_BlockingLoad(g_ResourceSystem, &name, 0);
+    bool ok = status(g_ResourceSystem, &name) == kResourceResident;
+    if (ok) {
+        g_resourceRetry.erase(res);
+        g_worldResources.insert(res);
+    }
+    else g_resourceRetry[res] = GetTickCount64() + 2000;
+    Log("[%c] Loaded %s%s", ok ? '+' : '-', res.c_str(), ok ? "" : " (not resident; deferred)");
     return ok;
 }
 
@@ -5295,6 +5376,13 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
             bool mine = g_inMenu || index >= 0x4000 || IsLocalHeroNpc(holder, index);
             ReleaseSRWLockShared(&g_rulesLock);
             if (mine && (empty || !g_inMenu)) {
+                // Reconnects can unload even the blank definition. Never create
+                // an error particle in its place; a failed index is skipped by
+                // the caller, while our selected effect is retried separately.
+                if (CurrentUiState() == kUiLoading || (!g_inMenu && !g_blankWorldReady) || !ResourceResidentNow(kNullParticle)) {
+                    if (out) *out = -1;
+                    return;
+                }
                 // a match: the game's copy is the server's (it sets its account-style values
                 // on it, whatever the client's item says): made as an empty effect, so the
                 // server's updates go somewhere, and ours (in the preset's style) shows alone
@@ -5302,7 +5390,7 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 if (told.insert(name).second) Log("[*] The game's own %s on your hero: made empty (%s)",
                     name.c_str(), empty ? "removed by the preset" : "ours shows");
                 ParticleDesc blank = *desc;
-                blank.name = "particles/error/null.vpcf";
+                blank.name = kNullParticle;
                 g_OrigCreateParticle(mgr, out, &blank);
                 return;
             } else if (mine) {
@@ -5316,100 +5404,6 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
     g_OrigCreateParticle(mgr, out, desc);
 }
 
-// --- Glows never culled by their bounds ---
-// A match leaves out a part of an effect whose bounds it finds out of sight or empty on that
-// frame (particles.dll: the part's scene object is hidden, or flagged small). Phantom
-// Assassin's style 3 blade fire (its particles by the blades' tips, near the ground) was left
-// out on most frames while its flames were on screen: the fire came and went. A part of
-// infinite bounds is never culled so: the definitions of our glows and of all their parts get
-// m_bInfiniteBounds before the glow is made (a part takes it when it is made: one made
-// before keeps its own bounds). The menu draws its glows in a scene of its own: never had it.
-static int g_defInfiniteBounds = -1, g_defChildren = -1, g_childRef = -1, g_childStride = 0;
-static uint8_t* g_defVtable = nullptr;  // CParticleSystemDefinition's
-
-static int SchemaClassSize(const Section& rdata, const Section& data, const char* cls) {
-    const uint8_t *rlo = rdata.start, *rhi = rdata.start + rdata.size;
-    for (size_t i = 0; i + 0x30 <= data.size; i += 8) {
-        const uint8_t* h = data.start + i;
-        const uint8_t* name = *(const uint8_t* const*)h;
-        if (name < rlo || name >= rhi || strcmp((const char*)name, cls) != 0) continue;
-        int32_t size = *(const int32_t*)(h + 0x18);
-        uint16_t count = *(const uint16_t*)(h + 0x1C);
-        if (size > 0 && size <= 0x10000 && count > 0 && count < 4096) return size;
-    }
-    return 0;
-}
-
-static bool ResolveBoundless() {
-    static int state = 0;  // 1 ready, -1 not
-    if (state) return state > 0;
-    state = -1;
-    HMODULE pm = GetModuleHandleA("particles.dll");
-    Section rdata, data;
-    if (!pm || !ModuleSection(pm, ".rdata", rdata) || !ModuleSection(pm, ".data", data)) return false;
-    SchemaField want[] = {{"CParticleSystemDefinition", "m_bInfiniteBounds", &g_defInfiniteBounds},
-                          {"CParticleSystemDefinition", "m_Children", &g_defChildren},
-                          {"ParticleChildrenInfo_t", "m_ChildRef", &g_childRef}};
-    ReadSchemaOffsets(rdata, data, want, 3);
-    g_childStride = SchemaClassSize(rdata, data, "ParticleChildrenInfo_t");
-    bool ok = g_defInfiniteBounds > 0 && g_defChildren > 0 && g_childRef >= 0 && g_childStride >= 8;
-    Log("[%c] Glow bounds: infinite bounds +0x%X, children +0x%X (child +0x%X, %d bytes each)", ok ? '+' : '-',
-        g_defInfiniteBounds, g_defChildren, g_childRef, g_childStride);
-    if (ok) state = 1;
-    return ok;
-}
-
-// A definition: its vtable's IsInfiniteBounds reads that field (movzx eax,byte [rcx+X]; ret)
-static bool IsParticleDefinition(const uint8_t* def) {
-    if (!def || IsBadReadPtr(def, (UINT_PTR)g_defInfiniteBounds + 1) || IsBadReadPtr(def + g_defChildren, 16)) return false;
-    const uint8_t* vt = *(const uint8_t* const*)def;
-    if (g_defVtable) return vt == g_defVtable;
-    static HMODULE pm = GetModuleHandleA("particles.dll");
-    Section text, rdata;
-    if (!pm || !ModuleSection(pm, ".text", text) || !ModuleSection(pm, ".rdata", rdata)) return false;
-    if (vt < rdata.start || vt + 0x60 > rdata.start + rdata.size) return false;
-    for (int slot = 8; slot < 16; slot++) {
-        const uint8_t* fn = *(const uint8_t* const*)(vt + slot * 8);
-        if (fn < text.start || fn + 8 > text.start + text.size) continue;
-        if (fn[0] == 0x0F && fn[1] == 0xB6 && fn[2] == 0x81 && *(const int32_t*)(fn + 3) == g_defInfiniteBounds && fn[7] == 0xC3) {
-            g_defVtable = (uint8_t*)vt;
-            return true;
-        }
-    }
-    return false;
-}
-
-static void BoundlessTree(uint8_t* def, int depth, std::set<uint8_t*>& seen, int& n) {
-    if (!def || depth > 12 || !seen.insert(def).second || !IsParticleDefinition(def)) return;
-    if (!def[g_defInfiniteBounds]) {
-        def[g_defInfiniteBounds] = 1;
-        n++;
-    }
-    int32_t count = *(const int32_t*)(def + g_defChildren);
-    uint8_t* items = *(uint8_t* const*)(def + g_defChildren + 8);
-    if (count <= 0 || count > 64 || !items || IsBadReadPtr(items, (UINT_PTR)count * g_childStride)) return;
-    for (int i = 0; i < count; i++) {
-        uint8_t* const* binding = *(uint8_t* const* const*)(items + (size_t)i * g_childStride + g_childRef);
-        if (binding && !IsBadReadPtr(binding, 8)) BoundlessTree(*binding, depth + 1, seen, n);
-    }
-}
-
-// Main thread, before a glow is made: its definitions with infinite bounds (the effect loaded
-// now if it is not yet: a match's just-in-time manifest). Looked at every time it is loaded
-// (a new match may load it again: a binding then points at the new definitions; one let go
-// is never walked).
-static void MakeBoundless(const std::string& fx) {
-    if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem || !ResolveBoundless()) return;
-    ResourceName name;
-    if (!g_SetResourceName(&name, fx.c_str())) return;
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
-    uint8_t* const* binding = (uint8_t* const*)g_BlockingLoad(g_ResourceSystem, &name, 0);
-    if (!binding || IsBadReadPtr(binding, 8) || status(g_ResourceSystem, &name) != kResourceResident) return;
-    std::set<uint8_t*> seen;
-    int n = 0;
-    BoundlessTree(*binding, 0, seen, n);
-    if (n) Log("[+] Glow bounds: %s: %d definitions given infinite bounds", fx.c_str(), n);
-}
 
 static int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host, const std::vector<GlowCp>& cps,
                           const ModelRef& parent = {}) {
@@ -5421,16 +5415,27 @@ static int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host
     d.m3c = d.m40 = -1.0f;
     d.f44 = d.f48 = d.f4c = d.f64 = d.f68 = d.f6c = FLT_MAX;
     d.m60 = -1;
-    MakeBoundless(Normalize(fx));
+    // Keep the game's normal particle bounds: globally making every child
+    // infinite also rendered offscreen previews throughout the match.
+    // Never ask the particle manager to instantiate an unloaded definition
+    // (it substitutes the red error crosses and keeps that failed effect).
+    if (!LoadNow(fx)) return -1;
     // Blocking resource loads can run engine callbacks that remove or rebuild
     // preview entities. Recheck after the load, before the particle API sees them.
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) return -1;
     int32_t out = -1;
     g_CreateParticle(mgr, &out, &d);
     if (out < 0) return -1;
+    if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) {
+        if (EntityRefCurrent(host.entity)) g_DestroyParticle(mgr, out, true, true);
+        return -1;
+    }
     static const float zero[3] = {0, 0, 0};
     for (auto& c : cps) {
-        if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) return -1;
+        if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) {
+            if (EntityRefCurrent(host.entity)) g_DestroyParticle(mgr, out, true, true);
+            return -1;
+        }
         if (c.world) g_SetControl(mgr, out, c.cp, c.vec, 0.0f);
         else g_SetControlEnt(mgr, out, c.cp, c.parent && parent.entity.ent ? parent.entity.ent : host.entity.ent,
                              c.attach, c.att.c_str(), zero, true, nullptr);
@@ -5439,7 +5444,8 @@ static int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host
 }
 
 // key ("h<handle>|fx" on an item model, "e<handle>|fx" on the hero) -> effect
-static std::map<std::string, int32_t> g_matchFx;
+struct MatchEffect { int32_t index; ModelRef host, parent; };
+static std::map<std::string, MatchEffect> g_matchFx;
 static LONG g_matchFxVersion = -1;
 
 // the entity a glow hangs on still exists (destroying the effect of a removed entity
@@ -5450,6 +5456,29 @@ static bool MatchHostAlive(const std::string& key) {
     uint32_t handle = (uint32_t)strtoul(key.c_str() + 1, nullptr, 10);
     EntityRef ref = EntityRefAt((int)(handle & 0x7fff));
     return ref.ent && ref.handle == handle;
+}
+
+static void DropMatchEffect(void* mgr, const MatchEffect& effect) {
+    if (mgr && effect.index >= 0 && EntityRefCurrent(effect.host.entity))
+        g_DestroyParticle(mgr, effect.index, true, true);
+}
+
+static void ClearMatchEffects() {
+    void* mgr = g_particlesReady && g_ParticleMgr ? g_ParticleMgr() : nullptr;
+    for (auto& effect : g_matchFx) DropMatchEffect(mgr, effect.second);
+    g_matchFx.clear();
+}
+
+static bool KeepMatchEffect(void* mgr, const std::string& key) {
+    auto it = g_matchFx.find(key);
+    if (it == g_matchFx.end()) return false;
+    if (ModelRefCurrent(it->second.host) &&
+        (!it->second.parent.entity.ent || ModelRefCurrent(it->second.parent))) return true;
+    // The entity can survive a model/manifest rebuild. Its old effect must not
+    // prevent creation on the new skeleton after a reconnect or equipment swap.
+    DropMatchEffect(mgr, it->second);
+    g_matchFx.erase(it);
+    return false;
 }
 
 // Interface thread, after every scan in a match: your hero's glows on its item models
@@ -5484,6 +5513,7 @@ static bool TellStyle(uint8_t* ent, const char* when) {
     bool mine = holder && (holderIndex >= 0x4000 || IsLocalHeroNpc(holder, holderIndex));
     ReleaseSRWLockShared(&g_rulesLock);
     if (!mine) return false;
+    InterlockedIncrement(&g_modelVersion);
     Log("[*] Item style (%s): entity %d item %d style %d -> %d", when, EntityIndexOf(ent), def, view[g_viewStyleOffset], want);
     if (!g_SetWearableStyle) {
         view[g_viewStyleOffset] = (uint8_t)want;
@@ -5525,22 +5555,22 @@ static void StyleTick() {
 
 
 static void MatchGlowTick() {
-    StyleTick();
     if (!g_particlesReady || !g_itemHostsReady) return;
     if (g_inMenu) {
-        g_matchFx.clear();  // the match's entities are gone, and their effects with them
+        ClearMatchEffects();
         AcquireSRWLockExclusive(&g_econFxLock);
         g_econFx.clear();
         g_gameMade.clear();
         ReleaseSRWLockExclusive(&g_econFxLock);
         return;
     }
-    // Styles and live model changes may rebuild the strategy preview. Never
-    // create effects from the 200 ms snapshot taken before those operations.
-    RefreshItemHosts(true);
+    // Actual model changes invalidate the shared snapshot immediately; the
+    // otherwise unchanged world is scanned once for both interface loops.
+    RefreshItemHosts();
     const std::vector<ItemHost> hosts = g_hosts;  // resource callbacks may trigger another scan
     void* mgr = g_ParticleMgr();
     if (!mgr) return;
+    InterlockedExchange(&g_blankWorldReady, LoadNow(kNullParticle) ? 1 : 0);
     std::vector<GlowDef> defs;
     AcquireSRWLockShared(&g_glowsLock);
     defs = g_glowDefs;
@@ -5574,10 +5604,10 @@ static void MatchGlowTick() {
                 std::string fx = MatchFxName(plain);
                 std::string key = prefix + "|" + fx;
                 alive.insert(key);
-                if (g_matchFx.count(key)) continue;
+                if (KeepMatchEffect(mgr, key)) continue;
                 int32_t idx = CreateGlow(mgr, fx, host ? host->model : heroModel, d.cps, heroModel);
                 if (idx < 0) continue;  // retry against a fresh snapshot next tick
-                g_matchFx[key] = idx;
+                g_matchFx[key] = {idx, host ? host->model : heroModel, heroModel};
                 Log("[*] Match glow %s on %s: effect %d", fx.c_str(), host ? "the item model" : "the hero", idx);
             }
         }
@@ -5585,7 +5615,7 @@ static void MatchGlowTick() {
     // the hero's model on the strategy screen (and the pick screen): a client-side entity
     // (index from 16384, never another player's networked hero), its item models get
     // their glows as well
-    if (!fresh) {
+    if (!fresh && g_preGame) {
         for (auto& h : hosts) {
             int holder = h.parent >= 0 ? h.parent : h.owner;
             if (holder < 0x4000) continue;
@@ -5608,17 +5638,17 @@ static void MatchGlowTick() {
                 std::string fx = MatchFxName(d.fx);
                 std::string key = "h" + std::to_string(h.handle) + "|" + fx;
                 alive.insert(key);
-                if (g_matchFx.count(key)) continue;
+                if (KeepMatchEffect(mgr, key)) continue;
                 int32_t idx = CreateGlow(mgr, fx, h.model, d.cps, parent);
                 if (idx < 0) continue;
-                g_matchFx[key] = idx;
+                g_matchFx[key] = {idx, h.model, parent};
                 Log("[*] Match glow %s on the preview's item model (entity %d): effect %d", fx.c_str(), h.index, idx);
             }
         }
     }
     for (auto it = g_matchFx.begin(); it != g_matchFx.end();) {
         if (alive.count(it->first)) { ++it; continue; }
-        if (it->second >= 0 && MatchHostAlive(it->first)) g_DestroyParticle(mgr, it->second, true, true);
+        DropMatchEffect(mgr, it->second);
         it = g_matchFx.erase(it);
     }
 }
@@ -5784,6 +5814,33 @@ static std::string UncombinedName(const std::string& m) {
     return m.substr(0, i - 3) + ".vmdl";
 }
 
+// For an NPC these rules change its body, including ordinary selected arcanas.
+// General NPC swaps (couriers, lane creeps, etc.) retain their normal handling.
+// Under g_rulesLock; `to` is the active RuleFor result.
+static bool IsHeroModelRule(const Rules& rules, const std::string& from, const std::string* to) {
+    if (!to || to->size() < 6 || to->compare(to->size() - 5, 5, ".vmdl") != 0) return false;
+    if (IsPersonaRule(rules, from, to) || IsAccountRule(rules, from, to)) return true;
+    auto heroes = rules.heroes.find(from);
+    return heroes != rules.heroes.end() &&
+        std::find(heroes->second.begin(), heroes->second.end(), g_localNpc) != heroes->second.end();
+}
+
+// The server may equip an account item whose model has no default-file swap
+// (e.g. QoP's old shoulder armor). Read the actual wearable definition instead.
+// Caller still checks ownership before applying it. Under g_rulesLock.
+static const std::string* WearableModelFor(const Rules& rules, const uint8_t* ent) {
+    if (g_attrManagerOffset <= 0 || g_attrItemOffset < 0 || g_viewDefOffset < 0 ||
+        g_personaShownNpcs.count(g_localNpc)) return nullptr;
+    auto hero = rules.wearableModels.find(g_localNpc);
+    if (hero == rules.wearableModels.end()) return nullptr;
+    static std::unordered_map<const void*, bool> wearables;
+    if (!IsA(ent, ".?AVC_DOTAWearableItem@@", wearables)) return nullptr;
+    const uint8_t* definition = ent + g_attrManagerOffset + g_attrItemOffset + g_viewDefOffset;
+    if (IsBadReadPtr(definition, sizeof(uint16_t))) return nullptr;
+    auto item = hero->second.find(*(const uint16_t*)definition);
+    return item != hero->second.end() ? &item->second : nullptr;
+}
+
 static void LiveModelTick() {
     if (g_inMenu) {
         ReleaseLiveBindings();  // the match's just-in-time manifest goes with it
@@ -5806,12 +5863,16 @@ static void LiveModelTick() {
     noMerge = g_noMerge;
     ReleaseSRWLockShared(&g_personaLock);
     AcquireSRWLockShared(&g_rulesLock);
-    // the persona bodies handed out by name (the active persona swaps' models)
-    std::set<std::string> personaModels;
-    for (auto& r : g_rules->matchReplacements) {
-        const std::string* to = RuleFor(*g_rules, r.first);
-        if (to && IsPersonaRule(*g_rules, r.first, to)) personaModels.insert(*to);
-    }
+    // Bodies may already have been handed out under the replacement's name.
+    // Also carry skip-combine visibility through style/arcana refit rules:
+    // Bloodfeather Frock's base model and its arcana refit are the same item.
+    std::set<std::string> bodyModels;
+    for (auto* swaps : {&g_rules->replacements, &g_rules->matchReplacements, &g_rules->accountReplacements})
+        for (auto& r : *swaps) {
+            const std::string* to = RuleFor(*g_rules, r.first);
+            if (IsHeroModelRule(*g_rules, r.first, to)) bodyModels.insert(*to);
+            if (to && noMerge.count(r.first)) noMerge.insert(*to);
+        }
     for (int c = 0; chunks && c < 64; c++) {
         uint8_t* chunk = chunks[c];
         if (!chunk) continue;
@@ -5837,8 +5898,10 @@ static void LiveModelTick() {
             // its swap is the body's
             const std::string lookup = npc ? UncombinedName(base) : base;
             const std::string* to = RuleFor(*g_rules, lookup);
+            if (!npc)
+                if (const std::string* worn = WearableModelFor(*g_rules, ent)) to = worn;
             bool persona = to && IsPersonaRule(*g_rules, lookup, to);
-            bool accountBody = npc && IsAccountRule(*g_rules, lookup, to);
+            bool body = npc && IsHeroModelRule(*g_rules, lookup, to);
             // wearing a model of ours and no swap now (an item taken out, a persona switched
             // off): the game's again
             bool restore = !to && g_liveOrig.count(handle);
@@ -5847,9 +5910,14 @@ static void LiveModelTick() {
                 *(const uint8_t*)(ent + g_hiddenByCombinerOffset)) {
                 const uint8_t* holderEnt = *(const uint8_t* const*)(parentNode + g_ih.owner);
                 const uint8_t* id = holderEnt ? *(const uint8_t* const*)(holderEnt + g_ih.entity) : nullptr;
-                if (id && g_bodyLive.count(*(const uint32_t*)(id + 0x10))) unhide.push_back({(void*)ent, handle});
+                const int holder = EntityIndexOf(holderEnt);
+                const bool mine = holder >= 0x4000 || IsLocalHeroNpc(holderEnt, holder);
+                const uint8_t* holderModelNode = nullptr;
+                if (mine && id && (g_bodyLive.count(*(const uint32_t*)(id + 0x10)) ||
+                                  bodyModels.count(ModelOf(holderEnt, &holderModelNode))))
+                    unhide.push_back({(void*)ent, handle});
                 // a piece of your hero not merged into its model (see g_noMerge)
-                else if ((noMerge.count(model) || (to && noMerge.count(*to))) && IsLocalHeroNpc(holderEnt, EntityIndexOf(holderEnt)))
+                else if (mine && (noMerge.count(model) || (to && noMerge.count(*to))))
                     unhide.push_back({(void*)ent, handle});
             }
             if (g_heroIndex > 0 && index == g_heroIndex) {
@@ -5863,18 +5931,18 @@ static void LiveModelTick() {
                         persona ? ", the persona's" : "", parentNode ? ", parented" : "");
                 }
             }
-            // A hero's body (the strategy screen's preview, yours, your illusions'): a persona's
-            // body put on live, and its own again when the persona goes off
-            if (npc && (persona || accountBody || (restore && g_bodyLive.count(handle)))) {
+            // A hero's body (the planning preview, yours, your illusions'): any
+            // hero-scoped body swap must preserve its separate wearables.
+            if (npc && (body || (restore && g_bodyLive.count(handle)))) {
                 if (index < 0x4000 && !IsLocalHeroNpc(ent, index)) continue;
-                const std::string want = (persona || accountBody) ? *to : base;
+                const std::string want = body ? *to : base;
                 if (want.size() < 6 || want.compare(want.size() - 5, 5, ".vmdl") != 0) continue;
                 todo.push_back({node, ent, index, handle, model, base, want, false, 1});
                 continue;
             }
-            // one made with a persona's body (handed out by name in the game): said to be its
-            // own model, or the game hides its pieces
-            if (npc && personaModels.count(model) && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) {
+            // One made directly with a replacement body: its pieces must remain
+            // visible even when no SetModel call is needed on this entity.
+            if (npc && bodyModels.count(model) && (index >= 0x4000 || IsLocalHeroNpc(ent, index))) {
                 originals.push_back({(void*)ent, handle});
                 continue;
             }
@@ -5908,8 +5976,8 @@ static void LiveModelTick() {
     for (auto& s : todo) {
         if (!LiveSwapCurrent(s)) continue;
         if (s.kind == 1) {
-            // a body: the persona's (said to be its own model: the game shows its pieces on
-            // it), or its own again (worked out by the game again)
+            // A replacement body is treated as original so the game shows its
+            // separate wearables; restoring the game's body gives control back.
             void* binding = LiveBinding(s.desired);
             if (!binding || !LiveSwapCurrent(s)) continue;
             bool on = s.desired != s.base;
@@ -5926,6 +5994,7 @@ static void LiveModelTick() {
             else g_bodyLive.erase(s.handle);
             if (current == binding) continue;
             g_SkeletonSetModel((void*)s.node, binding);
+            InterlockedIncrement(&g_modelVersion);
             Log("[*] Live body: entity %d %s -> %s", s.index, s.model.c_str(), s.desired.c_str());
             continue;
         }
@@ -5948,6 +6017,7 @@ static void LiveModelTick() {
         void* current = g_ih.modelHandle >= 0 ? *(void* const*)(s.node + g_ih.modelState + g_ih.modelHandle) : nullptr;
         if (current == binding) continue;
         g_SkeletonSetModel((void*)s.node, binding);
+        InterlockedIncrement(&g_modelVersion);
         // once per model and replacement (a wave of creeps is many units); a hero's
         // wearable once per entity
         static std::set<std::string> logged;
@@ -6285,11 +6355,13 @@ static bool CheckDslMessage(const char* msg) {
         const char* focus = strchr(p, '|');
         g_textInputBlocked[kind] = !focus || focus[1] != '0';
         g_textInputTime[kind] = GetTickCount64();
-        WeatherTick();
-        HudSkinTick();
-        ShaderTick();
+        if (kind == (g_inMenu ? kDash : kHud) && CurrentUiState() != kUiLoading) {
+            WeatherTick();
+            HudSkinTick();
+            ShaderTick();
+        }
         if (g_inMenu) {
-            RunPreloads();
+            if (kind == kDash) RunPreloads();
             if (kind == kDash) PersonaTick(kDash);
             if (kind == kDash) MaybeRefreshPreview();
             MaybeSendGlows(kind);
@@ -6313,6 +6385,11 @@ static bool CheckDslMessage(const char* msg) {
     }
     else if (strncmp(p, "DSL_GTICK", 9) == 0) {
         MaybeSendGlows(kind);
+        // Dashboard and HUD loops both remain alive in a match. Only one owns
+        // the costly world work; otherwise every entity was scanned twice.
+        if (kind != (g_inMenu ? kDash : kHud)) return true;
+        if (CurrentUiState() == kUiLoading) return true;
+        StyleTick();
         LiveModelTick();
         MatchGlowTick();
         MaybeSendItemHosts(kind);
@@ -6335,6 +6412,16 @@ static bool CheckDslMessage(const char* msg) {
     else if (strncmp(p, "DSL_MENU", 8) == 0) {
         LONG v = p[9] == '1';
         if (InterlockedExchange(&g_inMenu, v) != v) {
+            ClearMatchEffects();
+            g_resourceRetry.clear();
+            g_worldResources.clear();
+            InterlockedExchange(&g_blankWorldReady, 0);
+            g_hosts.clear();
+            InterlockedIncrement(&g_modelVersion);
+            g_itemHostsJs = "{}";
+            g_itemHostsSent[kDash] = g_itemHostsSent[kHud] = "";
+            g_heroIndex = -1;
+            g_heroUnit.clear();
             Log("[*] %s", v ? "In menu: renaming swapped models" : "In game: file swap only");
             // a new match: the hero you play is not known until you pick
             AcquireSRWLockExclusive(&g_rulesLock);
