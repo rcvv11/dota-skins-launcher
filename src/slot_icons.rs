@@ -230,6 +230,43 @@ pub fn actmod_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec
     lines
 }
 
+/// Custom ability icons for the local hero in a match (`ability_icon` asset
+/// modifiers): `abilityicon|<npc>|<ability>|<modifier_or_->|<persona>`.
+/// A `-` modifier explicitly restores the default icon when a preset item
+/// replaces a slot where an account-owned item could otherwise supply a custom
+/// ability icon.
+pub fn ability_icon_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> Vec<String> {
+    let mut icons: std::collections::BTreeMap<(String, u8, String), String> = std::collections::BTreeMap::new();
+    for h in items {
+        let persona = u8::from(crate::catalog::is_persona_slot(&h.slot));
+        let mods = data.index.ability_icons(&h.item);
+        if mods.is_empty() {
+            continue;
+        }
+        for hero in &h.heroes {
+            let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
+            let npc = npc.to_ascii_lowercase();
+            for (ability, modifier) in &mods {
+                icons.entry((npc.clone(), persona, ability.clone())).or_insert_with(|| modifier.clone());
+            }
+        }
+    }
+    for h in items {
+        let persona = u8::from(crate::catalog::is_persona_slot(&h.slot));
+        for hero in &h.heroes {
+            let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
+            let npc = npc.to_ascii_lowercase();
+            for ability in data.index.slot_ability_icons(&npc, &h.slot) {
+                icons.entry((npc.clone(), persona, ability)).or_insert_with(|| "-".to_string());
+            }
+        }
+    }
+    icons
+        .into_iter()
+        .map(|((npc, persona, ability), modifier)| format!("abilityicon|{npc}|{ability}|{modifier}|{persona}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +359,65 @@ mod tests {
     }
 
     #[test]
+    fn ability_icon_lines_emits_custom_styled_reset_and_persona() {
+        let table = br#""items_game" { "items" {
+            "14964" { "item_slot" "back" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_fiends_grip" "modifier" "bane/origin_of_the_unmaking/bane_fiends_grip" }
+                }
+            }
+            "8100" { "item_slot" "back" "used_by_heroes" { "npc_dota_hero_bane" "1" } }
+            "7692" { "item_slot" "head" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_nightmare" "modifier" "bane/slumbering_terror/bane_nightmare" }
+                    "asset_modifier1" { "type" "ability_icon" "asset" "bane_nightmare_end" "modifier" "bane/slumbering_terror/bane_nightmare_end" }
+                }
+            }
+            "9000" { "item_slot" "weapon" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_brain_sap" "modifier" "bane/styled/sap_base" }
+                    "asset_modifier1" { "type" "ability_icon" "asset" "bane_brain_sap" "modifier" "bane/styled/sap_alt" "style" "1" }
+                }
+            }
+            "9001" { "item_slot" "weapon_persona_1" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_enfeeble" "modifier" "bane/persona/enfeeble" }
+                }
+            }
+        } }"#;
+        let mut data = data();
+        data.table = table;
+        data.index = Table::new(table);
+        data.npcs.insert("bane".into(), "npc_dota_hero_bane".into());
+
+        // Custom icons for equipped immortals + style-specific override + persona flag; untouched slots emit nothing.
+        let back_imm = skin("Bane", "back", 14964);
+        let head_imm = skin("Bane", "head", 7692);
+        let weapon_styled = skin("Bane", "weapon", 9000);
+        let persona_weapon = skin("Bane", "weapon_persona_1", 9001);
+        let mut items = visuals::hero_items(&[&back_imm, &head_imm, &weapon_styled, &persona_weapon]);
+        items[2].item.style = 1;
+        assert_eq!(ability_icon_lines(&data, &items), vec![
+            "abilityicon|npc_dota_hero_bane|bane_brain_sap|bane/styled/sap_alt|0",
+            "abilityicon|npc_dota_hero_bane|bane_fiends_grip|bane/origin_of_the_unmaking/bane_fiends_grip|0",
+            "abilityicon|npc_dota_hero_bane|bane_nightmare|bane/slumbering_terror/bane_nightmare|0",
+            "abilityicon|npc_dota_hero_bane|bane_nightmare_end|bane/slumbering_terror/bane_nightmare_end|0",
+            "abilityicon|npc_dota_hero_bane|bane_enfeeble|bane/persona/enfeeble|1",
+        ]);
+
+        // Plain item in back slot emits explicit "-" reset for bane_fiends_grip; style 0 falls back to unstyled modifier.
+        let back_plain = skin("Bane", "back", 8100);
+        let items = visuals::hero_items(&[&back_plain, &weapon_styled]);
+        assert_eq!(ability_icon_lines(&data, &items), vec![
+            "abilityicon|npc_dota_hero_bane|bane_brain_sap|bane/styled/sap_base|0",
+            "abilityicon|npc_dota_hero_bane|bane_fiends_grip|-|0",
+        ]);
+
+        // Empty preset emits nothing so account-owned icons are left untouched.
+        assert!(ability_icon_lines(&data, &[]).is_empty());
+    }
+
+    #[test]
     #[ignore = "requires DOTA_GAME_DIR and DOTA_ASSETS_DIR for read-only checks against an installed game"]
     fn installed_loadout_definitions_and_pa_models() {
         let game = std::path::PathBuf::from(std::env::var_os("DOTA_GAME_DIR").expect("DOTA_GAME_DIR"));
@@ -368,6 +464,13 @@ mod tests {
                 == Some("models/items/queenofpain/queen_of_pain_armor/queen_of_pain_armor.vmdl")
         }).expect("account shoulder definition in installed schema");
         assert!(line.rsplit('|').next().unwrap().split(',').any(|d| d == account_def.to_string()));
+        // Bane immortals emit custom ability icons (including sub-abilities like bane_nightmare_end).
+        let bane_back = catalog.skins.iter().find(|s| s.index == Some(14964)).expect("Bane Origin of the Unmaking");
+        let bane_head = catalog.skins.iter().find(|s| s.index == Some(7692)).expect("Bane Slumbering Terror");
+        let bane_icons = ability_icon_lines(data, &visuals::hero_items(&[bane_back, bane_head]));
+        assert!(bane_icons.iter().any(|l| l.starts_with("abilityicon|npc_dota_hero_bane|bane_fiends_grip|") && l.ends_with("|0")));
+        assert!(bane_icons.iter().any(|l| l.starts_with("abilityicon|npc_dota_hero_bane|bane_nightmare|") && l.ends_with("|0")));
+        assert!(bane_icons.iter().any(|l| l.starts_with("abilityicon|npc_dota_hero_bane|bane_nightmare_end|") && l.ends_with("|0")));
     }
 
     #[test]

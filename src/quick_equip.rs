@@ -14,6 +14,11 @@ pub fn catalog_text(data: &GameData) -> String {
         let body = crate::catalog::is_body_slot(&d.slot) || data.index.gives_body(&crate::visuals::ItemRef { index: Some(d.def), ..Default::default() });
         text.push_str(&format!("quickdef|{}|{hero}|{}|{}|{}|{}|{}\n", d.def, d.npc, d.slot, d.assets.join(","), u8::from(d.restore_account), u8::from(body)));
     }
+    for (def, npc, slot, style, ability, modifier) in data.index.all_ability_icon_defs() {
+        let Some(hero) = data.hero_ids.get(&npc) else { continue };
+        let style = style.map_or(-1_i32, |s| s as i32);
+        text.push_str(&format!("quickabilityicon|{def}|{hero}|{slot}|{style}|{ability}|{modifier}\n"));
+    }
     text
 }
 
@@ -53,7 +58,7 @@ pub fn write_catalog(data: &GameData, game_dir: &Path) -> Result<(), String> {
     let pak = std::fs::metadata(game_dir.join("pak01_dir.vpk")).map_err(|e| e.to_string())?;
     let assets = crate::config::assets_dir();
     let catalog_file = std::fs::metadata(assets.join("catalog.json")).ok();
-    let version = format!("quick-equip-5|{}|{:?}|{}|{:?}", pak.len(), pak.modified().ok(),
+    let version = format!("quick-equip-6|{}|{:?}|{}|{:?}", pak.len(), pak.modified().ok(),
         catalog_file.as_ref().map_or(0, |m| m.len()), catalog_file.and_then(|m| m.modified().ok()));
     let path = crate::config::app_dir().join("equip_catalog.cfg");
     let stamp = path.with_extension("version");
@@ -170,6 +175,35 @@ mod tests {
     }
 
     #[test]
+    fn catalog_emits_quick_ability_icons_including_styles() {
+        let table = br#""items_game" { "items" {
+            "14964" { "item_slot" "back" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_fiends_grip" "modifier" "bane/origin_of_the_unmaking/bane_fiends_grip" }
+                    "asset_modifier1" { "type" "ability_icon" "asset" "bane_fiends_grip" "modifier" "bane/origin_of_the_unmaking/bane_fiends_grip_alt" "style" "1" }
+                }
+            }
+            "99999" { "item_slot" "weapon_persona_1" "used_by_heroes" { "npc_dota_hero_bane" "1" }
+                "visuals" {
+                    "asset_modifier0" { "type" "ability_icon" "asset" "bane_enfeeble" "modifier" "bane/persona/enfeeble" }
+                }
+            }
+        } }"#;
+        let data = GameData {
+            table, index: Table::new(table),
+            hero_ids: [("npc_dota_hero_bane".into(), 3)].into(),
+            npcs: [("bane".into(), "npc_dota_hero_bane".into())].into(),
+            units: [("npc_dota_hero_bane".into(), "models/heroes/bane/bane.vmdl".into())].into(),
+            slot_texts: Default::default(), slot_order: Default::default(),
+            persona_order: Default::default(), persona_all: Default::default(),
+        };
+        let text = catalog_text(&data);
+        assert!(text.contains("quickabilityicon|14964|3|back|-1|bane_fiends_grip|bane/origin_of_the_unmaking/bane_fiends_grip"));
+        assert!(text.contains("quickabilityicon|14964|3|back|1|bane_fiends_grip|bane/origin_of_the_unmaking/bane_fiends_grip_alt"));
+        assert!(!text.contains("quickabilityicon|99999|"));  // persona slots keep their separate path
+    }
+
+    #[test]
     fn selected_items_supply_native_loadout_even_without_a_body_item() {
         let data = data();
         let skin = Skin { name: "Picked".into(), hero: "Phantom Assassin".into(), slot: "weapon".into(), index: Some(2), ..Default::default() };
@@ -217,6 +251,9 @@ mod tests {
         let frock = text.lines().find(|line| line.starts_with("quickdef|23697|39|npc_dota_hero_queenofpain|shoulder|")).unwrap();
         assert!(frock.contains("models/items/queenofpain/qop_2022_immortal/qop_2022_immortal_arcana_refit.vmdl"));
         assert!(text.contains("quickdef|7247|44|npc_dota_hero_phantom_assassin|weapon|"));
+        assert!(text.lines().any(|l| l.starts_with("quickabilityicon|14964|3|head|-1|bane_fiends_grip|")));
+        assert!(text.lines().any(|l| l.starts_with("quickabilityicon|7692|3|shoulder|0|bane_nightmare|")));
+        assert!(text.lines().any(|l| l.starts_with("quickabilityicon|7692|3|shoulder|0|bane_nightmare_end|")));
         if let Some(assets) = std::env::var_os("DOTA_ASSETS_DIR") {
             let catalog = crate::catalog::Catalog::load(std::path::Path::new(&assets)).unwrap();
             let ui = ui_lines(data, &catalog);

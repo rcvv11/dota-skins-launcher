@@ -442,6 +442,87 @@ impl<'a> Table<'a> {
             .collect()
     }
 
+    /// Custom ability icons (`ability_icon` asset modifiers) for `item` in its
+    /// chosen style: `(ability_name_lowercase, texture_modifier)`. Style-specific
+    /// modifiers take precedence over unstyled fallbacks for the same ability.
+    pub fn ability_icons(&self, item: &ItemRef) -> Vec<(String, String)> {
+        let Some(mods) = self.modifiers(item) else { return Vec::new() };
+        let mut by_ability: std::collections::BTreeMap<String, (bool, String)> = std::collections::BTreeMap::new();
+        for m in mods.into_iter().filter(|m| m.kind == "ability_icon") {
+            let Some(asset) = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
+                continue;
+            };
+            let Some(modifier) = m.modifier.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
+                continue;
+            };
+            let key = asset.to_ascii_lowercase();
+            let styled = m.style.is_some();
+            match by_ability.get(&key) {
+                Some((true, _)) if !styled => {}
+                _ => {
+                    by_ability.insert(key, (styled, modifier.to_string()));
+                }
+            }
+        }
+        by_ability.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    }
+
+    /// Ability names that any item in `(npc, slot)` (in any style) can modify
+    /// with an `ability_icon`: used to clear an account-owned immortal's custom
+    /// icon when the preset replaces that slot with a plain item.
+    pub fn slot_ability_icons(&self, npc: &str, slot: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, (open, close)) in self.hero_items.get(&npc.to_ascii_lowercase()).into_iter().flatten() {
+            let item_slot = crate::schema::slot_of(&self.text[*open..=*close]).unwrap_or_else(|| "weapon".into());
+            if !item_slot.eq_ignore_ascii_case(slot) {
+                continue;
+            }
+            for m in self.modifiers_in((*open, *close)) {
+                if m.kind != "ability_icon" {
+                    continue;
+                }
+                let Some(asset) = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
+                    continue;
+                };
+                let key = asset.to_ascii_lowercase();
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Every `(def, npc, slot, style_opt, ability_name, modifier)` `ability_icon`
+    /// across all hero items for the immediate-equip catalog (`equip_catalog.cfg`).
+    pub fn all_ability_icon_defs(&self) -> Vec<(u32, String, String, Option<u32>, String, String)> {
+        let mut out = Vec::new();
+        for (npc, items) in &self.hero_items {
+            for (def, block) in items {
+                let slot = crate::schema::slot_of(&self.text[block.0..=block.1]).unwrap_or_else(|| "weapon".into());
+                if !crate::schema::quick_equip_slot(&slot) {
+                    continue;
+                }
+                for m in self.modifiers_in(*block) {
+                    if m.kind != "ability_icon" {
+                        continue;
+                    }
+                    let Some(asset) = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
+                        continue;
+                    };
+                    let Some(modifier) = m.modifier.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('|')) else {
+                        continue;
+                    };
+                    out.push((*def, npc.clone(), slot.clone(), m.style, asset.to_ascii_lowercase(), modifier.to_string()));
+                }
+            }
+        }
+        out.sort_by(|a, b| (a.0, &a.1, a.3, &a.4).cmp(&(b.0, &b.1, b.3, &b.4)));
+        out.dedup();
+        out
+    }
+
     /// Metadata for immediate local loadout changes; generated once per game build.
     pub fn equip_definitions(&self) -> Vec<EquipDefinition> {
         let mut out = Vec::new();

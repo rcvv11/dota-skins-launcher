@@ -315,6 +315,32 @@ pub fn mask_lines(levels: &std::collections::BTreeMap<String, u32>, meshes: &Gro
     out
 }
 
+/// Whether a styled item's model still needs `.vmat` file overrides in memory mode.
+///
+/// In memory mode, uncombined models (the hero page, Demo Hero, `skip_model_combine`
+/// items, and heroes wearing an `entity_model` body-swap arcana kept uncombined by
+/// `LiveModelTick`) switch their material group directly via `MatGroupTick`.
+/// Swapping their `.vmat` files in memory overwrites material group 0 in the
+/// engine's resource cache, leaving a later switch back to style 0 stuck on style 1's
+/// textures. Only merged wearables without a body swap still need `.vmat` overrides
+/// when combined into a regular match's `hero_c_N.vmdl`.
+pub fn needs_vmat_override_in_memory(table: &Table, items: &[HeroItem], h: &HeroItem) -> bool {
+    if table.skips_model_combine(&h.item) {
+        return false;
+    }
+    let has_hero_body_swap = items
+        .iter()
+        .filter(|o| o.heroes.iter().any(|x| h.heroes.contains(x)))
+        .any(|o| {
+            table
+                .modifiers(&o.item)
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.kind == "entity_model" && m.asset.as_deref().is_some_and(|a| a.starts_with("npc_dota_hero_")))
+        });
+    !has_hero_body_swap
+}
+
 /// Group N's materials over group 0's, for every wanted item.
 pub fn overrides(wanted: &[(&HeroItem, String, usize)], groups: &Groups) -> Vec<Req> {
     let mut reqs = Vec::new();
@@ -503,6 +529,108 @@ mod tests {
         );
         // the first style: no group, level 1; another hero's items are not touched
         assert_eq!(lines_for(0), vec![format!("meshmask|{hair}|7|2|1")]);
+    }
+
+    #[test]
+    fn memory_mode_skips_vmat_overrides_for_uncombined_and_body_swap_items() {
+        let text = r#""items_game"
+{
+	"items"
+	{
+		"12930"
+		{
+			"name"		"Eminence of Ristul"
+			"item_slot"		"back"
+			"visuals"
+			{
+				"skip_model_combine"		"1"
+				"styles"
+				{
+					"0"	{	"skin"	"0"	}
+					"1"	{	"skin"	"1"	}
+				}
+				"asset_modifier"
+				{
+					"type"		"entity_model"
+					"asset"		"npc_dota_hero_queenofpain"
+					"modifier"		"models/items/queenofpain/queenofpain_arcana/queenofpain_arcana.vmdl"
+				}
+			}
+		}
+		"13768"
+		{
+			"name"		"Eminence of Ristul - Armor"
+			"item_slot"		"shoulder"
+			"visuals"
+			{
+				"skin"		"1"
+			}
+		}
+		"9999"
+		{
+			"name"		"Twilight Schism of the Crimson Witness"
+			"item_slot"		"weapon"
+			"visuals"
+			{
+				"skin"		"2"
+			}
+		}
+		"9050"
+		{
+			"name"		"Great Sage's Reckoning"
+			"item_slot"		"hero_base"
+			"visuals"
+			{
+				"styles"
+				{
+					"0"	{	"skin"	"0"	}
+					"1"	{	"skin"	"1"	}
+				}
+			}
+		}
+	}
+}
+"#;
+        let table = Table::new(text.as_bytes());
+        let item = |name: &str, index: u32, style: u32, hero: &str, slot: &str, model: Option<&str>| HeroItem {
+            item: crate::visuals::ItemRef { name: name.into(), index: Some(index), style },
+            heroes: vec![hero.into()],
+            slot: slot.into(),
+            model: model.map(Into::into),
+            siblings: Vec::new(),
+        };
+        let qop_arcana = item(
+            "Eminence of Ristul",
+            12930,
+            1,
+            "Queen of Pain",
+            "back",
+            Some("models/items/queenofpain/queenofpain_arcana/queenofpain_arcana_wings.vmdl"),
+        );
+        let qop_armor = item(
+            "Eminence of Ristul - Armor",
+            13768,
+            0,
+            "Queen of Pain",
+            "shoulder",
+            Some("models/items/queenofpain/queenofpain_arcana/queenofpain_arcana_armor.vmdl"),
+        );
+        let luna_crimson = item(
+            "Twilight Schism of the Crimson Witness",
+            9999,
+            0,
+            "Luna",
+            "weapon",
+            Some("models/items/luna/luna_ti9_immortal/luna_ti9_immortal.vmdl"),
+        );
+        let mk_base = item("Great Sage's Reckoning", 9050, 1, "Monkey King", "hero_base", None);
+        let all = vec![qop_arcana.clone(), qop_armor.clone(), luna_crimson.clone(), mk_base.clone()];
+
+        assert!(!needs_vmat_override_in_memory(&table, &all, &qop_arcana));
+        assert!(!needs_vmat_override_in_memory(&table, &all, &qop_armor));
+        assert!(needs_vmat_override_in_memory(&table, &[qop_armor.clone()], &qop_armor));
+        assert!(needs_vmat_override_in_memory(&table, &all, &luna_crimson));
+        assert!(needs_vmat_override_in_memory(&table, &all, &mk_base));
     }
 
     const MESHES: &str = r#"[1/3] models/items/windrunner/windrunner_arcana/wr_arcana_base.vmdl_c

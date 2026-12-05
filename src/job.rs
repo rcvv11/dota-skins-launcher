@@ -225,6 +225,8 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 glow_lines.extend(crate::slot_icons::body_slot_lines(data, &plan.hero_items));
                 // the stance the preset's items give (an arcana's both swords in hand)
                 glow_lines.extend(crate::slot_icons::actmod_lines(data, &plan.hero_items));
+                // custom ability icons (`ability_icon` asset modifiers) in a match
+                glow_lines.extend(crate::slot_icons::ability_icon_lines(data, &plan.hero_items));
                 // the items' styles: a match's wearables of your hero told them (changer.dll's
                 // StyleTick: the game then draws that style itself, its effects too)
                 glow_lines.extend(
@@ -258,11 +260,20 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                     }
                 }
             }
-            if let (false, Some(cli)) = (wanted.is_empty(), &plan.vrf_cli) {
+            let vmat_wanted: Vec<_> = if plan.memory_swap {
+                wanted
+                    .iter()
+                    .filter(|(h, _, _)| crate::skins::needs_vmat_override_in_memory(&index, &plan.hero_items, h))
+                    .cloned()
+                    .collect()
+            } else {
+                wanted.clone()
+            };
+            if let (false, Some(cli)) = (vmat_wanted.is_empty(), &plan.vrf_cli) {
                 step(crate::tr!("Подбираю раскраску предметов…", "Matching item colourings…"));
-                let models: Vec<String> = wanted.iter().map(|(_, m, _)| m.clone()).collect();
+                let models: Vec<String> = vmat_wanted.iter().map(|(_, m, _)| m.clone()).collect();
                 let groups = crate::skins::material_groups_cached(cli, &game_dir.join("pak01_dir.vpk"), &models);
-                reqs.extend(crate::skins::overrides(&wanted, &groups));
+                reqs.extend(crate::skins::overrides(&vmat_wanted, &groups));
             }
             // the same styles switched on the models themselves by changer.dll (in the
             // running game too: a model already loaded keeps the materials it took)

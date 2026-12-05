@@ -187,6 +187,8 @@ static std::unordered_map<int, std::vector<QuickDef>> g_quickDefs;
 static std::unordered_map<int, std::vector<QuickUi>> g_quickUi;
 static std::unordered_map<std::string, std::vector<int>> g_quickNames;
 static std::map<std::pair<int, int>, std::string> g_quickIcons;
+static std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> g_quickAbilityIcons;
+static std::map<std::pair<int, std::string>, std::set<std::string>> g_quickSlotAbilities;
 static std::map<std::pair<int, int>, QuickPick> g_quickPicks;
 static std::set<std::string> g_quickAssets, g_quickNpcs;
 static std::set<std::string> g_quickParticlesReady;
@@ -223,8 +225,11 @@ static bool LoadQuickCatalog(const std::string& path) {
     std::unordered_map<int, std::vector<QuickUi>> ui;
     std::unordered_map<std::string, std::vector<int>> names;
     std::map<std::pair<int, int>, std::string> icons;
+    std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> abilityIcons;
+    std::map<std::pair<int, std::string>, std::set<std::string>> slotAbilities;
     std::string line;
     while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto f = Split(line, '|');
         if (f.size() >= 9 && f[0] == "quickui") {
             int def = atoi(f[1].c_str());
@@ -241,6 +246,15 @@ static bool LoadQuickCatalog(const std::string& path) {
             icons[{atoi(f[1].c_str()), atoi(f[2].c_str())}] = Normalize(f[3]);
             continue;
         }
+        if (f.size() >= 7 && f[0] == "quickabilityicon") {
+            int def = atoi(f[1].c_str()), hero = atoi(f[2].c_str()), style = atoi(f[4].c_str());
+            std::string slot = Normalize(f[3]), ability = Normalize(f[5]), mod = Normalize(f[6]);
+            if (def > 0 && hero > 0 && !slot.empty() && !ability.empty() && !mod.empty()) {
+                abilityIcons[{def, style}][ability] = mod;
+                slotAbilities[{hero, slot}].insert(ability);
+            }
+            continue;
+        }
         if (f.size() < 6 || f[0] != "quickdef") continue;
         QuickDef d;
         d.def = atoi(f[1].c_str()); d.hero = atoi(f[2].c_str());
@@ -252,13 +266,16 @@ static bool LoadQuickCatalog(const std::string& path) {
     }
     if (defs.empty()) return false;
     size_t count = defs.size();
+    size_t abilityIconCount = abilityIcons.size();
     AcquireSRWLockExclusive(&g_quickLock);
     g_quickDefs.swap(defs);
     g_quickUi.swap(ui);
     g_quickNames.swap(names);
     g_quickIcons.swap(icons);
+    g_quickAbilityIcons.swap(abilityIcons);
+    g_quickSlotAbilities.swap(slotAbilities);
     ReleaseSRWLockExclusive(&g_quickLock);
-    Log("[+] Immediate equip catalog: %zu definitions, %zu names", count, g_quickNames.size());
+    Log("[+] Immediate equip catalog: %zu definitions, %zu names, %zu ability-icon entries", count, g_quickNames.size(), abilityIconCount);
     return true;
 }
 
@@ -315,6 +332,18 @@ static bool PersonaLookOn(const Rules& rules, const std::string& dst, bool perso
     return persona;
 }
 
+// Hero-scoped .vmat overrides are only needed for combined hero models in a match
+// (hero_c_N.vmdl). In the menu every model is uncombined and switches styles via
+// MatGroupTick; swapping a hero's .vmat in the menu would overwrite material group 0
+// in the engine's resource cache, leaving a later switch back to style 0 stuck on
+// style 1's textures. QueuePreloads still reads rules.replacements directly so the
+// replacement .vmat is resident before entering a match. Under g_rulesLock.
+static bool IsHeroVmatRule(const Rules& rules, const std::string& dst) {
+    if (dst.size() <= 5 || _stricmp(dst.c_str() + dst.size() - 5, ".vmat") != 0) return false;
+    auto h = rules.heroes.find(dst);
+    return h != rules.heroes.end() && !h->second.empty();
+}
+
 // The replacement of a file that applies now, nullptr for none: in a match its persona swap
 // first, then its swap unless that one is the classic look's while the persona is shown.
 // `forRead`: for reading the file itself, where a persona's models are never swapped: a match
@@ -322,6 +351,7 @@ static bool PersonaLookOn(const Rules& rules, const std::string& dst, bool perso
 // again; its models are put on the hero live instead (LiveModelTick). Under g_rulesLock.
 static const std::string* RuleFor(const Rules& rules, const std::string& dst, bool forRead = false) {
     if (QuickAsset(dst)) return nullptr;  // the client's newly equipped item owns these assets
+    if (g_inMenu && IsHeroVmatRule(rules, dst)) return nullptr;
     const std::string* to = nullptr;
     if (!g_inMenu) {
         auto m = rules.matchReplacements.find(dst);
@@ -492,6 +522,90 @@ struct ActMod {
 static std::vector<ActMod> g_actMods;  // (g_personaLock)
 static volatile LONG g_actModsCount = 0;
 
+// Custom ability icons for the local hero in a match (lines abilityicon|npc|ability|modifier_or_-|persona):
+// keyed by (npc, persona) -> {ability -> custom texture name, or "-" to restore default}.
+static SRWLOCK g_abilityIconsLock = SRWLOCK_INIT;
+static std::map<std::pair<std::string, bool>, std::unordered_map<std::string, std::string>> g_abilityIcons;
+static volatile LONG g_abilityIconsVersion = 0;
+static volatile LONG g_rulesVersion = 0;
+// Append-only node-stable string interner so const char* returned to client.dll stays valid forever.
+static SRWLOCK g_internedIconsLock = SRWLOCK_INIT;
+static std::set<std::string> g_internedAbilityIcons;
+
+static const char* InternAbilityIcon(const std::string& value) {
+    if (value.empty()) return nullptr;
+    AcquireSRWLockShared(&g_internedIconsLock);
+    auto it = g_internedAbilityIcons.find(value);
+    const char* ptr = (it != g_internedAbilityIcons.end()) ? it->c_str() : nullptr;
+    ReleaseSRWLockShared(&g_internedIconsLock);
+    if (ptr) return ptr;
+    AcquireSRWLockExclusive(&g_internedIconsLock);
+    ptr = g_internedAbilityIcons.insert(value).first->c_str();
+    ReleaseSRWLockExclusive(&g_internedIconsLock);
+    return ptr;
+}
+
+enum class AbilityIconDecision { KeepOrig, ForceDefault, Custom };
+
+static AbilityIconDecision ResolveAbilityIconOverride(const std::string& npc, const char* rawAbility,
+                                                      bool personaShown, const char** outCustom) {
+    if (outCustom) *outCustom = nullptr;
+    if (npc.empty() || !rawAbility || !rawAbility[0]) return AbilityIconDecision::KeepOrig;
+    std::string ability = Normalize(rawAbility);
+    // Pending strategy-phase quick picks take precedence until model_swap.cfg catches up.
+    if (!personaShown) {
+        bool quickCustom = false, quickReset = false, quickRestore = false;
+        std::string quickMod;
+        AcquireSRWLockShared(&g_quickLock);
+        for (const auto& kv : g_quickPicks) {
+            const QuickPick& pick = kv.second;
+            if (pick.item.npc != npc) continue;
+            auto sa = g_quickSlotAbilities.find({pick.item.hero, pick.item.slot});
+            if (sa == g_quickSlotAbilities.end() || sa->second.count(ability) == 0) continue;
+            if (pick.item.restoreAccount) {
+                quickRestore = true;
+                continue;
+            }
+            bool matched = false;
+            for (int st : {pick.style, -1}) {
+                auto it = g_quickAbilityIcons.find({pick.item.def, st});
+                if (it == g_quickAbilityIcons.end()) continue;
+                auto ab = it->second.find(ability);
+                if (ab != it->second.end() && !ab->second.empty()) {
+                    quickCustom = true;
+                    quickMod = ab->second;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) quickReset = true;
+        }
+        ReleaseSRWLockShared(&g_quickLock);
+        if (quickCustom) {
+            if (outCustom) *outCustom = InternAbilityIcon(quickMod);
+            return AbilityIconDecision::Custom;
+        }
+        if (quickRestore) return AbilityIconDecision::KeepOrig;
+        if (quickReset) return AbilityIconDecision::ForceDefault;
+    }
+    std::string mod;
+    bool found = false;
+    AcquireSRWLockShared(&g_abilityIconsLock);
+    auto hero = g_abilityIcons.find({npc, personaShown});
+    if (hero != g_abilityIcons.end()) {
+        auto ab = hero->second.find(ability);
+        if (ab != hero->second.end()) {
+            mod = ab->second;
+            found = true;
+        }
+    }
+    ReleaseSRWLockShared(&g_abilityIconsLock);
+    if (!found) return AbilityIconDecision::KeepOrig;
+    if (mod.empty() || mod == "-") return AbilityIconDecision::ForceDefault;
+    if (outCustom) *outCustom = InternAbilityIcon(mod);
+    return AbilityIconDecision::Custom;
+}
+
 // (g_personaNpcs, g_personaShownNpcs: see PersonaLookOn)
 // the hero you play, by its hero id, when it has a persona: its strategy screen shows ours
 static volatile LONG g_localHeroId = 0;
@@ -637,6 +751,7 @@ static bool LoadConfig(const std::string& path) {
     std::set<std::string> noMerge;
     std::map<int, int> itemStyles;
     std::vector<ActMod> actMods;
+    std::map<std::pair<std::string, bool>, std::unordered_map<std::string, std::string>> abilityIcons;
     std::string lang = "ru";
     while (std::getline(file, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -703,6 +818,18 @@ static bool LoadConfig(const std::string& path) {
             auto f = Split(line, '|');
             if (f.size() >= 5 && !f[1].empty() && !f[3].empty())
                 actMods.push_back({f[1], atoi(f[2].c_str()), f[3], f[4] == "1"});
+            continue;
+        }
+        if (line.compare(0, 12, "abilityicon|") == 0) {
+            // abilityicon|npc|ability|modifier_or_-|persona (0/1)
+            auto f = Split(line, '|');
+            if (f.size() >= 5 && !f[1].empty() && !f[2].empty() && !f[3].empty()) {
+                std::string npc = Normalize(f[1]);
+                std::string ability = Normalize(f[2]);
+                std::string mod = (f[3] == "-") ? std::string("-") : Normalize(f[3]);
+                bool persona = f[4] == "1";
+                abilityIcons[{npc, persona}][ability] = mod;
+            }
             continue;
         }
         if (line.compare(0, 8, "slotdef|") == 0) {
@@ -866,6 +993,14 @@ static bool LoadConfig(const std::string& path) {
     Rules* old = g_rules;
     g_rules = fresh;
     ReleaseSRWLockExclusive(&g_rulesLock);
+    InterlockedIncrement(&g_rulesVersion);
+    {
+        AcquireSRWLockExclusive(&g_abilityIconsLock);
+        bool abChanged = abilityIcons != g_abilityIcons;
+        g_abilityIcons.swap(abilityIcons);
+        ReleaseSRWLockExclusive(&g_abilityIconsLock);
+        if (abChanged) InterlockedIncrement(&g_abilityIconsVersion);
+    }
     AcquireSRWLockExclusive(&g_glowsLock);
     g_glowsJs = "[" + glows + "]";
     g_itemModels.swap(itemModels);
@@ -1025,6 +1160,7 @@ static bool FindReplacementFile(const char* fileName, std::string& out) {
 // wearables' model instead (see LiveModelTick).
 static SRWLOCK g_loadedAsLock = SRWLOCK_INIT;
 static std::unordered_map<std::string, std::string> g_loadedAs;
+static volatile LONG g_loadedAsVersion = 0;
 
 // A resource's own file under another name: "dsl_own/<name>". A file read as an item's
 // (the slot's default whip read as Razor's arcana Tormentor while the preset had it) stays
@@ -1041,8 +1177,11 @@ static void RememberRead(const char* fileName, const std::string& replacement) {
     std::string held = replacement.empty() ? name : Normalize(replacement);
     if (held.size() > 2 && held.compare(held.size() - 2, 2, "_c") == 0) held.resize(held.size() - 2);
     AcquireSRWLockExclusive(&g_loadedAsLock);
+    auto it = g_loadedAs.find(name);
+    bool changed = (it == g_loadedAs.end() || it->second != held);
     g_loadedAs[name] = held;
     ReleaseSRWLockExclusive(&g_loadedAsLock);
+    if (changed) InterlockedIncrement(&g_loadedAsVersion);
 }
 
 // Whether a resource's file was read as another one's (an item's), and still is in memory so
@@ -3826,6 +3965,8 @@ static bool ReconcileQuick(const std::vector<WearItem>& loadout, const PersonaTa
 }
 
 static void ClearMatchEffects();
+static void MatGroupTick(bool force = false);
+
 static bool QuickEquipped(const char* payload, ULONGLONG pickedAt = 0, int* resolvedDef = nullptr, bool notify = true) {
     if (!payload || (!g_inMenu && !g_preGame) || CurrentUiState() == kUiLoading) return false;
     int def = atoi(payload), style = 0;
@@ -3954,6 +4095,7 @@ static bool QuickEquipped(const char* payload, ULONGLONG pickedAt = 0, int* reso
         ClearQuickParticles();
         ClearMatchEffects();
         MaybeSendQuick(g_inMenu ? kDash : kHud, true);
+        MatGroupTick(true);
     }
     if (resolvedDef) *resolvedDef = def;
     Log("[*] Immediate equip: hero %d slot %d item %d style %d in %llu ms", item.hero, slot, def, style,
@@ -3972,6 +4114,7 @@ static void ApplyQuickRequests(int kind) {
         ClearQuickParticles();
         ClearMatchEffects();
         MaybeSendQuick(kind, true);
+        MatGroupTick(true);
     }
 }
 
@@ -4382,6 +4525,33 @@ static uint8_t* CallAfter(uint8_t* from, size_t len, const uint8_t* pattern, siz
     return nullptr;
 }
 
+// Primary vtable of a class by its MSVC x64 RTTI type name (e.g. ".?AVC_DOTABaseAbility@@"):
+// TypeDescriptor in .data -> unique primary CompleteObjectLocator (offset == 0) in .rdata -> vtable in .rdata.
+static const uint8_t* const* FindVtableByRtti(const uint8_t* base, const Section& text,
+                                              const Section& rdata, const Section& data, const char* typeName) {
+    if (!base || !typeName || !typeName[0]) return nullptr;
+    const uint8_t* name = FindString(data, typeName);
+    if (!name || name < data.start + 0x10) return nullptr;
+    const uint8_t* td = name - 0x10;
+    int32_t tdRva = (int32_t)(td - base);
+    const uint8_t* col = nullptr;
+    for (size_t i = 0; i + 0x18 <= rdata.size; i += 4) {
+        const uint8_t* p = rdata.start + i;
+        if (*(const uint32_t*)p == 1 && *(const uint32_t*)(p + 4) == 0 && *(const uint32_t*)(p + 8) == 0 &&
+            *(const int32_t*)(p + 0x0C) == tdRva && *(const int32_t*)(p + 0x14) == (int32_t)(p - base)) {
+            if (col) return nullptr;
+            col = p;
+        }
+    }
+    if (!col) return nullptr;
+    for (size_t i = 0; i + 16 <= rdata.size; i += 8) {
+        if (*(const uint8_t* const*)(rdata.start + i) != col) continue;
+        const uint8_t* const* vt = (const uint8_t* const*)(rdata.start + i + 8);
+        if (vt[0] >= text.start && vt[0] < text.start + text.size) return vt;
+    }
+    return nullptr;
+}
+
 static void ResolveTaunts() {
     g_tauntResolved = true;
     HMODULE cl = GetModuleHandleA("client.dll");
@@ -4515,7 +4685,7 @@ static bool EntityRefCurrent(const EntityRef& ref) {
 // 0x20 bytes.
 struct ItemHostOffsets {
     int body = -1, sceneNode = -1, skeleton = -1, modelState = -1, modelName = -1, modelHandle = -1;
-    int parent = -1, owner = -1, entity = -1, ownerEntity = -1;
+    int parent = -1, owner = -1, entity = -1, ownerEntity = -1, designerName = -1, ownerNpc = -1;
 };
 static ItemHostOffsets g_ih;
 static volatile LONG g_itemHostsReady = 0;
@@ -4548,8 +4718,9 @@ static void ReadSchemaOffsets(const Section& rdata, const Section& data, SchemaF
 }
 
 // Off the interface thread: the scans take a moment and client.dll may still be loading.
-static void ResolveParticles(const Section& text, const Section& rdata);
+static void ResolveParticles(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 static void ResolveProjectiles(const Section& text, const Section& rdata);
+static void ResolveAbilityIcons(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 static void ResolveUiState(const Section& text, const Section& rdata, const Section& data);
 static void ResolveWeather(HMODULE cl, const Section& text, const Section& rdata);
 static void ResolveTerrainAndHud(const Section& text);
@@ -4972,6 +5143,8 @@ static DWORD WINAPI ResolveItemHosts(LPVOID) {
         {"CGameSceneNode", "m_pParent", &o.parent},
         {"CGameSceneNode", "m_pOwner", &o.owner},
         {"CEntityInstance", "m_pEntity", &o.entity},
+        {"CEntityIdentity", "m_designerName", &o.designerName},
+        {"C_DOTA_BaseNPC", "m_hOwnerNPC", &o.ownerNpc},
     };
     ReadSchemaOffsets(rdata, data, want, sizeof(want) / sizeof(want[0]));
     // the entity chunk list, as the taunts find it
@@ -4983,11 +5156,13 @@ static DWORD WINAPI ResolveItemHosts(LPVOID) {
     bool ok = list && o.body >= 0 && o.ownerEntity >= 0 && o.sceneNode >= 0 && o.skeleton >= 0 && o.modelState >= 0 &&
               o.modelName >= 0 && o.parent >= 0 && o.owner >= 0 && o.entity >= 0;
     Log("[%c] Item models: entity list %p, body +0x%X, scene node +0x%X, skeleton +0x%X, model state +0x%X, "
-        "model name +0x%X, model +0x%X, parent +0x%X, node owner +0x%X, identity +0x%X, owner entity +0x%X",
+        "model name +0x%X, model +0x%X, parent +0x%X, node owner +0x%X, identity +0x%X, owner entity +0x%X, "
+        "designer name +0x%X, owner NPC +0x%X",
         ok ? '+' : '-', (void*)list, o.body, o.sceneNode, o.skeleton, o.modelState, o.modelName, o.modelHandle,
-        o.parent, o.owner, o.entity, o.ownerEntity);
-    ResolveParticles(text, rdata);
+        o.parent, o.owner, o.entity, o.ownerEntity, o.designerName, o.ownerNpc);
+    ResolveParticles((const uint8_t*)cl, text, rdata, data);
     ResolveProjectiles(text, rdata);
+    ResolveAbilityIcons((const uint8_t*)cl, text, rdata, data);
     ResolveUiState(text, rdata, data);
     ResolveWeather(cl, text, rdata);
     ResolveTerrainAndHud(text);
@@ -5285,7 +5460,41 @@ static uint8_t* CallIn(uint8_t* from, size_t len, const uint8_t* pattern, size_t
     return from ? CallAfter(from, len, pattern, n) : nullptr;
 }
 
-static void ResolveParticles(const Section& text, const Section& rdata) {
+static bool HasBytes(const uint8_t* from, size_t len, const uint8_t* pattern, size_t n);
+
+static thread_local bool t_inOurParticle = false;
+static void* MatchParticleBindingSwap(void* binding, void* entity = nullptr);
+
+// CGameParticleManager::vtable+0x48: creates a particle collection from a resolved
+// CResourceBinding*. Both server particle usermessages (Fiend's Grip, Nightmare, etc.)
+// and client CreateParticle calls funnel through here.
+using CreateParticleByBindingFn = void (*)(void* mgr, int32_t idx, void* binding, ParticleDesc* desc);
+static CreateParticleByBindingFn g_OrigCreateParticleByBinding = nullptr;
+static bool g_particleBindingHooked = false;
+
+static void HookedCreateParticleByBinding(void* mgr, int32_t idx, void* binding, ParticleDesc* desc) {
+    if (binding && !g_inMenu && !t_inOurParticle) {
+        if (void* repl = MatchParticleBindingSwap(binding, desc ? desc->entity : nullptr)) binding = repl;
+    }
+    g_OrigCreateParticleByBinding(mgr, idx, binding, desc);
+}
+
+static uint8_t* ResolveParticleBindingTarget(const uint8_t* base, const Section& text,
+                                             const Section& rdata, const Section& data) {
+    const uint8_t* const* vt = FindVtableByRtti(base, text, rdata, data, ".?AVCGameParticleManager@@");
+    if (!vt || (const uint8_t*)(vt + 0x48 / 8 + 1) > rdata.start + rdata.size) return nullptr;
+    uint8_t* fn = (uint8_t*)vt[0x48 / 8];
+    if (fn < text.start || fn + 0x160 > text.start + text.size) return nullptr;
+    // mov [rsp+18h],r8; mov [rsp+8],rcx; push rbx; push rdi; push r14; push r15 (16 bytes, no RIP-relative)
+    static const uint8_t kProlog[] = {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C,
+                                      0x24, 0x08, 0x53, 0x57, 0x41, 0x56, 0x41, 0x57};
+    // mov eax,[rbx+20h]; test eax,eax (verifies CResourceBinding refcount offset +0x20)
+    static const uint8_t kRefCheck[] = {0x8B, 0x43, 0x20, 0x85, 0xC0};
+    if (memcmp(fn, kProlog, sizeof(kProlog)) != 0 || !HasBytes(fn, 0x160, kRefCheck, sizeof(kRefCheck))) return nullptr;
+    return fn;
+}
+
+static void ResolveParticles(const uint8_t* base, const Section& text, const Section& rdata, const Section& data) {
     uint8_t* create = BindingImpl(text, rdata, "CreateParticle");
     uint8_t* setCp = BindingImpl(text, rdata, "SetParticleControl");
     uint8_t* setCpEnt = BindingImpl(text, rdata, "SetParticleControlEnt");
@@ -5321,6 +5530,12 @@ static void ResolveParticles(const Section& text, const Section& rdata) {
     } else {
         Log("[-] Game effects not watched: create's prolog differs");
     }
+    uint8_t* byBinding = ResolveParticleBindingTarget(base, text, rdata, data);
+    if (byBinding && InstallHook(byBinding, 16, (void*)&HookedCreateParticleByBinding, (void**)&g_OrigCreateParticleByBinding))
+        g_particleBindingHooked = true;
+    Log("[%c] Match particle redirect: CGameParticleManager::vtable+0x48 %p%s",
+        g_particleBindingHooked ? '+' : '-', (void*)byBinding,
+        g_particleBindingHooked ? " hooked" : byBinding ? " NOT hooked" : " not found");
     if (ok) InterlockedExchange(&g_particlesReady, 1);
 }
 
@@ -5338,12 +5553,24 @@ static void ResolveParticles(const Section& text, const Section& rdata) {
 using CreateTrackingFn = int32_t (*)(void* manager, uint8_t* info);
 static CreateTrackingFn g_OrigCreateTracking = nullptr;
 static bool g_trackingHooked = false;
+using AddLinearProjectileFn = void (*)(void* manager, uint8_t* info);
+static AddLinearProjectileFn g_OrigAddLinearProjectile = nullptr;
+static bool g_linearHooked = false;
 static void* volatile g_attackBinding = nullptr;  // the attack effect's resource, loaded
 static std::string g_attackBound;                 // which effect it is (main thread)
 static ULONGLONG g_attackChecked = 0;             // when it was last seen loaded (main thread)
 static volatile LONG g_attacksMarked = 0;
 
 static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
+    void* origFx = nullptr;
+    bool swappedFx = false;
+    if (info && !g_inMenu) {
+        origFx = *(void**)(info + 0x08);
+        if (void* repl = MatchParticleBindingSwap(origFx, nullptr)) {
+            *(void**)(info + 0x08) = repl;
+            swappedFx = true;
+        }
+    }
     void* fx = g_attackBinding;
     if (fx && info && info[0x35] && g_heroIndex > 0) {
         uint32_t source = *(uint32_t*)(info + 0x20);
@@ -5352,13 +5579,44 @@ static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
             if (InterlockedIncrement(&g_attacksMarked) == 1) Log("[*] Emblem: its attack effect is on your attacks");
         }
     }
-    return g_OrigCreateTracking(manager, info);
+    int32_t r = g_OrigCreateTracking(manager, info);
+    if (swappedFx) *(void**)(info + 0x08) = origFx;
+    return r;
+}
+
+static void HookedAddLinearProjectile(void* manager, uint8_t* info) {
+    void* origFx = nullptr;
+    bool swappedFx = false;
+    if (info && !g_inMenu) {
+        origFx = *(void**)(info + 0x08);
+        if (void* repl = MatchParticleBindingSwap(origFx, nullptr)) {
+            *(void**)(info + 0x08) = repl;
+            swappedFx = true;
+        }
+    }
+    g_OrigAddLinearProjectile(manager, info);
+    if (swappedFx) *(void**)(info + 0x08) = origFx;
 }
 
 static bool HasBytes(const uint8_t* from, size_t len, const uint8_t* pattern, size_t n) {
     for (const uint8_t* p = from; from && p + n <= from + len; p++)
         if (memcmp(p, pattern, n) == 0) return true;
     return false;
+}
+
+static uint8_t* ResolveLinearProjectileTarget(const Section& text, const Section& rdata) {
+    uint8_t* fn = FunctionStart(FindRipRef(text, FindString(rdata,
+        "CL:  C_DOTA_ProjectileManager::AddLinearProjectile list is full (%d == MAX_PROJECTILES)\n")));
+    // push rbp; push rsi; push rdi; push r13; push r14; lea rbp,[rsp-200h] (16 bytes, no RIP-relative)
+    static const uint8_t kProlog[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x55, 0x41, 0x56,
+                                      0x48, 0x8D, 0xAC, 0x24, 0x00, 0xFE, 0xFF, 0xFF};
+    // mov ecx,[r14+10h] (caster handle) and mov rbx,[r14+08h] (projectile particle binding)
+    static const uint8_t kCaster[] = {0x41, 0x8B, 0x4E, 0x10};
+    static const uint8_t kFx[] = {0x49, 0x8B, 0x5E, 0x08};
+    size_t span = fn ? (size_t)std::min<ptrdiff_t>(0x300, text.start + text.size - fn) : 0;
+    if (!fn || span <= sizeof(kProlog) || memcmp(fn, kProlog, sizeof(kProlog)) != 0) return nullptr;
+    if (!HasBytes(fn, span, kCaster, sizeof(kCaster)) || !HasBytes(fn, span, kFx, sizeof(kFx))) return nullptr;
+    return fn;
 }
 
 static void ResolveProjectiles(const Section& text, const Section& rdata) {
@@ -5381,6 +5639,158 @@ static void ResolveProjectiles(const Section& text, const Section& rdata) {
         g_trackingHooked = true;
     Log("[%c] Emblem attacks: CreateTrackingProjectile %p%s", g_trackingHooked ? '+' : '-', (void*)fn,
         g_trackingHooked ? " hooked" : layout ? " NOT hooked" : fn ? " (another layout: not hooked)" : "");
+    uint8_t* linear = ResolveLinearProjectileTarget(text, rdata);
+    if (linear && InstallHook(linear, 16, (void*)&HookedAddLinearProjectile, (void**)&g_OrigAddLinearProjectile))
+        g_linearHooked = true;
+    Log("[%c] Linear projectiles: AddLinearProjectile %p%s", g_linearHooked ? '+' : '-', (void*)linear,
+        g_linearHooked ? " hooked" : linear ? " NOT hooked" : " not found");
+}
+
+// --- Custom ability icons in a match ---
+// C_DOTABaseAbility::GetAbilityTextureName(bool bCheckModifiers) (vtable +0x730 on 2400+ ability
+// classes, also called by CDOTA_Buff::GetTexture) delegates custom item icons to
+// GetAbilityIconModifierTextureName(ability). In a match, the hero's real server wearables lack
+// preset items, so hooking this single helper supplies custom HUD, sub-ability, tooltip, and
+// buff/debuff icons strictly for the local player's hero (and its summons/illusions).
+using GetCustomAbilityTexFn = const char* (*)(void* ability);
+static GetCustomAbilityTexFn g_OrigGetCustomAbilityTex = nullptr;
+static int g_abilityDataOffset = -1;
+static bool g_abilityIconsHooked = false;
+
+static const char* DesignerNameOf(const uint8_t* ent) {
+    if (!ent || g_ih.entity < 0 || g_ih.designerName < 0) return nullptr;
+    const uint8_t* id = *(const uint8_t* const*)(ent + g_ih.entity);
+    if (!id) return nullptr;
+    const char* name = *(const char* const*)(id + g_ih.designerName);
+    uintptr_t v = (uintptr_t)name;
+    return v > 0x10000 && v < 0x7FFFFFFFFFFFull ? name : nullptr;
+}
+
+static bool IsLocalHeroAbilityCaster(const uint8_t* caster, int casterIndex, const std::string& localNpc, int heroIdx) {
+    if (!caster || localNpc.empty()) return false;
+    auto ownerIndexOf = [&](const uint8_t* ent, int offset) -> int {
+        if (!ent || offset < 0) return -1;
+        uint32_t h = *(const uint32_t*)(ent + offset);
+        if (h == 0xFFFFFFFFu) return -1;
+        int idx = (int)(h & 0x7fff);
+        EntityRef ref = EntityRefAt(idx);
+        return (ref.ent && ref.handle == h) ? idx : -1;
+    };
+    auto ownerNpcIndexOf = [&](const uint8_t* ent) -> int {
+        if (!ent || g_ih.ownerNpc < 0) return -1;
+        static std::unordered_map<const void*, bool> npcs;
+        static SRWLOCK lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&lock);
+        bool isNpc = IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs);
+        ReleaseSRWLockExclusive(&lock);
+        return isNpc ? ownerIndexOf(ent, g_ih.ownerNpc) : -1;
+    };
+    if (heroIdx > 0) {
+        if (casterIndex == heroIdx) return true;
+        if (ownerIndexOf(caster, g_ih.ownerEntity) == heroIdx) return true;
+        if (ownerNpcIndexOf(caster) == heroIdx) return true;
+        return false;
+    }
+    // Before DSL_HERO arrives (first ~150ms after hero spawn): match by entity designer/unit name.
+    auto matchesLocal = [&](const uint8_t* ent) -> bool {
+        if (!ent) return false;
+        if (const char* dn = DesignerNameOf(ent); dn && *dn && _stricmp(dn, localNpc.c_str()) == 0) return true;
+        if (g_unitNameOffset > 0) {
+            if (const char* un = UnitNameOf(ent); un && *un && _stricmp(un, localNpc.c_str()) == 0) return true;
+        }
+        return false;
+    };
+    if (matchesLocal(caster)) return true;
+    int oe = ownerIndexOf(caster, g_ih.ownerEntity);
+    if (oe > 0 && matchesLocal((const uint8_t*)EntityRefAt(oe).ent)) return true;
+    int on = ownerNpcIndexOf(caster);
+    if (on > 0 && matchesLocal((const uint8_t*)EntityRefAt(on).ent)) return true;
+    return false;
+}
+
+static const char* HookedGetCustomAbilityTex(void* ability) {
+    const char* orig = g_OrigGetCustomAbilityTex(ability);
+    if (g_inMenu || !ability || g_abilityDataOffset <= 0 || !g_itemHostsReady || !g_entityList || g_ih.ownerEntity < 0)
+        return orig;
+    const uint8_t* dataPtr = *(const uint8_t* const*)((const uint8_t*)ability + g_abilityDataOffset);
+    if (!dataPtr) return orig;
+    const char* abilityName = *(const char* const*)dataPtr;
+    if (!abilityName || !abilityName[0]) return orig;
+    uint32_t ownerHandle = *(const uint32_t*)((const uint8_t*)ability + g_ih.ownerEntity);
+    if (ownerHandle == 0xFFFFFFFFu) return orig;
+    int casterIndex = (int)(ownerHandle & 0x7fff);
+    EntityRef casterRef = EntityRefAt(casterIndex);
+    if (!casterRef.ent || casterRef.handle != ownerHandle) return orig;
+    std::string localNpc;
+    bool personaShown = false;
+    AcquireSRWLockShared(&g_rulesLock);
+    localNpc = g_localNpc;
+    if (!localNpc.empty()) personaShown = g_personaShownNpcs.count(localNpc) > 0;
+    ReleaseSRWLockShared(&g_rulesLock);
+    if (localNpc.empty() || !IsLocalHeroAbilityCaster((const uint8_t*)casterRef.ent, casterIndex, localNpc, g_heroIndex))
+        return orig;
+    const char* custom = nullptr;
+    AbilityIconDecision decision = ResolveAbilityIconOverride(localNpc, abilityName, personaShown, &custom);
+    if (decision == AbilityIconDecision::KeepOrig) return orig;
+    static SRWLOCK logLock = SRWLOCK_INIT;
+    static std::set<std::string> logged;
+    std::string key = std::string(abilityName) + "->" + (decision == AbilityIconDecision::Custom && custom ? custom : "-");
+    AcquireSRWLockExclusive(&logLock);
+    bool first = logged.size() < 256 && logged.insert(key).second;
+    ReleaseSRWLockExclusive(&logLock);
+    if (first) Log("[*] Ability icon (%s): %s -> %s", localNpc.c_str(), abilityName,
+                   decision == AbilityIconDecision::Custom && custom ? custom : "<default>");
+    return decision == AbilityIconDecision::Custom ? custom : nullptr;
+}
+
+static void ResolveAbilityIconTargets(const uint8_t* base, const Section& text, const Section& rdata, const Section& data,
+                                      uint8_t*& outFn, int& outDataOffset) {
+    outFn = nullptr;
+    outDataOffset = -1;
+    const uint8_t* const* vt = FindVtableByRtti(base, text, rdata, data, ".?AVC_DOTABaseAbility@@");
+    if (!vt || (const uint8_t*)(vt + 0x730 / 8 + 1) > rdata.start + rdata.size) return;
+    uint8_t* getTex = (uint8_t*)vt[0x730 / 8];
+    if (getTex < text.start || getTex + 0x180 > text.start + text.size) return;
+    // test bpl,bpl; je +15; mov rcx,rsi; call <GetAbilityIconModifierTextureName>
+    static const uint8_t kCallPat[] = {0x40, 0x84, 0xED, 0x74, 0x0F, 0x48, 0x8B, 0xCE, 0xE8};
+    uint8_t* fn = CallAfter(getTex, 0x200, kCallPat, sizeof(kCallPat));
+    if (!fn || fn < text.start || fn + 0x80 > text.start + text.size) return;
+    // mov [rsp+8],rbx; mov [rsp+18h],rbp; mov [rsp+20h],rsi (15 bytes, no RIP-relative)
+    static const uint8_t kProlog[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+                                      0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20};
+    if (memcmp(fn, kProlog, sizeof(kProlog)) != 0) return;
+    // Extract ability-data pointer offset from cmp qword ptr [r13+disp32], 0 inside fn
+    // and cross-check against cmp qword ptr [rcx+disp32], 0 at the start of getTex.
+    int fnOff = -1, texOff = -1;
+    for (size_t i = 0; i + 8 <= 0x60; i++) {
+        if (fn[i] == 0x49 && fn[i + 1] == 0x83 && fn[i + 2] == 0xBD && fn[i + 7] == 0x00) {
+            fnOff = *(const int32_t*)(fn + i + 3);
+            break;
+        }
+    }
+    for (size_t i = 0; i + 8 <= 0x30; i++) {
+        if (getTex[i] == 0x48 && getTex[i + 1] == 0x83 && getTex[i + 2] == 0xB9 && getTex[i + 7] == 0x00) {
+            texOff = *(const int32_t*)(getTex + i + 3);
+            break;
+        }
+    }
+    if (fnOff < 0x100 || fnOff >= 0x4000 || fnOff != texOff) return;
+    outFn = fn;
+    outDataOffset = fnOff;
+}
+
+static void ResolveAbilityIcons(const uint8_t* base, const Section& text, const Section& rdata, const Section& data) {
+    uint8_t* fn = nullptr;
+    int dataOff = -1;
+    ResolveAbilityIconTargets(base, text, rdata, data, fn, dataOff);
+    if (fn && dataOff > 0 &&
+        InstallHook(fn, 15, (void*)&HookedGetCustomAbilityTex, (void**)&g_OrigGetCustomAbilityTex)) {
+        g_abilityDataOffset = dataOff;
+        g_abilityIconsHooked = true;
+    }
+    Log("[%c] Ability icons: GetAbilityIconModifierTextureName %p (ability data +0x%X)%s",
+        g_abilityIconsHooked ? '+' : '-', (void*)fn, dataOff,
+        g_abilityIconsHooked ? " hooked" : fn ? " NOT hooked" : " not found");
 }
 
 // --- The game's interface state ---
@@ -5732,12 +6142,48 @@ static void ResolveMatGroups(const Section& text, const Section& rdata) {
         (void*)g_MaskChanged, g_maskOffset, g_ih.modelState);
 }
 
+static bool IsLocalHeroNpc(const uint8_t* ent, int index);
+static std::string UncombinedName(const std::string& m);
+
+// Material group implied by an active quick pick (before model_swap.cfg is rewritten),
+// so style switches in the wardrobe update colors immediately instead of waiting for the launcher.
+static bool QuickGroupFor(const std::string& model, std::string& outGroup) {
+    if (!g_inMenu && !g_preGame) return false;
+    std::string clean = model.compare(0, 8, "dsl_own/") == 0 ? model.substr(8) : model;
+    AcquireSRWLockShared(&g_quickLock);
+    int matchedHero = -1, matchedStyle = -1;
+    for (const auto& kv : g_quickPicks) {
+        const QuickPick& p = kv.second;
+        if (!p.item.assets.count(clean)) continue;
+        matchedHero = p.item.hero;
+        int s = p.item.restoreAccount ? p.displayStyle : p.style;
+        if (s > matchedStyle) matchedStyle = s;
+    }
+    if (matchedHero >= 0 && matchedStyle == 0) {
+        for (const auto& kv : g_quickPicks) {
+            const QuickPick& p = kv.second;
+            if (p.item.hero == matchedHero && p.item.body && !p.item.restoreAccount && p.style > matchedStyle)
+                matchedStyle = p.style;
+        }
+    }
+    ReleaseSRWLockShared(&g_quickLock);
+    if (matchedHero < 0) return false;
+    outGroup = matchedStyle > 0 ? std::to_string(matchedStyle) : std::string();
+    return true;
+}
+
 // Main thread, every glow tick (a few times a second at most)
-static void MatGroupTick() {
+static void MatGroupTick(bool force) {
     if ((!g_GroupChanged && !g_MaskChanged) || !g_itemHostsReady || !g_entityList) return;
+    bool hasQuickPicks = false;
+    if (g_inMenu || g_preGame) {
+        AcquireSRWLockShared(&g_quickLock);
+        hasQuickPicks = !g_quickPicks.empty();
+        ReleaseSRWLockShared(&g_quickLock);
+    }
     static ULONGLONG last = 0;
     ULONGLONG now = GetTickCount64();
-    if (now - last < 200) return;
+    if (!force && now - last < (hasQuickPicks ? 30 : 200)) return;
     last = now;
     std::unordered_map<std::string, std::string> groups;
     std::unordered_map<std::string, MeshMask> masks;
@@ -5745,16 +6191,29 @@ static void MatGroupTick() {
     if (g_GroupChanged) groups = g_matGroups;
     if (g_MaskChanged) masks = g_meshMasks;
     ReleaseSRWLockShared(&g_glowsLock);
-    static std::set<std::string> applied;  // models given a group: put back when it leaves
     // models given a mask: choice 0 again when they leave
     static std::map<std::string, MeshMask> appliedMasks;
     static std::set<std::string> logged;
-    if (groups.empty() && applied.empty() && masks.empty() && appliedMasks.empty()) return;
+    static std::set<std::string> loggedGroup;
+    // the entities given a material group: entity handle -> {model, original non-zero group token}.
+    // Source 2 ignores a 0 token on an active scene object, so resetting to style 0 restores the
+    // saved token (or "default", 0x75de364e) once and then leaves untouched/preview entities alone.
+    struct GroupedModel {
+        std::string model;
+        uint32_t orig = 0;
+    };
+    static std::unordered_map<uint32_t, GroupedModel> grouped;
+    if (groups.empty() && grouped.empty() && masks.empty() && appliedMasks.empty() && !hasQuickPicks) return;
     static std::unordered_map<std::string, uint32_t> tokens;
-    // the entities given a material group: entity handle -> the model it was given for. One
-    // that wears another model since keeps it otherwise: the hero page keeps its hero when an
-    // item changes, and Razor's body made his own again with the arcana's group was not drawn
-    static std::unordered_map<uint32_t, std::string> grouped;
+    auto tokenFor = [&](const std::string& name) -> uint32_t {
+        auto tk = tokens.find(name);
+        if (tk == tokens.end()) {
+            uint32_t tok = 0;
+            g_MakeToken(&tok, name.c_str());
+            tk = tokens.emplace(name, tok).first;
+        }
+        return tk->second;
+    };
     std::set<uint32_t> seen;
     uint8_t** chunks = (uint8_t**)*g_entityList;
     for (int c = 0; chunks && c < 64; c++) {
@@ -5767,39 +6226,62 @@ static void MatGroupTick() {
             if (!ent || (int)(*(const uint32_t*)(e + 0x10) & 0x7fff) != index) continue;
             const uint8_t* node = nullptr;
             std::string model = ModelOf(ent, &node);
-            if (QuickAsset(model)) continue;
             if (model.empty() || !node) continue;
             uint32_t handle = *(const uint32_t*)(e + 0x10);
             seen.insert(handle);
+            std::string quickGroup;
+            bool quickOwned = QuickGroupFor(model, quickGroup);
             // the model the file holds: the swap table's replacement of it
             std::string key = model;
-            AcquireSRWLockShared(&g_rulesLock);
-            if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
-            ReleaseSRWLockShared(&g_rulesLock);
-            auto g = groups.find(key);
+            if (!quickOwned) {
+                AcquireSRWLockShared(&g_rulesLock);
+                if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
+                ReleaseSRWLockShared(&g_rulesLock);
+            }
+            std::string wantGroup;
+            if (quickOwned) {
+                wantGroup = quickGroup;
+            } else {
+                auto g = groups.find(key);
+                if (g == groups.end()) {
+                    std::string uncombined = UncombinedName(key);
+                    if (uncombined != key) {
+                        auto ug = groups.find(uncombined);
+                        if (ug != groups.end()) { key = uncombined; g = ug; }
+                    }
+                }
+                if (g != groups.end()) wantGroup = g->second;
+            }
             auto gr = grouped.find(handle);
-            if (gr != grouped.end() && gr->second != key) {
-                if (g == groups.end() && g_GroupChanged) {
-                    uint32_t cur = *(const uint32_t*)(node + g_groupOffset), zero = 0;
-                    if (cur != 0) {
-                        g_GroupChanged((void*)node, nullptr, &zero);
-                        Log("[*] Style: entity %d now %s (was %s): group %08x -> its own", index, key.c_str(), gr->second.c_str(), cur);
+            if (gr != grouped.end() && gr->second.model != key) {
+                if (wantGroup.empty() && g_GroupChanged) {
+                    uint32_t resetTok = gr->second.orig ? gr->second.orig : tokenFor("default");
+                    uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
+                    if (cur != resetTok) {
+                        g_GroupChanged((void*)node, nullptr, &resetTok);
+                        Log("[*] Style: entity %d now %s (was %s): group %08x -> %08x (default)", index, key.c_str(),
+                            gr->second.model.c_str(), cur, resetTok);
                     }
                 }
                 grouped.erase(gr);
+                gr = grouped.end();
             }
             auto mk = masks.find(key);
             auto am = appliedMasks.find(key);
-            bool matWork = g != groups.end() || applied.count(key);
-            bool maskWork = mk != masks.end() || am != appliedMasks.end();
+            bool matWork = !wantGroup.empty() || gr != grouped.end();
+            bool maskWork = !quickOwned && (mk != masks.end() || am != appliedMasks.end());
             if (!matWork && !maskWork) continue;
             // (a hero the game dresses itself in the menu too: the game shows the items it is
             // given so in their first style only, Monkey King's arcana's water style not)
             if (!g_inMenu && index < 0x4000) {
-                // a match: your hero and what it wears
+                // a match: your hero, its illusions, and what they wear
                 const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-                int holder = parentNode ? EntityIndexOf(*(const uint8_t* const*)(parentNode + g_ih.owner)) : index;
-                if (!(g_heroIndex > 0 && holder == g_heroIndex)) continue;
+                const uint8_t* holderEnt = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : ent;
+                int holder = parentNode ? EntityIndexOf(holderEnt) : index;
+                AcquireSRWLockShared(&g_rulesLock);
+                bool mine = holderEnt && IsLocalHeroNpc(holderEnt, holder);
+                ReleaseSRWLockShared(&g_rulesLock);
+                if (!mine) continue;
             }
             if (maskWork) {
                 uint8_t* state = (uint8_t*)node + g_ih.modelState;
@@ -5819,17 +6301,20 @@ static void MatGroupTick() {
                 else appliedMasks.erase(key);
             }
             if (!matWork || !g_GroupChanged) continue;
-            uint32_t want = 0;  // 0: the model's own group again
-            if (g != groups.end()) {
-                auto tk = tokens.find(g->second);
-                if (tk == tokens.end()) {
-                    uint32_t tok = 0;
-                    g_MakeToken(&tok, g->second.c_str());
-                    tk = tokens.emplace(g->second, tok).first;
-                }
-                want = tk->second;
-            }
+            uint32_t want = !wantGroup.empty()
+                ? tokenFor(wantGroup)
+                : ((gr != grouped.end() && gr->second.orig) ? gr->second.orig : tokenFor("default"));
             uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
+            if (!wantGroup.empty()) {
+                if (gr == grouped.end()) {
+                    uint32_t orig = (cur != 0 && cur != want) ? cur : tokenFor("default");
+                    grouped[handle] = {key, orig};
+                } else {
+                    gr->second.model = key;
+                }
+            } else if (gr != grouped.end()) {
+                grouped.erase(gr);
+            }
             if (cur == want) continue;
             g_GroupChanged((void*)node, nullptr, &want);
             {
@@ -5839,11 +6324,10 @@ static void MatGroupTick() {
                 snprintf(tag, sizeof tag, "|%08x|%08x", cur, want);
                 if (told.insert(key + tag).second)
                     Log("[*] Style: %s group %08x -> %08x (%s), now %08x", key.c_str(), cur, want,
-                        g != groups.end() ? g->second.c_str() : "own", after);
+                        !wantGroup.empty() ? wantGroup.c_str() : "default", after);
             }
-            if (want) grouped[handle] = key;
-            if (want && applied.insert(key).second)
-                Log("[*] Style: %s gets material group %s", key.c_str(), g->second.c_str());
+            if (!wantGroup.empty() && loggedGroup.insert(key).second)
+                Log("[*] Style: %s gets material group %s", key.c_str(), wantGroup.c_str());
         }
     }
     for (auto it = grouped.begin(); it != grouped.end();) it = seen.count(it->first) ? std::next(it) : grouped.erase(it);
@@ -6257,7 +6741,10 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 if (out) *out = -1;
                 return;
             }
+            bool prevOur = t_inOurParticle;
+            t_inOurParticle = true;
             g_OrigCreateParticle(mgr, out, desc);
+            t_inOurParticle = prevOur;
             if (out && *out >= 0 && EntityRefCurrent(owner)) {
                 AcquireSRWLockExclusive(&g_quickLock);
                 g_quickParticles.push_back({mgr, *out, owner, name});
@@ -6327,7 +6814,10 @@ static int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host
     // preview entities. Recheck after the load, before the particle API sees them.
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) return -1;
     int32_t out = -1;
+    bool prevOur = t_inOurParticle;
+    t_inOurParticle = true;
     g_CreateParticle(mgr, &out, &d);
+    t_inOurParticle = prevOur;
     if (out < 0) return -1;
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) {
         if (EntityRefCurrent(host.entity)) g_DestroyParticle(mgr, out, true, true);
@@ -6594,6 +7084,266 @@ static void ReleaseLiveBindings() {
         if (*refs > 1) InterlockedDecrement(refs);
     }
     g_liveBindings.clear();
+}
+
+// --- Strategy-phase ability & projectile particle binding redirect ---
+// Dota loads and caches the picked hero's default .vpcf files ~30ms into the strategy phase.
+// When items are equipped, restyled, or removed during planning, InitForFileRead never runs
+// again for those resident .vpcf bindings. Keep a binding->binding map from each stale
+// resident original binding to the freshly preloaded replacement (or dsl_own/<orig> on
+// unequip) and swap it in O(1) inside CGameParticleManager::vtable+0x48 and the tracking /
+// linear projectile managers.
+struct MatchBindingSwap {
+    void* target = nullptr;
+    bool onlyMine = false;  // true for kNullParticle removals so another player's hero keeps its ambient
+};
+static SRWLOCK g_matchBindingsLock = SRWLOCK_INIT;
+static std::unordered_map<void*, MatchBindingSwap> g_matchBindingSwaps;
+static std::map<std::string, void*> g_matchParticleBindings;  // main thread only
+static std::unordered_map<std::string, ULONGLONG> g_matchParticleRetry;
+static LONG g_matchParticlesRulesVer = -1, g_matchParticlesLoadedVer = -1;
+static LONG g_matchParticlesQuickVer = -1, g_matchParticlesPersonaVer = -1;
+static std::string g_matchParticlesNpc;
+static ULONGLONG g_matchParticlesRetryAt = 0;
+
+static void ReleaseMatchParticleBindings() {
+    AcquireSRWLockExclusive(&g_matchBindingsLock);
+    g_matchBindingSwaps.clear();
+    ReleaseSRWLockExclusive(&g_matchBindingsLock);
+    for (auto& [path, binding] : g_matchParticleBindings) {
+        if (!binding) continue;
+        volatile LONG* refs = (volatile LONG*)((uint8_t*)binding + kBindingRefs);
+        if (*refs > 1) InterlockedDecrement(refs);
+    }
+    g_matchParticleBindings.clear();
+    g_matchParticleRetry.clear();
+    g_matchParticlesRulesVer = g_matchParticlesLoadedVer = -1;
+    g_matchParticlesQuickVer = g_matchParticlesPersonaVer = -1;
+    g_matchParticlesNpc.clear();
+    g_matchParticlesRetryAt = 0;
+}
+
+static bool IsLocalHeroNpc(const uint8_t* ent, int index);
+
+static bool IsLocalHeroOrWearableForParticle(const void* entity) {
+    if (!entity || !g_itemHostsReady) return false;
+    const uint8_t* ent = (const uint8_t*)entity;
+    const uint8_t* holder = ent;
+    const uint8_t* node = nullptr;
+    if (!ModelOf(ent, &node).empty() && node) {
+        const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
+        if (parentNode) holder = *(const uint8_t* const*)(parentNode + g_ih.owner);
+    }
+    int index = EntityIndexOf(holder);
+    AcquireSRWLockShared(&g_rulesLock);
+    bool mine = g_inMenu || index >= 0x4000 || IsLocalHeroNpc(holder, index);
+    ReleaseSRWLockShared(&g_rulesLock);
+    return mine;
+}
+
+static void* MatchParticleBindingSwap(void* binding, void* entity) {
+    if (!binding || g_inMenu || t_inOurParticle) return nullptr;
+    MatchBindingSwap swap{};
+    AcquireSRWLockShared(&g_matchBindingsLock);
+    auto it = g_matchBindingSwaps.find(binding);
+    if (it != g_matchBindingSwaps.end()) swap = it->second;
+    ReleaseSRWLockShared(&g_matchBindingsLock);
+    if (!swap.target) return nullptr;
+    if (swap.onlyMine && (!entity || !IsLocalHeroOrWearableForParticle(entity))) return nullptr;
+    if (!*(void* const*)swap.target || *(const volatile LONG*)((const uint8_t*)swap.target + kBindingRefs) <= 0)
+        return nullptr;
+    return swap.target;
+}
+
+static void* MatchParticleBinding(const std::string& path, bool& loadedNew, bool& deferred) {
+    if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return nullptr;
+    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
+    ResourceName name;
+    if (!g_SetResourceName(&name, path.c_str())) return nullptr;
+    auto it = g_matchParticleBindings.find(path);
+    if (it != g_matchParticleBindings.end() && it->second) {
+        if (status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second &&
+            *(const volatile LONG*)((const uint8_t*)it->second + kBindingRefs) > 0)
+            return it->second;
+        volatile LONG* refs = (volatile LONG*)((uint8_t*)it->second + kBindingRefs);
+        if (*refs > 1) InterlockedDecrement(refs);
+        g_matchParticleBindings.erase(it);
+    }
+    ULONGLONG now = GetTickCount64();
+    auto retry = g_matchParticleRetry.find(path);
+    if (retry != g_matchParticleRetry.end() && now < retry->second) {
+        deferred = true;
+        return nullptr;
+    }
+    bool prevJit = t_inJitLoad;
+    t_inJitLoad = true;
+    void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
+    t_inJitLoad = prevJit;
+    bool resident = binding && status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
+    if (!resident) {
+        g_matchParticleRetry[path] = GetTickCount64() + 2000;
+        deferred = true;
+        Log("[-] Match particle redirect: %s not resident (deferred)", path.c_str());
+        return nullptr;
+    }
+    g_matchParticleRetry.erase(path);
+    InterlockedIncrement((volatile LONG*)((uint8_t*)binding + kBindingRefs));
+    g_matchParticleBindings[path] = binding;
+    loadedNew = true;
+    return binding;
+}
+
+static bool EndsWithVpcf(const std::string& s) {
+    return s.size() > 5 && _stricmp(s.c_str() + s.size() - 5, ".vpcf") == 0;
+}
+
+static void MatchParticlePreloadTick() {
+    if (g_inMenu) {
+        if (!g_matchParticleBindings.empty() || !g_matchBindingSwaps.empty()) ReleaseMatchParticleBindings();
+        return;
+    }
+    if (CurrentUiState() == kUiLoading) return;
+    if (!g_SetResourceName || !g_BlockingLoad || !g_OrigFindOrRegister || !g_ResourceSystem) return;
+    LONG rVer = g_rulesVersion, lVer = g_loadedAsVersion, qVer = g_quickVersion, pVer = g_personaVersion;
+    std::string npc;
+    AcquireSRWLockShared(&g_rulesLock);
+    npc = g_localNpc;
+    ReleaseSRWLockShared(&g_rulesLock);
+    ULONGLONG now = GetTickCount64();
+    bool retryDue = g_matchParticlesRetryAt && now >= g_matchParticlesRetryAt;
+    if (!retryDue && rVer == g_matchParticlesRulesVer && lVer == g_matchParticlesLoadedVer &&
+        qVer == g_matchParticlesQuickVer && pVer == g_matchParticlesPersonaVer && npc == g_matchParticlesNpc)
+        return;
+
+    struct DesiredParticle {
+        std::string orig, target;
+        bool targetHasRule = false;
+        bool isAccountRule = false;
+    };
+    std::vector<DesiredParticle> desired;
+    std::set<std::string> activeOrigs;
+    {
+        AcquireSRWLockShared(&g_rulesLock);
+        std::set<std::string> candidates;
+        for (const auto* map : {&g_rules->replacements, &g_rules->matchReplacements, &g_rules->accountReplacements})
+            for (const auto& kv : *map)
+                if (EndsWithVpcf(kv.first)) candidates.insert(kv.first);
+        for (const auto& orig : candidates) {
+            const std::string* to = RuleFor(*g_rules, orig);
+            if (!to || to->empty()) continue;
+            activeOrigs.insert(orig);
+            bool targetHasRule = (*to != kNullParticle) && (RuleFor(*g_rules, *to) != nullptr);
+            bool accountRule = IsAccountRule(*g_rules, orig, to);
+            desired.push_back({orig, *to, targetHasRule, accountRule});
+        }
+        ReleaseSRWLockShared(&g_rulesLock);
+    }
+    std::unordered_map<std::string, std::string> loadedAs;
+    AcquireSRWLockShared(&g_loadedAsLock);
+    for (const auto& kv : g_loadedAs)
+        if (EndsWithVpcf(kv.first)) loadedAs.emplace(kv.first, kv.second);
+    ReleaseSRWLockShared(&g_loadedAsLock);
+
+    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
+    std::unordered_map<void*, MatchBindingSwap> swaps;
+    size_t loadedCount = 0;
+    bool deferred = false;
+    auto residentBindingOf = [&](const std::string& res) -> void* {
+        ResourceName name;
+        if (!g_SetResourceName(&name, res.c_str())) return nullptr;
+        if (status(g_ResourceSystem, &name) != kResourceResident) return nullptr;
+        return g_OrigFindOrRegister(g_ResourceSystem, &name, 0);
+    };
+
+    for (const auto& d : desired) {
+        auto held = loadedAs.find(d.orig);
+        if (held != loadedAs.end() && held->second == d.target) continue;  // InitForFileRead already loaded target
+        void* origBinding = residentBindingOf(d.orig);
+        if (!origBinding) continue;  // not resident yet; InitForFileRead will swap when loaded
+        std::string loadPath = d.target;
+        if (d.target != kNullParticle && d.target.compare(0, kOwnPrefixLen, kOwnPrefix) != 0) {
+            auto tHeld = loadedAs.find(d.target);
+            bool targetStale = (tHeld != loadedAs.end() && tHeld->second != d.target);
+            if (targetStale || d.targetHasRule) loadPath = kOwnPrefix + d.target;
+        }
+        bool loadedNew = false;
+        void* replBinding = MatchParticleBinding(loadPath, loadedNew, deferred);
+        if (loadedNew) loadedCount++;
+        if (replBinding && replBinding != origBinding)
+            swaps[origBinding] = {replBinding, d.target == kNullParticle && d.isAccountRule};
+    }
+
+    // Unequipped during strategy phase (or another hero's menu-cached particle): the binding in
+    // memory still holds another item's data, so redirect it to its own clean dsl_own/ copy.
+    for (const auto& kv : loadedAs) {
+        if (kv.second == kv.first) continue;
+        if (activeOrigs.count(kv.first) || QuickAsset(kv.first)) continue;
+        void* origBinding = residentBindingOf(kv.first);
+        if (!origBinding) continue;
+        bool loadedNew = false;
+        void* ownBinding = MatchParticleBinding(kOwnPrefix + kv.first, loadedNew, deferred);
+        if (loadedNew) loadedCount++;
+        if (ownBinding && ownBinding != origBinding)
+            swaps[origBinding] = {ownBinding, false};
+    }
+
+    size_t swapCount = swaps.size();
+    AcquireSRWLockExclusive(&g_matchBindingsLock);
+    g_matchBindingSwaps.swap(swaps);
+    ReleaseSRWLockExclusive(&g_matchBindingsLock);
+
+    g_matchParticlesRulesVer = rVer;
+    g_matchParticlesLoadedVer = lVer;
+    g_matchParticlesQuickVer = qVer;
+    g_matchParticlesPersonaVer = pVer;
+    g_matchParticlesNpc = npc;
+    g_matchParticlesRetryAt = deferred ? GetTickCount64() + 2000 : 0;
+
+    static size_t lastLoggedCount = (size_t)-1;
+    if (loadedCount > 0 || swapCount != lastLoggedCount) {
+        lastLoggedCount = swapCount;
+        if (swapCount > 0 || loadedCount > 0)
+            Log("[*] Match particle redirect: %zu stale binding(s) redirected (%zu newly loaded)",
+                swapCount, loadedCount);
+    }
+}
+
+// Refresh HUD DOTAAbilityImage panels when ability-icon overrides change after the hero
+// spawned (last-second strategy pick finishing late, Demo Hero changes, or DSL_HERO arrival).
+static int g_abilityIconsRefreshedHero = -1;
+static LONG g_abilityIconsRefreshedVer = -1, g_abilityIconsRefreshedQuick = -1, g_abilityIconsRefreshedPersona = -1;
+
+static void MaybeRefreshAbilityIcons(int kind) {
+    if (g_inMenu || kind != kHud || g_heroIndex <= 0 || !g_abilityIconsHooked) return;
+    void* panel = g_loopPanels[kHud];
+    if (!g_uiEngine || !panel || !g_OrigRunScript) return;
+    LONG abVer = g_abilityIconsVersion, qVer = g_quickVersion, pVer = g_personaVersion;
+    if (g_heroIndex == g_abilityIconsRefreshedHero && abVer == g_abilityIconsRefreshedVer &&
+        qVer == g_abilityIconsRefreshedQuick && pVer == g_abilityIconsRefreshedPersona)
+        return;
+    g_abilityIconsRefreshedHero = g_heroIndex;
+    g_abilityIconsRefreshedVer = abVer;
+    g_abilityIconsRefreshedQuick = qVer;
+    g_abilityIconsRefreshedPersona = pVer;
+    static LONG scriptVer = 0;
+    static const char kScript[] =
+        "(function(){try{"
+        "var r=$.GetContextPanel();while(r&&r.GetParent&&r.GetParent())r=r.GetParent();"
+        "if(!r)return;"
+        "var root=r.FindChildTraverse('center_block')||r.FindChildTraverse('abilities')||r;"
+        "var stack=[root];"
+        "while(stack.length){"
+        "var p=stack.pop();if(!p)continue;"
+        "if(p.paneltype==='DOTAAbilityImage'){var i=p.contextEntityIndex;if(i>0){p.contextEntityIndex=-1;p.contextEntityIndex=i;}}"
+        "var n=p.GetChildCount?p.GetChildCount():0;"
+        "for(var k=0;k<n;k++)stack.push(p.GetChild(k));"
+        "}"
+        "}catch(e){}})();";
+    std::string name = "dota_skins_abicons_" + std::to_string(++scriptVer) + ".js";
+    bool prev = t_inOurScript;
+    t_inOurScript = true;
+    g_OrigRunScript(g_uiEngine, panel, kScript, name.c_str(), 0);
+    t_inOurScript = prev;
 }
 
 static void* LiveBinding(const std::string& model) {
@@ -7287,6 +8037,10 @@ static bool CheckDslMessage(const char* msg) {
             // the strategy screen's persona switch
             if (kind == kHud) PersonaTick(kHud);
             if (kind == kHud && ReconcileQuick({}, nullptr)) MaybeSendQuick(kHud, true);
+            if (kind == kHud && CurrentUiState() != kUiLoading) {
+                MatchParticlePreloadTick();
+                MaybeRefreshAbilityIcons(kHud);
+            }
             // (a match: debug scripts in the HUD's context)
             if (kind == kHud) MaybeRunDebugScript(kHud);
         }
@@ -7310,6 +8064,8 @@ static bool CheckDslMessage(const char* msg) {
         if (CurrentUiState() == kUiLoading) return true;
         StyleTick();
         LiveModelTick();
+        MatchParticlePreloadTick();
+        if (!g_inMenu && kind == kHud) MaybeRefreshAbilityIcons(kHud);
         MatchGlowTick();
         MaybeSendItemHosts(kind);
         AttackFxTick();
@@ -7353,6 +8109,8 @@ static bool CheckDslMessage(const char* msg) {
             g_quickParticlesReady.clear();
             ReleaseSRWLockExclusive(&g_quickLock);
             ClearMatchEffects();
+            ReleaseMatchParticleBindings();
+            g_abilityIconsRefreshedHero = -1;
             g_resourceRetry.clear();
             g_worldResources.clear();
             InterlockedExchange(&g_blankWorldReady, 0);
