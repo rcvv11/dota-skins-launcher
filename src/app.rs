@@ -660,8 +660,12 @@ impl LauncherApp {
         let Ok(result) = rx.try_recv() else { return };
         self.tools_job = None;
         match result {
-            Ok(_) if self.catalog_job.is_none() => self.set_status(StatusKind::Ok, crate::tr!("Source2Viewer-CLI скачан", "Source2Viewer-CLI downloaded")),
-            Ok(_) => {}
+            Ok(path) => {
+                self.vrf_cli = Some(path);
+                if self.catalog_job.is_none() {
+                    self.set_status(StatusKind::Ok, crate::tr!("Source2Viewer-CLI скачан", "Source2Viewer-CLI downloaded"));
+                }
+            }
             Err(e) => self.set_status(StatusKind::Error, e),
         }
     }
