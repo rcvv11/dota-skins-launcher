@@ -1,0 +1,976 @@
+if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemNote: "Only you see the gem: the item on your account does not change.", ethNone: "No ethereal gem", ethColor: "COLOR", ethColorDefault: "Default color", kinNone: "Remove gem", addGem: "ADD GEM", replaceGem: "REPLACE GEM" };
+(function () {
+  var ctx = $.GetContextPanel();
+  if (!ctx) return;
+  var root = ctx;
+  while (root.GetParent()) root = root.GetParent();
+  // Deduplicate per panel tree (dashboard vs match HUD) using a monotonic loop id.
+  if (typeof DSLNextLoopId === "undefined") DSLNextLoopId = 0;
+  var me = String(++DSLNextLoopId);
+  var hb = parseFloat(root.GetAttributeString("dsl_hb", "0")) || 0;
+  if (Date.now() - hb < 2000) return;
+  root.SetAttributeString("dsl_loop", me);
+  var loopKind = (root.paneltype === "DOTADashboard" || root.FindChildTraverse("DashboardCore") ||
+              root.FindChildrenWithClassTraverse("DashboardPage").length > 0 || /dashboard/i.test(root.id || "")) ? "dash" : "hud";
+  function tryGet(fn, fallback) {
+    try { return fn(); } catch (err) { return fallback; }
+  }
+  var lastMenu = null, lastPreGame = null;
+  var lastHero = "", lastHeroWhy = "", lastPicked = "";
+  function DSLTextInputActive(root) {
+    try {
+      var chat = root.FindChildTraverse("HudChat");
+      if (chat && (chat.BHasClass("Active") || chat.BHasClass("ChatExpanded"))) return true;
+      var focusedText = function (p) {
+        if (!p || !p.IsValid()) return false;
+        var own = p.BHasKeyFocus(), child = p.BHasDescendantKeyFocus();
+        if (p.paneltype === "TextEntry" && (own || child)) return true;
+        if (!child) return false;
+        for (var i = 0; i < p.GetChildCount(); i++) if (focusedText(p.GetChild(i))) return true;
+        return false;
+      };
+      return focusedText(root);
+    } catch (e) { return true; }
+  }
+  // Persona / classic tab switch (hero page & strategy screen).
+  DSLPersonaSwitch = function (sel, nameOf) {
+    if (!sel || !sel.IsValid()) return;
+    var pb = sel.FindChildTraverse("PersonaInvisibleButton");
+    var db = sel.FindChildTraverse("DefaultCosmeticGroupButton");
+    var pc = sel.FindChildTraverse("PersonaCosmeticGroupButton");
+    if (!pb || !db) return;
+    if (!sel.BHasClass("HasUsablePersonas") && !pb.enabled) pb.enabled = true;
+    if (pb.GetAttributeString("dsl_persona", "") === "1") return;
+    pb.SetAttributeString("dsl_persona", "1");
+    var send = function (on) {
+      var name = nameOf();
+      $.Msg("DSL_LOG persona " + (on ? "on" : "off") + " for " + name);
+      $.Msg("DSL_PICK 0|@persona\t" + name + "\t" + (on ? "on" : "off"));
+    };
+    pb.SetPanelEvent("onactivate", function () { send(true); });
+    if (pc) pc.SetPanelEvent("onactivate", function () { send(true); });
+    db.SetPanelEvent("onactivate", function () { send(false); });
+  };
+  DSLLoc = function (tok, fallback) {
+    var t = $.Localize(tok);
+    return t && t.charAt(0) !== "#" ? t : fallback;
+  };
+  // --- Gem state & shared popup builders ---
+  if (typeof DSLGems === "undefined") DSLGems = { colors: [], picks: {}, session: {}, icons: {} };
+  DSLSetGems = function (colors, picks, items) {
+    DSLGems.colors = colors || [];
+    DSLGems.picks = {};
+    for (var k in picks || {}) DSLGems.picks[k.toLowerCase()] = picks[k];
+    DSLGems.icons = {};
+    (items || []).forEach(function (it) {
+      var n = (it[0] || "").toLowerCase();
+      if (n) DSLGems.icons[n] = it[1] || "";
+    });
+    if (!DSLGems.session) DSLGems.session = {};
+  };
+  if (typeof DSLEth === "undefined") DSLEth = { gems: [], picks: {}, session: {} };
+  DSLSetEthereals = function (gems, picks) {
+    DSLEth.gems = gems || [];
+    DSLEth.picks = {};
+    for (var k in picks || {}) DSLEth.picks[k.toLowerCase()] = picks[k];
+    if (!DSLEth.session) DSLEth.session = {};
+  };
+  if (typeof DSLKin === "undefined") DSLKin = { gems: {}, picks: {}, session: {} };
+  DSLSetKinetics = function (gems, picks) {
+    DSLKin.gems = gems || {};
+    DSLKin.picks = picks || {};
+    DSLKin.session = {};
+  };
+  DSLGemName = function (name) {
+    var t = $.Localize("#" + name);
+    return t && t.charAt(0) !== "#" ? t : name.replace(/^Unusual/, "").replace(/([a-z])([A-Z])/g, "$1 $2");
+  };
+  DSLPageItemNames = function (page) {
+    var out = [];
+    var add = function (t) {
+      if (!t || t.charAt(0) === "#") return;
+      if (out.indexOf(t) < 0) out.push(t);
+    };
+    var titles = page.FindChildrenWithClassTraverse("ItemName");
+    for (var i = 0; i < titles.length; i++) if (titles[i].paneltype === "Label") add(titles[i].text);
+    ["Name", "Title", "ItemName"].forEach(function (id) {
+      var l = page.FindChildTraverse(id);
+      if (l && l.paneltype === "Label") add(l.text);
+    });
+    return out;
+  };
+  DSLGemPickOf = function (names) {
+    for (var i = 0; i < names.length; i++) {
+      var k = names[i].toLowerCase();
+      if (DSLGems.session.hasOwnProperty(k)) return DSLGems.session[k];
+    }
+    for (var j = 0; j < names.length; j++) {
+      var p = DSLGems.picks[names[j].toLowerCase()];
+      if (p) return p;
+    }
+    return "";
+  };
+  DSLEthPickOf = function (names) {
+    for (var i = 0; i < names.length; i++) {
+      var k = names[i].toLowerCase();
+      if (DSLEth.session.hasOwnProperty(k)) return DSLEth.session[k];
+    }
+    for (var j = 0; j < names.length; j++) {
+      var p = DSLEth.picks[names[j].toLowerCase()];
+      if (p) return p;
+    }
+    return [0, ""];
+  };
+  DSLEthInfo = function (id) {
+    if (!id) return null;
+    for (var i = 0; i < DSLEth.gems.length; i++) if (DSLEth.gems[i][0] === id) return DSLEth.gems[i];
+    return null;
+  };
+  DSLKinHeroNpc = function (page) {
+    var hi = page.FindChildTraverse("HeroIcon");
+    var npc = hi ? String(hi.heroname || hi.heroName || hi.GetAttributeString("heroname", "") || "").toLowerCase() : "";
+    if (npc && npc.indexOf("npc_dota_hero_") !== 0) npc = "npc_dota_hero_" + npc;
+    return npc;
+  };
+  DSLKinPicksOf = function (npc) {
+    if (!npc) return [];
+    if (DSLKin.session.hasOwnProperty(npc)) return DSLKin.session[npc];
+    return DSLKin.picks[npc] || [];
+  };
+  DSLGemIsPrismatic = function (gem) {
+    var types = gem.FindChildrenWithClassTraverse("GemType");
+    var lab = types.length && types[0].GetChildCount() ? types[0].GetChild(0) : null;
+    var text = lab && lab.text ? lab.text.toLowerCase() : "";
+    if (!text) return false;
+    var want = ($.Localize("#DOTA_WearableType_Prismatic_Gem") || "").toLowerCase();
+    return (want && want.charAt(0) !== "#" && text.indexOf(want) >= 0) || text.indexOf("prismatic") >= 0 || text.indexOf("призмат") >= 0;
+  };
+  DSLGemNameLabel = function (gem) {
+    var names = gem.FindChildrenWithClassTraverse("GemName");
+    if (!names.length) return null;
+    for (var c = names[0].GetChildCount() - 1; c >= 0; c--) {
+      var l = names[0].GetChild(c);
+      if (l.paneltype === "Label" && l.id !== "GemCount") return l;
+    }
+    return null;
+  };
+  function DSLIconBox(parent) {
+    var box = $.CreatePanel("Panel", parent, "");
+    box.style.width = "89px";
+    box.style.height = "96px";
+    box.style.margin = "6px";
+    box.style.border = "2px solid black";
+    box.style.backgroundColor = "black";
+    box.style.boxShadow = "fill #000000aa 1px 0px 2px 2px";
+    box.style.verticalAlign = "middle";
+    return box;
+  }
+  function DSLGemIcon(parent, hex) {
+    var box = DSLIconBox(parent);
+    var setting = $.CreatePanel("Image", box, "");
+    setting.SetImage("s2r://panorama/images/econ/sockets/gem_color_png.vtex");
+    var stone = $.CreatePanel("Image", box, "");
+    stone.SetImage("s2r://panorama/images/econ/sockets/gem_color_mask_png.vtex");
+    [setting, stone].forEach(function (img) {
+      img.style.width = "100%";
+      img.style.height = "100%";
+      img.SetScaling("stretch-to-fit-preserve-aspect");
+    });
+    if (hex) stone.style.washColor = "#" + hex;
+    else stone.style.saturation = "0";
+    return box;
+  }
+  function DSLSocketIcon(parent, imagePath, hex) {
+    var box = DSLIconBox(parent);
+    var img = $.CreatePanel("Image", box, "");
+    if (imagePath) {
+      img.SetImage(imagePath);
+      img.style.width = "100%";
+      img.style.height = "100%";
+      img.SetScaling("stretch-to-fit-preserve-aspect");
+      if (hex) {
+        var bar = $.CreatePanel("Panel", box, "");
+        bar.style.width = "100%";
+        bar.style.height = "4px";
+        bar.style.verticalAlign = "bottom";
+        bar.style.backgroundColor = "#" + hex;
+      }
+    } else {
+      img.SetImage("s2r://panorama/images/control_icons/socket_empty_png.vtex");
+      img.style.width = "52px";
+      img.style.height = "52px";
+      img.style.horizontalAlign = "center";
+      img.style.verticalAlign = "center";
+      img.style.washColor = "#8a94a0";
+      img.SetScaling("stretch-to-fit-preserve-aspect");
+    }
+    return box;
+  }
+  function DSLPopupButton(parent, text, green, small) {
+    var b = $.CreatePanel("Button", parent, "");
+    var idle = green ? "gradient( linear, 0% 0%, 0% 100%, from( #03380a ), to( #3d9b3d ) )"
+                     : "gradient( linear, 0% 0%, 0% 100%, from( #222222 ), to( #4B555D ) )";
+    var hover = green ? "gradient( linear, 0% 0%, 0% 100%, from( #085c13 ), to( #49a349 ) )"
+                      : "gradient( linear, 0% 0%, 0% 100%, from( #58636e ), to( #53626e ) )";
+    b.style.backgroundColor = idle;
+    b.style.backgroundImage = "url('s2r://panorama/images/backgrounds/background_play_button_2x_png.vtex')";
+    b.style.backgroundSize = "cover";
+    b.style.border = green ? "1px solid #91EA4B40" : "1px solid #83838390";
+    if (small) {
+      b.style.minWidth = "0px";
+      b.style.padding = "4px 10px 2px 10px";
+      b.style.margin = "0px";
+    } else {
+      b.style.minWidth = "192px";
+      b.style.padding = "10px 30px 10px 30px";
+      b.style.margin = "8px";
+    }
+    b.SetPanelEvent("onmouseover", function () { b.style.backgroundColor = hover; });
+    b.SetPanelEvent("onmouseout", function () { b.style.backgroundColor = idle; });
+    var l = $.CreatePanel("Label", b, "");
+    l.text = text;
+    l.style.color = "white";
+    l.style.fontSize = small ? "18px" : "20px";
+    l.style.horizontalAlign = "center";
+    l.style.textAlign = "center";
+    l.style.verticalAlign = "middle";
+    l.style.textTransform = "uppercase";
+    l.style.textOverflow = "shrink";
+    l.style.textShadow = "0px 0px 5px 3.0 #000000";
+    l.style.fontWeight = "semi-bold";
+    l.style.letterSpacing = "1px";
+    return b;
+  }
+  function DSLOpenGemPopup(root, headerIcon, showNote) {
+    var old = root.FindChildTraverse("DSLGemPopup");
+    if (old) old.DeleteAsync(0);
+    var pop = $.CreatePanel("Panel", root, "DSLGemPopup");
+    pop.hittest = true;
+    pop.style.zIndex = "1000";
+    pop.style.width = "100%";
+    pop.style.height = "100%";
+    pop.style.backgroundColor = "#000000b0";
+    pop.SetPanelEvent("onactivate", function () {});
+    var close = function () { pop.DeleteAsync(0); };
+    var box = $.CreatePanel("Panel", pop, "DSLGemPopupBox");
+    box.hittest = true;
+    box.SetPanelEvent("onactivate", function () {});
+    box.style.backgroundColor = "gradient( linear, 0% 0%, 0% 100%, from( #272d2eee ), to( #131617ee ) )";
+    box.style.border = "1px solid #5e6869";
+    box.style.padding = "32px 64px 32px 64px";
+    box.style.minWidth = "450px";
+    box.style.verticalAlign = "middle";
+    box.style.horizontalAlign = "center";
+    box.style.boxShadow = "black 0px 0px 8px 0px";
+    box.style.flowChildren = "down";
+    var title = $.CreatePanel("Label", box, "");
+    title.text = $.Localize("#DOTA_SelectGem_Title");
+    title.style.fontSize = "30px";
+    title.style.fontWeight = "thin";
+    title.style.color = "#afb4b4";
+    title.style.marginBottom = "15px";
+    title.style.horizontalAlign = "center";
+    if (headerIcon) {
+      var header = $.CreatePanel("Image", box, "HeaderItemImage");
+      header.SetImage(headerIcon);
+      header.SetScaling("stretch-to-fit-preserve-aspect");
+      header.style.horizontalAlign = "center";
+      header.style.height = "100px";
+      header.style.width = "150px";
+      header.style.marginBottom = "10px";
+    }
+    if (showNote) {
+      var desc = $.CreatePanel("Label", box, "Description");
+      desc.text = DSLTxt.gemNote || "";
+      desc.style.horizontalAlign = "center";
+      desc.style.fontSize = "20px";
+      desc.style.color = "#afb4b4";
+    }
+    var list = $.CreatePanel("Panel", box, "Choices");
+    list.style.backgroundColor = "black";
+    list.style.flowChildren = "right-wrap";
+    list.style.width = "771px";
+    list.style.overflow = "squish scroll";
+    list.style.maxHeight = "450px";
+    list.style.marginTop = "12px";
+    list.style.borderLeft = "8px solid black";
+    list.style.borderTop = "8px solid black";
+    list.style.borderBottom = "8px solid black";
+    var row = $.CreatePanel("Panel", box, "");
+    row.style.flowChildren = "right";
+    row.style.horizontalAlign = "center";
+    row.style.marginTop = "25px";
+    row.style.marginBottom = "20px";
+    var cancel = DSLPopupButton(row, $.Localize("#DOTA_Cancel"), false, false);
+    cancel.SetPanelEvent("onactivate", close);
+    return { list: list, close: close };
+  }
+  function DSLAddGemChoice(list, iconFn, label, subHtml, borderCol, onSelect) {
+    var ch = $.CreatePanel("Panel", list, "");
+    ch.style.flowChildren = "right";
+    ch.style.width = "370px";
+    ch.style.marginRight = "8px";
+    ch.style.marginBottom = "8px";
+    ch.style.border = borderCol;
+    iconFn(ch);
+    var details = $.CreatePanel("Panel", ch, "");
+    details.style.flowChildren = "down";
+    details.style.verticalAlign = "middle";
+    details.style.marginLeft = "2px";
+    details.style.height = "100%";
+    details.style.width = "fill-parent-flow(1.0)";
+    var labels = $.CreatePanel("Panel", details, "");
+    labels.style.marginTop = "10px";
+    labels.style.marginRight = "8px";
+    labels.style.height = "fill-parent-flow(1.0)";
+    labels.style.flowChildren = "down";
+    var nm = $.CreatePanel("Label", labels, "");
+    nm.text = label;
+    nm.style.fontSize = "20px";
+    nm.style.color = "white";
+    nm.style.maxHeight = "26px";
+    nm.style.textOverflow = "shrink";
+    if (subHtml !== null) {
+      var ty = $.CreatePanel("Label", labels, "");
+      ty.html = true;
+      ty.text = subHtml;
+    }
+    var buttons = $.CreatePanel("Panel", details, "");
+    buttons.style.flowChildren = "right";
+    buttons.style.margin = "0px 8px 8px 0px";
+    buttons.style.width = "100%";
+    var space = $.CreatePanel("Panel", buttons, "");
+    space.style.width = "fill-parent-flow(1.0)";
+    var sel = DSLPopupButton(buttons, $.Localize("#DOTA_SelectGem_Action"), true, true);
+    sel.SetPanelEvent("onactivate", onSelect);
+  }
+  DSLGemMenu = function (root, names) {
+    var icon = "";
+    for (var k = 0; k < names.length && !icon; k++) icon = DSLGems.icons[names[k].toLowerCase()] || "";
+    var dlg = DSLOpenGemPopup(root, icon, true);
+    var cur = DSLGemPickOf(names);
+    var colors = DSLGems.colors.slice().sort(function (a, b) { return DSLGemName(a[0]) < DSLGemName(b[0]) ? -1 : 1; });
+    var nameOf = $.Localize("#Econ_Socket_Color_Name");
+    var add = function (key, hex, title) {
+      DSLAddGemChoice(
+        dlg.list,
+        function (p) { DSLGemIcon(p, hex); },
+        title,
+        key ? ", <font color='#8847ff'>Mythical</font>" : "",
+        key === cur ? "1px solid #ffffff40" : "1px solid #ffffff06",
+        function () {
+          $.Msg("DSL_PICK 0|@gem\t" + (key || "-") + "\t" + names.join("\t"));
+          $.Msg("DSL_LOG gem " + (key || "-") + " for " + names.join(" / "));
+          for (var n = 0; n < names.length; n++) DSLGems.session[names[n].toLowerCase()] = key;
+          dlg.close();
+        }
+      );
+    };
+    add("", "", DSLTxt.gemOwn || "-");
+    for (var i = 0; i < colors.length; i++) {
+      var cn = DSLGemName(colors[i][0]);
+      add(colors[i][0], colors[i][1], nameOf && nameOf.charAt(0) !== "#" ? nameOf.replace("%s1", cn) : cn);
+    }
+  };
+  DSLEthMenu = function (root, names) {
+    var dlg = DSLOpenGemPopup(root, "", true);
+    var cur = DSLEthPickOf(names);
+    var curId = cur[0] || 0;
+    var curCol = cur[1] || "";
+    var add = function (id, label, hex, colorable) {
+      DSLAddGemChoice(
+        dlg.list,
+        function (p) { DSLSocketIcon(p, id ? "s2r://panorama/images/econ/sockets/gem_effect_png.vtex" : "", hex); },
+        label,
+        id ? ", <font color='#8650ac'>Unusual</font>" : "",
+        id === curId ? "1px solid #88d4ff88" : "1px solid #ffffff06",
+        function () {
+          $.Msg("DSL_PICK 0|@eth\t" + (id ? String(id) : "-") + "\t" + names.join("\t"));
+          $.Msg("DSL_LOG eth " + (id ? String(id) : "-") + " for " + names.join(" / "));
+          var next = id ? [id, colorable ? curCol : ""] : [0, ""];
+          for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = next;
+          if (typeof DSLClearGlows === "function") DSLClearGlows();
+          dlg.close();
+        }
+      );
+    };
+    add(0, DSLTxt.ethNone || "-", "", 0);
+    for (var i = 0; i < DSLEth.gems.length; i++) {
+      var g = DSLEth.gems[i];
+      add(g[0], g[1], g[2], g[3]);
+    }
+  };
+  DSLEthColorMenu = function (root, names) {
+    var dlg = DSLOpenGemPopup(root, "", false);
+    var cur = DSLEthPickOf(names);
+    var curId = cur[0] || 0;
+    var curCol = cur[1] || "";
+    var colors = DSLGems.colors.slice().sort(function (a, b) { return DSLGemName(a[0]) < DSLGemName(b[0]) ? -1 : 1; });
+    var add = function (key, hex, label) {
+      DSLAddGemChoice(
+        dlg.list,
+        function (p) { DSLGemIcon(p, hex); },
+        label,
+        null,
+        key === curCol ? "1px solid #ffffff40" : "1px solid #ffffff06",
+        function () {
+          $.Msg("DSL_PICK 0|@ethcol\t" + (key || "-") + "\t" + names.join("\t"));
+          for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = [curId, key];
+          if (typeof DSLClearGlows === "function") DSLClearGlows();
+          dlg.close();
+        }
+      );
+    };
+    add("", "", DSLTxt.ethColorDefault || "Default");
+    for (var i = 0; i < colors.length; i++) add(colors[i][0], colors[i][1], DSLGemName(colors[i][0]));
+  };
+  DSLKinMenu = function (root, npc, names, replaceId) {
+    var dlg = DSLOpenGemPopup(root, "", true);
+    var curList = DSLKinPicksOf(npc).slice();
+    var gems = DSLKin.gems[npc] || [];
+    var add = function (id, label) {
+      var isActive = id > 0 && curList.indexOf(id) >= 0;
+      DSLAddGemChoice(
+        dlg.list,
+        function (p) { DSLSocketIcon(p, id > 0 ? "s2r://panorama/images/econ/sockets/gem_animation_png.vtex" : "", ""); },
+        label,
+        id > 0 ? ", <font color='#4b69ff'>Rare</font>" : "",
+        (id > 0 && id === replaceId) || isActive ? "1px solid #88d4ff88" : "1px solid #ffffff06",
+        function () {
+          var next = curList.slice();
+          var op = "";
+          if (id === 0) {
+            op = "-" + replaceId;
+            next = next.filter(function (x) { return x !== replaceId; });
+          } else if (replaceId > 0) {
+            op = replaceId + ":" + id;
+            next = next.filter(function (x) { return x !== replaceId && x !== id; });
+            next.push(id);
+          } else {
+            op = "+" + id;
+            if (next.indexOf(id) < 0) next.push(id);
+          }
+          $.Msg("DSL_PICK 0|@kin\t" + op + "\t" + npc + "\t" + names.join("\t"));
+          $.Msg("DSL_LOG kin " + op + " (" + npc + ") for " + names.join(" / "));
+          DSLKin.session[npc] = next;
+          dlg.close();
+        }
+      );
+    };
+    if (replaceId > 0) add(0, DSLTxt.kinNone || "Remove gem");
+    for (var i = 0; i < gems.length; i++) {
+      if (replaceId === 0 && curList.indexOf(gems[i][0]) >= 0) continue;
+      add(gems[i][0], gems[i][1]);
+    }
+  };
+  function DSLWireSocketControls(gem, labelText) {
+    var controls = gem.FindChildrenWithClassTraverse("GemControls")[0];
+    if (!controls || !controls.IsValid()) return null;
+    ["ResetGem", "ExtractGemShort", "ExtractGem", "AddGem", "ReplaceGem"].forEach(function (id) {
+      var b = controls.FindChildTraverse(id);
+      if (b && b.visible) b.visible = false;
+    });
+    var unavail = controls.FindChildrenWithClassTraverse("UnavailableButton");
+    for (var u = 0; u < unavail.length; u++) if (unavail[u].visible) unavail[u].visible = false;
+    var ours = controls.FindChildTraverse("DSLGemButton");
+    if (!ours) {
+      ours = $.CreatePanel("Button", controls, "DSLGemButton");
+      ["ButtonBevel", "ButtonPrimary", "Blue", "ModCharge"].forEach(function (c) { ours.AddClass(c); });
+      var l = $.CreatePanel("Label", ours, "DSLGemButtonLabel");
+      l.style.horizontalAlign = "center";
+    }
+    var lbl = ours.FindChildTraverse("DSLGemButtonLabel");
+    if (lbl && lbl.text !== labelText) lbl.text = labelText;
+    if (!ours.visible) ours.visible = true;
+    for (var en = ours; en && en !== gem.GetParent(); en = en.GetParent()) if (!en.enabled) en.enabled = true;
+    return controls;
+  }
+  // Bind native DOTAOwnedItemDetailsPage GemContainer rows to our gem pickers.
+  DSLGemTick = function (root, scope) {
+    var gems = (scope || root).FindChildrenWithClassTraverse("GemContainer");
+    if (!gems.length) return;
+    var addText = DSLLoc("#DOTA_econ_item_details_add_gem", DSLTxt.addGem || "ADD GEM");
+    var repText = DSLLoc("#DOTA_econ_item_details_replace_gem", DSLTxt.replaceGem || "REPLACE GEM");
+    var kinIdxByPage = {};
+    for (var i = 0; i < gems.length; i++) {
+      var gem = gems[i];
+      if (!gem || !gem.IsValid() || !gem.visible) continue;
+      var page = gem;
+      for (var up = 0; page && up < 14 && page.id !== "Body" && page.id !== "ItemEditBackground" && !page.BHasClass("SubpageRoot"); up++) {
+        page = page.GetParent();
+      }
+      if (!page || !page.IsValid()) continue;
+      var names = DSLPageItemNames(page);
+      if (!names.length) continue;
+      var isRare = gem.BHasClass("RareGemSocket");
+      var isEmpty = gem.BHasClass("EmptySocket");
+      var key = names.join("\t");
+
+      if (isRare && DSLGemIsPrismatic(gem)) {
+        if (!DSLGems.colors.length) continue;
+        var sig = "prism|" + (isEmpty ? "0" : "1") + "|" + key;
+        var controls = DSLWireSocketControls(gem, isEmpty ? addText : repText);
+        var btn = controls ? controls.FindChildTraverse("DSLGemButton") : null;
+        if (btn && btn.GetAttributeString("dsl_sock_sig", "") !== sig) {
+          btn.SetAttributeString("dsl_sock_sig", sig);
+          (function (n) { btn.SetPanelEvent("onactivate", function () { DSLGemMenu(root, n); }); })(names.slice());
+        }
+        continue;
+      }
+
+      if (isRare) {
+        if (!DSLEth.gems.length) continue;
+        var epick = DSLEthPickOf(names);
+        var einfo = DSLEthInfo(epick[0]);
+        var esig = "eth|" + (isEmpty ? "0" : "1") + "|" + epick[0] + "|" + epick[1] + "|" + key;
+        var eControls = DSLWireSocketControls(gem, isEmpty ? addText : repText);
+        var ebtn = eControls ? eControls.FindChildTraverse("DSLGemButton") : null;
+        if (ebtn && ebtn.GetAttributeString("dsl_sock_sig", "") !== esig) {
+          ebtn.SetAttributeString("dsl_sock_sig", esig);
+          (function (n) { ebtn.SetPanelEvent("onactivate", function () { DSLEthMenu(root, n); }); })(names.slice());
+        }
+        if (eControls) {
+          var showCol = !!(!isEmpty && einfo && einfo[3] && DSLGems.colors.length);
+          var cbtn = eControls.FindChildTraverse("DSLEthColorBtn");
+          if (showCol && !cbtn) {
+            cbtn = $.CreatePanel("Button", eControls, "DSLEthColorBtn");
+            ["ButtonPrimary", "DarkGrey"].forEach(function (c) { cbtn.AddClass(c); });
+            cbtn.style.verticalAlign = "center";
+            cbtn.style.margin = "0px 8px 0px 0px";
+            cbtn.style.minWidth = "0px";
+            cbtn.style.width = "fit-children";
+            cbtn.style.padding = "6px 10px";
+            cbtn.style.flowChildren = "right";
+            var cdot = $.CreatePanel("Panel", cbtn, "DSLEthColorDot");
+            cdot.style.width = "14px";
+            cdot.style.height = "14px";
+            cdot.style.verticalAlign = "center";
+            cdot.style.marginRight = "6px";
+            cdot.style.borderRadius = "2px";
+            cdot.style.border = "1px solid #ffffff44";
+            var cl = $.CreatePanel("Label", cbtn, "");
+            cl.text = DSLTxt.ethColor || "COLOR";
+            cl.style.verticalAlign = "center";
+            if (ebtn) eControls.MoveChildBefore(cbtn, ebtn);
+          }
+          if (cbtn) {
+            if (cbtn.visible !== showCol) cbtn.visible = showCol;
+            if (showCol) {
+              if (cbtn.GetAttributeString("dsl_eth_item", "") !== key) {
+                cbtn.SetAttributeString("dsl_eth_item", key);
+                (function (n) { cbtn.SetPanelEvent("onactivate", function () { DSLEthColorMenu(root, n); }); })(names.slice());
+              }
+              var hex = einfo[2] || "88d4ff";
+              if (epick[1]) {
+                for (var c = 0; c < DSLGems.colors.length; c++) {
+                  if (DSLGems.colors[c][0].toLowerCase() === epick[1].toLowerCase()) { hex = DSLGems.colors[c][1]; break; }
+                }
+              }
+              var dot = cbtn.FindChildTraverse("DSLEthColorDot");
+              if (dot && dot.GetAttributeString("dsl_hex", "") !== hex) {
+                dot.SetAttributeString("dsl_hex", hex);
+                dot.style.backgroundColor = "#" + hex;
+              }
+            }
+          }
+        }
+        if (!isEmpty && einfo) {
+          var enl = DSLGemNameLabel(gem);
+          if (enl && (!enl.text || enl.text.charAt(0) === "#") && enl.text !== einfo[1]) enl.text = einfo[1];
+        }
+        continue;
+      }
+
+      var npc = DSLKinHeroNpc(page);
+      var heroKins = npc ? (DSLKin.gems[npc] || []) : [];
+      if (!heroKins.length) continue;
+      var kinId = 0;
+      if (!isEmpty) {
+        var nl = DSLGemNameLabel(gem);
+        var labelLow = nl && nl.text ? nl.text.trim().toLowerCase() : "";
+        for (var kg = 0; kg < heroKins.length; kg++) {
+          if (heroKins[kg][1].toLowerCase() === labelLow) { kinId = heroKins[kg][0]; break; }
+        }
+        var pkey = page.id + "|" + key;
+        var kIdx = kinIdxByPage[pkey] || 0;
+        kinIdxByPage[pkey] = kIdx + 1;
+        if (!kinId) {
+          var activeKins = DSLKinPicksOf(npc);
+          if (kIdx < activeKins.length) kinId = activeKins[kIdx];
+        }
+      }
+      var ksig = "kin|" + npc + "|" + kinId + "|" + (isEmpty ? "0" : "1") + "|" + key;
+      var kControls = DSLWireSocketControls(gem, isEmpty ? addText : repText);
+      var kbtn = kControls ? kControls.FindChildTraverse("DSLGemButton") : null;
+      if (kbtn && kbtn.GetAttributeString("dsl_sock_sig", "") !== ksig) {
+        kbtn.SetAttributeString("dsl_sock_sig", ksig);
+        (function (hnpc, n, rid) {
+          kbtn.SetPanelEvent("onactivate", function () { DSLKinMenu(root, hnpc, n, rid); });
+        })(npc, names.slice(), kinId);
+      }
+    }
+  };
+  DSLHeroName = function (ent, player) {
+    var n = tryGet(function () { return Entities.GetUnitName(ent) || ""; }, "");
+    if (!n && player >= 0 && Players.GetPlayerSelectedHero) {
+      n = tryGet(function () { return Players.GetPlayerSelectedHero(player) || ""; }, "");
+    }
+    if (!n) {
+      n = tryGet(function () { return Entities.GetClassname(ent) || ""; }, "");
+    }
+    return n.indexOf("npc_dota_hero_") === 0 ? n : "";
+  };
+  function tick() {
+    var nextDelay = 0.5;
+    try {
+      if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
+      root.SetAttributeString("dsl_hb", "" + Date.now());
+      var inMenu = tryGet(function () { return typeof Game !== "undefined" && Game.GetState() === 0; }, false);
+      if (inMenu !== lastMenu) { lastMenu = inMenu; $.Msg("DSL_MENU " + (inMenu ? 1 : 0)); }
+      var preGame = false;
+      if (!inMenu) {
+        preGame = tryGet(function () { return Game.GameStateIsBefore(DOTA_GameState.DOTA_GAMERULES_STATE_PRE_GAME); }, true);
+        if (preGame !== lastPreGame) { lastPreGame = preGame; $.Msg("DSL_PREGAME " + (preGame ? 1 : 0)); }
+      } else {
+        lastPreGame = null;
+      }
+      var inActiveMatch = !inMenu && !preGame;
+      var dashHidden = inActiveMatch && loopKind === "dash" && (!root.visible || root.BHasClass("Hidden"));
+      if (!inMenu) {
+        var heroWhy = "";
+        try {
+          var me2 = Players.GetLocalPlayer();
+          var hero = Players.GetPlayerHeroEntityIndex(me2);
+          heroWhy = "player " + me2 + ", hero " + hero;
+          if (!(hero > 0) && Players.GetLocalPlayerPortraitUnit) {
+            var pu = Players.GetLocalPlayerPortraitUnit();
+            heroWhy += ", portrait " + pu;
+            if (pu > 0 && Entities.IsRealHero(pu) && Entities.GetPlayerOwnerID(pu) === me2) hero = pu;
+          }
+          if (!(hero > 0)) {
+            var hs = Entities.GetAllHeroEntities() || [];
+            heroWhy += ", heroes " + hs.length;
+            for (var hi = 0; hi < hs.length && !(hero > 0); hi++)
+              if (Entities.IsRealHero(hs[hi]) && Entities.GetPlayerOwnerID(hs[hi]) === me2) hero = hs[hi];
+          }
+          var heroKey = hero > 0 ? hero + "|" + DSLHeroName(hero, me2) : "";
+          if (heroKey && heroKey !== lastHero) { lastHero = heroKey; $.Msg("DSL_HERO " + heroKey); }
+        } catch (err) { heroWhy += " error " + err; }
+        if (!lastHero && heroWhy !== lastHeroWhy) { lastHeroWhy = heroWhy; $.Msg("DSL_LOG no hero yet (" + loopKind + "): " + heroWhy); }
+      }
+      if (inMenu) {
+        try {
+          var hpp = root.FindChildrenWithClassTraverse("DashboardPage");
+          for (var pi2 = 0; pi2 < hpp.length; pi2++) {
+            var hpg = hpp[pi2];
+            if (hpg.paneltype !== "DOTAHeroPageNewV2" || !hpg.visible) continue;
+            (function (page) {
+              var nameOf = function () {
+                var hn = page.FindChildTraverse("HeroName");
+                var lab = hn ? hn.FindChildrenWithClassTraverse("TitleExtraLarge")[0] : null;
+                return lab ? lab.text : "";
+              };
+              DSLPersonaSwitch(page.FindChildTraverse("PersonaSelector"), nameOf);
+              DSLPersonaSwitch(page.FindChildTraverse("PersonaSelector2"), nameOf);
+            })(hpg);
+          }
+        } catch (err) { $.Msg("DSL_LOG persona error " + err); }
+        try { DSLGemTick(root); } catch (err) { $.Msg("DSL_LOG gem error " + err); }
+      } else if (loopKind === "hud" && preGame) {
+        try {
+          var strat = root.FindChildTraverse("StrategyScreen");
+          if (strat) DSLPersonaSwitch(strat.FindChildTraverse("PersonaSelector"), function () {
+            var sn = strat.FindChildTraverse("SelectedHeroName");
+            return sn ? sn.text : "";
+          });
+        } catch (err) { $.Msg("DSL_LOG strategy persona error " + err); }
+      }
+      if (!inActiveMatch || loopKind === "hud") $.Msg("DSL_GTICK " + loopKind);
+      if (loopKind === "dash" && inMenu) DSLGlowTick(); else DSLForgetGlows();
+      if (dashHidden) nextDelay = 2.0;
+    } catch (e) {
+      $.Msg("DSL_LOG error " + e);
+    }
+    $.Schedule(nextDelay, tick);
+  }
+  function fastTick() {
+    if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
+    var inActiveMatch = lastMenu === false && lastPreGame === false;
+    if (inActiveMatch && loopKind === "dash" && (!root.visible || root.BHasClass("Hidden"))) {
+      $.Schedule(0.5, fastTick);
+      return;
+    }
+    if (lastMenu !== null) {
+      $.Msg("DSL_TICK " + loopKind + "|" + (DSLTextInputActive(root) ? "1" : "0"));
+    }
+    if (lastMenu === false) {
+      var pickedHero = tryGet(function () {
+        return Players.GetPlayerSelectedHero ? Players.GetPlayerSelectedHero(Players.GetLocalPlayer()) : "";
+      }, "");
+      if (pickedHero && pickedHero !== lastPicked && pickedHero.indexOf("npc_dota_hero_") === 0) {
+        lastPicked = pickedHero;
+        $.Msg("DSL_PICKED " + pickedHero);
+      }
+    } else if (lastMenu) {
+      lastPicked = "";
+    }
+    $.Schedule(inActiveMatch && loopKind === "hud" ? 0.15 : 0.05, fastTick);
+  }
+  fastTick();
+  var cachedPopupMgr = null, cachedDashPages = null;
+  function detailsWatchTick() {
+    var delay = 0.1;
+    try {
+      if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
+      if (loopKind !== "dash" || !lastMenu) {
+        delay = 0.3;
+      } else {
+        if (!cachedPopupMgr || !cachedPopupMgr.IsValid()) cachedPopupMgr = root.FindChildTraverse("PopupManager");
+        if (!cachedDashPages || !cachedDashPages.IsValid()) cachedDashPages = root.FindChildTraverse("DashboardPages");
+        var checkHost = function (host) {
+          if (!host || !host.IsValid()) return;
+          for (var i = 0; i < host.GetChildCount(); i++) {
+            var ch = host.GetChild(i);
+            if (!ch || !ch.IsValid() || !ch.visible) continue;
+            if (ch.paneltype === "PopupItemDetails" || ch.paneltype === "DOTAOwnedItemDetailsPage") {
+              DSLGemTick(root, ch);
+            }
+          }
+        };
+        checkHost(cachedPopupMgr);
+        checkHost(cachedDashPages);
+      }
+    } catch (e) {}
+    $.Schedule(delay, detailsWatchTick);
+  }
+  detailsWatchTick();
+  // --- Menu item glows ---
+  var glowList = [], glowFx = {};
+  var itemHosts = {}, entityGems = {}, quickHeroes = {};
+  function scheduleMenuGlows() {
+    if (lastMenu && loopKind === "dash" && glowList.length) {
+      $.Schedule(0, function () { if (lastMenu) DSLGlowTick(); });
+    }
+  }
+  DSLSetItemHosts = function (m) {
+    itemHosts = m || {};
+    scheduleMenuGlows();
+  };
+  DSLSetEntityGems = function (m) {
+    entityGems = m || {};
+    scheduleMenuGlows();
+  };
+  DSLSetQuickHeroes = function (heroes) {
+    var had = Object.keys(quickHeroes).length > 0;
+    quickHeroes = heroes || {};
+    if (had && lastMenu && loopKind === "dash") {
+      $.Schedule(0, function () {
+        if (!lastMenu) return;
+        DSLGlowTick();
+        $.Schedule(0.05, function () { if (lastMenu) DSLGlowTick(); });
+      });
+    }
+  };
+  function hostListed(handle) {
+    for (var m in itemHosts) {
+      var l = itemHosts[m];
+      for (var i = 0; i < l.length; i++) if (l[i][1] === handle) return true;
+    }
+    return false;
+  }
+  function hostOf(gl, ent) {
+    var l = gl.item ? itemHosts[gl.item] : null;
+    for (var i = 0; l && i < l.length; i++) {
+      if ((l[i][0] === ent || l[i][2] === ent || l[i][3] === ent) && Entities.IsValidEntity(l[i][0])) return l[i];
+    }
+    return null;
+  }
+  function dropGlow(k) {
+    var g = glowFx[k];
+    var alive = g && (g.handle >= 0 ? hostListed(g.handle) && Entities.IsValidEntity(g.ent) : Entities.IsValidEntity(g.ent));
+    if (alive) {
+      tryGet(function () { Particles.DestroyParticleEffect(g.p, false); Particles.ReleaseParticleIndex(g.p); });
+    }
+    delete glowFx[k];
+  }
+  DSLClearGlows = function () {
+    for (var k in glowFx) dropGlow(k);
+    glowFx = {};
+  };
+  DSLForgetGlows = function () { glowFx = {}; };
+  var glowHostLogged = {}, pendingGlows = null;
+  DSLSetGlows = function (list) {
+    pendingGlows = list || [];
+    if (lastMenu && loopKind === "dash") {
+      $.Schedule(0, function () {
+        if (!lastMenu) return;
+        DSLGlowTick();
+        $.Schedule(0.03, function () { if (lastMenu) DSLGlowTick(); });
+      });
+    }
+  };
+  DSLGlowTick = function () {
+    if (typeof Particles === "undefined") return;
+    if (pendingGlows) {
+      DSLClearGlows();
+      glowList = pendingGlows;
+      pendingGlows = null;
+      glowHostLogged = {};
+      $.Msg("DSL_LOG glows: " + glowList.length);
+      return;
+    }
+    var alive = {};
+    if (glowList.length) {
+      var wanted = {};
+      for (var g0 = 0; g0 < glowList.length; g0++) {
+        if (quickHeroes[glowList[g0].npc] || glowList[g0].place === 2) continue;
+        if (typeof DSLDressed !== "undefined" && DSLDressed[glowList[g0].npc] && glowList[g0].place !== 3) continue;
+        wanted[glowList[g0].npc] = true;
+      }
+      var targets = [];
+      var ents = Entities.GetAllEntities();
+      for (var i = 0; i < ents.length; i++) {
+        if (!Entities.IsValidEntity(ents[i])) continue;
+        var nm = tryGet(function () { return Entities.GetUnitName(ents[i]); }, "");
+        if (nm && wanted[nm]) targets.push([ents[i], nm]);
+      }
+      for (var t = 0; t < targets.length; t++) {
+        var ent = targets[t][0], name = targets[t][1];
+        for (var g = 0; g < glowList.length; g++) {
+          var gl = glowList[g];
+          if (quickHeroes[gl.npc] || gl.npc !== name || gl.place === 2) continue;
+          if (typeof DSLDressed !== "undefined" && DSLDressed[gl.npc] && gl.place !== 3) continue;
+          var host = hostOf(gl, ent);
+          if (!host && gl.place === 3 && gl.item) continue;
+          if (!host && gl.place !== 3 && gl.item && itemHosts[gl.item] && itemHosts[gl.item].length) continue;
+          var on = host ? host[0] : ent;
+          var fxs = host ? [gl.fx] : (gl.parts || [gl.fx]);
+          var gc = entityGems[ent] || (host ? entityGems[host[0]] : null);
+          var gemKey = gc ? (gc[0] + "," + gc[1] + "," + gc[2]) : "";
+          var slotTag = gl.place === 3 ? ("|g" + g) : "";
+          for (var f = 0; f < fxs.length; f++) {
+            var key = (host ? "h" + host[1] + (host[4] ? "c" : "") : ent) + "|" + fxs[f] + slotTag;
+            alive[key] = true;
+            if (key in glowFx) {
+              if (glowFx[key].gem === gemKey) continue;
+              dropGlow(key);
+            }
+            var initAttach = ParticleAttachment_t.PATTACH_CUSTOMORIGIN;
+            var cp0Native = false;
+            if (gl.place === 3 && gl.cps.length) {
+              var c0 = gl.cps[0];
+              var c0Att = "" + c0[2];
+              var c0OnSelf = c0Att.charAt(0) !== "^";
+              var c0Clean = c0OnSelf ? c0Att : c0Att.substring(1);
+              if (c0[0] === 0 && c0OnSelf && !c0Clean &&
+                  (c0[1] === "PATTACH_ABSORIGIN_FOLLOW" || c0[1] === "PATTACH_RENDERORIGIN_FOLLOW" || c0[1] === "PATTACH_ROOTBONE_FOLLOW") &&
+                  ParticleAttachment_t[c0[1]] !== undefined) {
+                initAttach = ParticleAttachment_t[c0[1]];
+                cp0Native = true;
+              }
+            }
+            var p = Particles.CreateParticle(fxs[f], initAttach, on);
+            var hasExplicitColor = false;
+            for (var c = 0; c < gl.cps.length; c++) {
+              var cp = gl.cps[c];
+              if (cp[0] === 15) hasExplicitColor = true;
+              if (cp0Native && c === 0) continue;
+              if (cp[1] === "PATTACH_WORLDORIGIN") {
+                var v = ("" + cp[2]).split(",").map(parseFloat);
+                if (v.length !== 3 || isNaN(v[0]) || isNaN(v[1]) || isNaN(v[2])) v = [0, 0, 0];
+                Particles.SetParticleControl(p, cp[0], v);
+                continue;
+              }
+              var kind = ParticleAttachment_t[cp[1]];
+              if (kind === undefined) kind = ParticleAttachment_t.PATTACH_ABSORIGIN_FOLLOW;
+              var att = "" + cp[2], target = on;
+              if (att.charAt(0) === "^") { att = att.substring(1); target = ent; }
+              Particles.SetParticleControlEnt(p, cp[0], target, kind, att, [0, 0, 0], true);
+            }
+            if (gc && !hasExplicitColor) {
+              Particles.SetParticleControl(p, 15, gc);
+              Particles.SetParticleControl(p, 16, [1, 0, 0]);
+            }
+            glowFx[key] = { p: p, ent: on, handle: host ? host[1] : -1, gem: gemKey };
+            var where = (host ? "item model" : "hero") + "|" + fxs[f];
+            if (!glowHostLogged[where]) { glowHostLogged[where] = true; $.Msg("DSL_LOG glow " + fxs[f] + " on the " + (host ? "item model" : "hero")); }
+          }
+        }
+      }
+    }
+    for (var k in glowFx) {
+      if (!alive[k]) dropGlow(k);
+    }
+  };
+  $.Msg("DSL_LOOP " + loopKind);
+  $.Msg("DSL_LOG loop started in " + ctx.id + " (" + loopKind + ", root " + root.id + ")");
+  DSLRefresh = function (quick) {
+    try {
+      var reloadScenesIn = function (container) {
+        if (!container || !container.IsValid() || !container.visible) return 0;
+        var stack = [container], n = 0, reloaded = 0;
+        while (stack.length && n < 6000) {
+          var p = stack.pop();
+          n++;
+          if (!p.visible) continue;
+          if (p.paneltype === "DOTAUIEconSetPreview" || p.id === "ModelPreview") {
+            var scene = p.FindChildTraverse("Preview3DItems") || p;
+            if (scene && typeof scene.ReloadScene === "function") { scene.ReloadScene(); reloaded++; }
+            continue;
+          }
+          if (p.paneltype === "DOTAScenePanel" && typeof p.ReloadScene === "function") {
+            p.ReloadScene();
+            reloaded++;
+            continue;
+          }
+          for (var c = 0; c < p.GetChildCount(); c++) stack.push(p.GetChild(c));
+        }
+        return reloaded;
+      };
+      if (!quick) {
+        var totalReloaded = 0;
+        totalReloaded += reloadScenesIn(root.FindChildTraverse("ItemDetails"));
+        var pm = root.FindChildTraverse("PopupManager");
+        if (pm) {
+          for (var pi = 0; pi < pm.GetChildCount(); pi++) {
+            var ch = pm.GetChild(pi);
+            if (ch && ch.visible && (ch.paneltype === "PopupItemDetails" || ch.paneltype === "DOTAOwnedItemDetailsPage")) {
+              totalReloaded += reloadScenesIn(ch);
+            }
+          }
+        }
+        var dashPages = root.FindChildrenWithClassTraverse("DashboardPage");
+        for (var di = 0; di < dashPages.length; di++) {
+          var dp = dashPages[di];
+          if (dp && dp.visible && dp.paneltype === "DOTAOwnedItemDetailsPage") {
+            totalReloaded += reloadScenesIn(dp);
+          }
+        }
+        if (totalReloaded > 0) {
+          $.Msg("DSL_LOG refresh: item page previews reloaded: " + totalReloaded);
+          $.Schedule(0.08, function () { if (lastMenu) DSLGlowTick(); });
+          $.Schedule(0.28, function () { if (lastMenu) DSLGlowTick(); });
+        }
+      }
+    } catch (e) { $.Msg("DSL_LOG refresh: item page error " + e); }
+    var pages = root.FindChildrenWithClassTraverse("DashboardPage");
+    for (var i = 0; i < pages.length; i++) {
+      var hp = pages[i];
+      if (hp.paneltype !== "DOTAHeroPageNewV2" || !hp.visible) continue;
+      if (quick) {
+        $.DispatchEvent("DOTALoadoutChanged");
+        return;
+      }
+      $.Schedule(0, function () {
+        if (!hp.IsValid() || !hp.visible) return;
+        $.DispatchEvent("DOTALoadoutChanged");
+        var model = hp.FindChildTraverse("FocusedHeroSetPreview");
+        var scene3d = model ? model.FindChildTraverse("Preview3DItems") : null;
+        if (scene3d && scene3d.IsValid() && typeof scene3d.ReloadScene === "function") scene3d.ReloadScene();
+      });
+      return;
+    }
+    $.DispatchEvent("DOTALoadoutChanged");
+  };
+  tick();
+})();

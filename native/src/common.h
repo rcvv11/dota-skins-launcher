@@ -1,0 +1,126 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dsl {
+
+inline constexpr int kPanoramaJsResId = 101;
+inline constexpr const char* kHiddenModel = "models/development/invisiblebox.vmdl";
+inline constexpr const char* kNullParticle = "particles/error/null.vpcf";
+
+extern HMODULE g_module;
+extern std::string g_appDir;
+extern HANDLE g_shutdownEvent;
+
+// --- Buffered logging (flushes on errors, periodic interval, or shutdown) ---
+void LogInit(const std::string& appDir);
+void LogShutdown();
+void LogFlush();
+void Log(const char* fmt, ...);
+
+// --- RAII SRWLOCK guards ---
+class SharedLock {
+public:
+    explicit SharedLock(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockShared(&lock_); }
+    ~SharedLock() { ReleaseSRWLockShared(&lock_); }
+    SharedLock(const SharedLock&) = delete;
+    SharedLock& operator=(const SharedLock&) = delete;
+private:
+    SRWLOCK& lock_;
+};
+
+class UniqueLock {
+public:
+    explicit UniqueLock(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
+    ~UniqueLock() { ReleaseSRWLockExclusive(&lock_); }
+    UniqueLock(const UniqueLock&) = delete;
+    UniqueLock& operator=(const UniqueLock&) = delete;
+private:
+    SRWLOCK& lock_;
+};
+
+// --- String & config helpers ---
+inline bool ConsumePrefix(std::string_view& sv, std::string_view prefix) {
+    if (sv.size() < prefix.size() || sv.compare(0, prefix.size(), prefix) != 0) return false;
+    sv.remove_prefix(prefix.size());
+    return true;
+}
+
+std::string Normalize(std::string p);
+std::vector<std::string> Split(std::string_view s, char sep);
+std::string HeroKey(std::string_view name);
+std::string JsString(std::string_view s);
+
+// --- Lightweight JSON builder ---
+class JsonWriter {
+public:
+    void BeginArray() { Comma(); buf_.push_back('['); needComma_.push_back(false); }
+    void EndArray() { buf_.push_back(']'); needComma_.pop_back(); MarkElement(); }
+    void BeginObject() { Comma(); buf_.push_back('{'); needComma_.push_back(false); }
+    void EndObject() { buf_.push_back('}'); needComma_.pop_back(); MarkElement(); }
+    void Key(std::string_view k) {
+        Comma();
+        AppendEscaped(k);
+        buf_.push_back(':');
+        if (!needComma_.empty()) needComma_.back() = false;
+    }
+    void String(std::string_view s) { Comma(); AppendEscaped(s); MarkElement(); }
+    void Int(int64_t v) { Comma(); buf_ += std::to_string(v); MarkElement(); }
+    void Uint(uint64_t v) { Comma(); buf_ += std::to_string(v); MarkElement(); }
+    void Bool(bool v) { Comma(); buf_ += v ? "true" : "false"; MarkElement(); }
+    void Raw(std::string_view raw) { Comma(); buf_.append(raw.data(), raw.size()); MarkElement(); }
+
+    const std::string& Str() const { return buf_; }
+    std::string Take() { return std::move(buf_); }
+
+private:
+    void Comma() {
+        if (!needComma_.empty() && needComma_.back()) buf_.push_back(',');
+    }
+    void MarkElement() {
+        if (!needComma_.empty()) needComma_.back() = true;
+    }
+    void AppendEscaped(std::string_view s);
+
+    std::string buf_;
+    std::vector<bool> needComma_;
+};
+
+// --- Module & resource helpers ---
+HMODULE WaitForModule(const char* name, DWORD timeoutMs);
+std::string LoadEmbeddedResource(HMODULE mod, int resId);
+
+template <typename Fn>
+inline Fn GetProc(HMODULE mod, const char* name) {
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, name)));
+}
+
+// --- Source 2 CBufferString (tier0) ---
+// +0x00: uint32 length (bits 0..29)
+// +0x04: uint32 alloc  (bits 0..29) | 0x40000000 => inline storage at +0x08
+// +0x08: char* or inline char buffer
+using PurgeFn = void (*)(void* self, int allocatedSize);
+extern PurgeFn g_Purge;
+
+inline const char* BufStr_Get(void* s) {
+    uint32_t alloc = *reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(s) + 4);
+    if (alloc & 0x40000000u) return reinterpret_cast<const char*>(s) + 8;
+    if ((alloc & 0x3FFFFFFFu) == 0) return "";
+    return *reinterpret_cast<const char**>(reinterpret_cast<char*>(s) + 8);
+}
+
+struct StackBufferString {
+    uint32_t length = 0;
+    uint32_t alloc = 0xC00000C8u;
+    char data[200 + 8] = {};
+    ~StackBufferString() {
+        if (g_Purge) g_Purge(this, 0);
+    }
+};
+
+}  // namespace dsl

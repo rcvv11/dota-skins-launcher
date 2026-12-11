@@ -1,0 +1,521 @@
+#include "hook.h"
+#include "common.h"
+
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace dsl {
+
+namespace {
+
+constexpr size_t kAbsJmpLen = 14;  // FF 25 00 00 00 00 <8-byte addr>
+
+void WriteAbsJmp(uint8_t* at, void* dest) {
+    at[0] = 0xFF;
+    at[1] = 0x25;
+    *reinterpret_cast<uint32_t*>(at + 2) = 0;
+    *reinterpret_cast<void**>(at + 6) = dest;
+}
+
+// ModRM + optional SIB + displacement decoder.
+bool ParseModRM(const uint8_t* code, size_t& pos, size_t maxLen, X64Insn& out) {
+    if (pos >= maxLen) return false;
+    uint8_t modrm = code[pos++];
+    uint8_t mod = (modrm >> 6) & 3;
+    uint8_t rm = modrm & 7;
+
+    if (mod == 3) return true;
+
+    if (rm == 4) {
+        if (pos >= maxLen) return false;
+        uint8_t sib = code[pos++];
+        uint8_t base = sib & 7;
+        if (mod == 0 && base == 5) {
+            if (pos + 4 > maxLen) return false;
+            pos += 4;
+            return true;
+        }
+    }
+
+    if (mod == 0 && rm == 5) {
+        if (pos + 4 > maxLen) return false;
+        out.hasRipRel = true;
+        out.dispOff = static_cast<uint8_t>(pos);
+        pos += 4;
+    } else if (mod == 1) {
+        if (pos + 1 > maxLen) return false;
+        pos += 1;
+    } else if (mod == 2) {
+        if (pos + 4 > maxLen) return false;
+        pos += 4;
+    }
+    return true;
+}
+
+struct TrampSlab {
+    uint8_t* base = nullptr;
+    size_t used = 0;
+    size_t cap = 0;
+};
+
+CRITICAL_SECTION g_hookLock;
+bool g_hookLockInit = false;
+std::vector<TrampSlab> g_slabs;
+
+void EnsureHookLock() {
+    if (!g_hookLockInit) {
+        InitializeCriticalSection(&g_hookLock);
+        g_hookLockInit = true;
+    }
+}
+
+// Allocates executable memory within +-1.8 GB of `target` so 32-bit RIP displacements remain valid.
+uint8_t* AllocTrampoline(uint8_t* target, size_t bytes, bool needNear) {
+    const uintptr_t taddr = reinterpret_cast<uintptr_t>(target);
+    constexpr uintptr_t kMaxDist = 0x60000000ULL;
+    const size_t aligned = (bytes + 15) & ~size_t(15);
+
+    for (auto& slab : g_slabs) {
+        if (slab.used + aligned > slab.cap) continue;
+        uintptr_t p = reinterpret_cast<uintptr_t>(slab.base + slab.used);
+        uintptr_t dist = p > taddr ? p - taddr : taddr - p;
+        if (!needNear || dist < kMaxDist) {
+            uint8_t* res = slab.base + slab.used;
+            slab.used += aligned;
+            return res;
+        }
+    }
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    const uintptr_t minAddr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    uint8_t* page = nullptr;
+    if (needNear) {
+        const uintptr_t lo = taddr > kMaxDist ? std::max(minAddr, taddr - kMaxDist) : minAddr;
+        const uintptr_t hi = (maxAddr - taddr > kMaxDist) ? taddr + kMaxDist : maxAddr;
+
+        // Search upward from target first, then downward.
+        for (int dir = 0; dir < 2 && !page; dir++) {
+            uintptr_t cur = dir == 0 ? ((taddr + gran - 1) & ~(gran - 1)) : (taddr & ~(gran - 1));
+            for (int probes = 0; probes < 4096 && cur >= lo && cur < hi; probes++) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof(mbi))) break;
+                if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096) {
+                    uintptr_t cand = dir == 0
+                        ? ((reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1))
+                        : ((reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize - 4096) & ~(gran - 1));
+                    if (cand >= lo && cand < hi) {
+                        page = static_cast<uint8_t*>(
+                            VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                        if (page) break;
+                    }
+                }
+                if (dir == 0) {
+                    uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    if (next <= cur) break;
+                    cur = next;
+                } else {
+                    uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                    if (base <= lo || base < gran) break;
+                    cur = base - gran;
+                }
+            }
+        }
+    }
+
+    if (!page) {
+        page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    }
+    if (!page) return nullptr;
+
+    g_slabs.push_back({page, aligned, 4096});
+    return page;
+}
+
+// Suspends all other threads in the current process while patching code and fixes up
+// any thread whose RIP happens to sit inside the overwritten prologue.
+class ThreadFreezeGuard {
+public:
+    ThreadFreezeGuard(uint8_t* target, size_t stolen, uint8_t* tramp) {
+        const DWORD pid = GetCurrentProcessId();
+        const DWORD self = GetCurrentThreadId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+                HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
+                if (!th) continue;
+                if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                    threads_.push_back(th);
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (GetThreadContext(th, &ctx)) {
+                        const uintptr_t rip = ctx.Rip;
+                        const uintptr_t start = reinterpret_cast<uintptr_t>(target);
+                        if (rip >= start && rip < start + stolen) {
+                            ctx.Rip = reinterpret_cast<uintptr_t>(tramp) + (rip - start);
+                            SetThreadContext(th, &ctx);
+                        }
+                    }
+                } else {
+                    CloseHandle(th);
+                }
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+
+    ~ThreadFreezeGuard() {
+        for (HANDLE th : threads_) {
+            ResumeThread(th);
+            CloseHandle(th);
+        }
+    }
+
+    ThreadFreezeGuard(const ThreadFreezeGuard&) = delete;
+    ThreadFreezeGuard& operator=(const ThreadFreezeGuard&) = delete;
+
+private:
+    std::vector<HANDLE> threads_;
+};
+
+}  // namespace
+
+bool DecodeX64Insn(const uint8_t* code, X64Insn& out) {
+    out = {};
+    constexpr size_t kMaxInsn = 15;
+    size_t pos = 0;
+
+    bool op66 = false;
+    bool rexW = false;
+
+    // Legacy prefixes
+    while (pos < kMaxInsn) {
+        uint8_t b = code[pos];
+        if (b == 0x66) { op66 = true; pos++; }
+        else if (b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
+                 b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
+            pos++;
+        } else {
+            break;
+        }
+    }
+    if (pos >= kMaxInsn) return false;
+
+    // VEX prefixes (AVX/FMA instructions in modern MSVC builds)
+    if (code[pos] == 0xC5 || code[pos] == 0xC4) {
+        uint8_t map = 1;
+        if (code[pos] == 0xC5) {
+            if (pos + 3 > kMaxInsn) return false;
+            pos += 2;
+        } else {
+            if (pos + 4 > kMaxInsn) return false;
+            map = code[pos + 1] & 0x1F;
+            pos += 3;
+        }
+        uint8_t op = code[pos++];
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        if (map == 3 || (map == 1 && (op == 0x70 || op == 0x71 || op == 0x72 || op == 0x73 || op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6))) {
+            if (pos + 1 > kMaxInsn) return false;
+            pos += 1;
+        }
+        out.len = static_cast<uint8_t>(pos);
+        return pos <= kMaxInsn;
+    }
+
+    // REX prefix
+    if ((code[pos] & 0xF0) == 0x40) {
+        rexW = (code[pos] & 0x08) != 0;
+        pos++;
+        if (pos >= kMaxInsn) return false;
+    }
+
+    uint8_t op = code[pos++];
+
+    // Two-byte / three-byte opcodes (0x0F ...)
+    if (op == 0x0F) {
+        if (pos >= kMaxInsn) return false;
+        uint8_t op2 = code[pos++];
+
+        // 3-byte opcode maps: 0F 38 xx (no imm), 0F 3A xx (imm8)
+        if (op2 == 0x38 || op2 == 0x3A) {
+            if (pos >= kMaxInsn) return false;
+            pos++;  // op3
+            if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+            if (op2 == 0x3A) pos += 1;
+            if (pos > kMaxInsn) return false;
+            out.len = static_cast<uint8_t>(pos);
+            return true;
+        }
+
+        // Jcc rel32 (0F 80..8F)
+        if ((op2 & 0xF0) == 0x80) {
+            if (pos + 4 > kMaxInsn) return false;
+            out.hasRel32 = true;
+            out.dispOff = static_cast<uint8_t>(pos);
+            pos += 4;
+            out.len = static_cast<uint8_t>(pos);
+            return true;
+        }
+
+        // No-ModRM 2-byte opcodes (SYSCALL, RDTSC, CPUID, PUSH/POP FS/GS, BSWAP, etc.)
+        if (op2 == 0x05 || op2 == 0x07 || op2 == 0x0B || op2 == 0x31 ||
+            op2 == 0xA0 || op2 == 0xA1 || op2 == 0xA2 || op2 == 0xA8 || op2 == 0xA9 ||
+            (op2 >= 0xC8 && op2 <= 0xCF)) {
+            out.len = static_cast<uint8_t>(pos);
+            return true;
+        }
+
+        // Most remaining 0F xx opcodes take ModRM
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+
+        // Imm8 after ModRM (PSHUF*, CMP**, SHLD/SHRD imm8, BTx imm8, etc.)
+        if (op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 ||
+            op2 == 0xA4 || op2 == 0xAC || op2 == 0xBA || op2 == 0xC2 ||
+            op2 == 0xC4 || op2 == 0xC5 || op2 == 0xC6) {
+            pos += 1;
+        }
+        if (pos > kMaxInsn) return false;
+        out.len = static_cast<uint8_t>(pos);
+        return true;
+    }
+
+    // One-byte opcode decode
+    // 00..3F: ALU r/m, r / r, r/m / AL,imm8 / rAX,imm32
+    if (op < 0x40) {
+        uint8_t low = op & 7;
+        if (low < 4) {
+            if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        } else if (low == 4) {
+            pos += 1;
+        } else if (low == 5) {
+            pos += op66 ? 2 : 4;
+        } else {
+            return false;
+        }
+    } else if (op >= 0x50 && op <= 0x5F) {
+        // PUSH / POP r64
+    } else if (op == 0x63) {
+        // MOVSXD
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+    } else if (op == 0x68) {
+        pos += op66 ? 2 : 4;
+    } else if (op == 0x69) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += op66 ? 2 : 4;
+    } else if (op == 0x6A) {
+        pos += 1;
+    } else if (op == 0x6B) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += 1;
+    } else if ((op >= 0x70 && op <= 0x7F) || op == 0xEB || (op >= 0xE0 && op <= 0xE3)) {
+        out.hasShortBranch = true;
+        pos += 1;
+    } else if (op == 0x80 || op == 0x82 || op == 0x83) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += 1;
+    } else if (op == 0x81) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += op66 ? 2 : 4;
+    } else if ((op >= 0x84 && op <= 0x8E) || op == 0x8F) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+    } else if (op >= 0x90 && op <= 0x9F) {
+        // NOP / XCHG / CBW / CDQ / PUSHF / POPF
+    } else if (op == 0xA8) {
+        pos += 1;
+    } else if (op == 0xA9) {
+        pos += op66 ? 2 : 4;
+    } else if (op >= 0xA4 && op <= 0xAF) {
+        // String ops (MOVS/STOS/LODS/SCAS/CMPS)
+    } else if (op >= 0xB0 && op <= 0xB7) {
+        pos += 1;
+    } else if (op >= 0xB8 && op <= 0xBF) {
+        pos += rexW ? 8 : (op66 ? 2 : 4);
+    } else if (op == 0xC0 || op == 0xC1 || op == 0xC6) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += 1;
+    } else if (op == 0xC2 || op == 0xCA) {
+        pos += 2;
+    } else if (op == 0xC3 || op == 0xC9 || op == 0xCB || op == 0xCC || op == 0xCF) {
+        // RET / LEAVE / INT3
+    } else if (op == 0xC7) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        pos += op66 ? 2 : 4;
+    } else if (op == 0xC8) {
+        pos += 3;
+    } else if (op == 0xCD) {
+        pos += 1;
+    } else if (op >= 0xD0 && op <= 0xD3) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+    } else if (op == 0xE8 || op == 0xE9) {
+        if (pos + 4 > kMaxInsn) return false;
+        out.hasRel32 = true;
+        out.dispOff = static_cast<uint8_t>(pos);
+        pos += 4;
+    } else if (op == 0xF6 || op == 0xF7) {
+        if (pos >= kMaxInsn) return false;
+        uint8_t reg = (code[pos] >> 3) & 7;
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        if (reg == 0 || reg == 1) {
+            pos += (op == 0xF6) ? 1 : (op66 ? 2 : 4);
+        }
+    } else if (op == 0xFE || op == 0xFF) {
+        if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+    } else if (op == 0xF5 || op == 0xF8 || op == 0xF9 || op == 0xFA || op == 0xFB || op == 0xFC || op == 0xFD) {
+        // Flag ops
+    } else {
+        return false;
+    }
+
+    if (pos > kMaxInsn) return false;
+    out.len = static_cast<uint8_t>(pos);
+    return true;
+}
+
+uint8_t* FindPattern(HMODULE mod, const uint8_t* sig, size_t sigLen) {
+    MODULEINFO mi{};
+    if (!mod || !GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi))) return nullptr;
+    auto* base = static_cast<uint8_t*>(mi.lpBaseOfDll);
+    uint8_t* found = nullptr;
+    for (size_t i = 0; i + sigLen <= mi.SizeOfImage; i++) {
+        if (memcmp(base + i, sig, sigLen) == 0) {
+            if (found) return nullptr;  // ambiguous pattern
+            found = base + i;
+        }
+    }
+    return found;
+}
+
+bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original) {
+    if (!target || !hook || !original) return false;
+    EnsureHookLock();
+    EnterCriticalSection(&g_hookLock);
+
+    const size_t wanted = std::max(minStolen, kAbsJmpLen);
+    std::vector<X64Insn> insns;
+    size_t stolen = 0;
+    bool needNear = false;
+
+    while (stolen < wanted) {
+        X64Insn insn{};
+        if (!DecodeX64Insn(target + stolen, insn) || insn.len == 0) {
+            Log("[-] InstallHook: failed to decode instruction at %p+%zu (byte 0x%02X)",
+                target, stolen, target[stolen]);
+            LeaveCriticalSection(&g_hookLock);
+            return false;
+        }
+        if (insn.hasShortBranch) {
+            int8_t rel = static_cast<int8_t>(target[stolen + insn.len - 1]);
+            intptr_t destOff = static_cast<intptr_t>(stolen + insn.len) + rel;
+            if (destOff < 0 || static_cast<size_t>(destOff) >= wanted) {
+                Log("[-] InstallHook: short branch leaves prologue at %p+%zu", target, stolen);
+                LeaveCriticalSection(&g_hookLock);
+                return false;
+            }
+        }
+        if (insn.hasRipRel || insn.hasRel32) needNear = true;
+        insns.push_back(insn);
+        stolen += insn.len;
+        if (stolen > 32) {
+            Log("[-] InstallHook: prologue too large (%zu bytes) at %p", stolen, target);
+            LeaveCriticalSection(&g_hookLock);
+            return false;
+        }
+    }
+
+    uint8_t* tramp = AllocTrampoline(target, stolen + kAbsJmpLen, needNear);
+    if (!tramp) {
+        LeaveCriticalSection(&g_hookLock);
+        return false;
+    }
+
+    memcpy(tramp, target, stolen);
+
+    // Relocate RIP-relative ModRM and rel32 branches inside the trampoline.
+    size_t off = 0;
+    for (const auto& insn : insns) {
+        if (insn.hasRipRel || insn.hasRel32) {
+            int32_t oldDisp = 0;
+            memcpy(&oldDisp, target + off + insn.dispOff, sizeof(oldDisp));
+            const intptr_t origNext = reinterpret_cast<intptr_t>(target + off + insn.len);
+            const intptr_t absDest = origNext + oldDisp;
+            const intptr_t trampNext = reinterpret_cast<intptr_t>(tramp + off + insn.len);
+            const intptr_t newDisp = absDest - trampNext;
+            if (newDisp < INT32_MIN || newDisp > INT32_MAX) {
+                Log("[-] InstallHook: RIP relocation out of range at %p+%zu", target, off);
+                LeaveCriticalSection(&g_hookLock);
+                return false;
+            }
+            int32_t disp32 = static_cast<int32_t>(newDisp);
+            memcpy(tramp + off + insn.dispOff, &disp32, sizeof(disp32));
+        }
+        off += insn.len;
+    }
+    WriteAbsJmp(tramp + stolen, target + stolen);
+    FlushInstructionCache(GetCurrentProcess(), tramp, stolen + kAbsJmpLen);
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        LeaveCriticalSection(&g_hookLock);
+        return false;
+    }
+
+    uint8_t patch[32];
+    memset(patch, 0x90, sizeof(patch));
+    WriteAbsJmp(patch, hook);
+    *original = tramp;
+
+    {
+        ThreadFreezeGuard freeze(target, stolen, tramp);
+        memcpy(target, patch, stolen);
+        FlushInstructionCache(GetCurrentProcess(), target, stolen);
+    }
+
+    VirtualProtect(target, stolen, oldProt, &oldProt);
+    LeaveCriticalSection(&g_hookLock);
+    return true;
+}
+
+bool InstallHook(uint8_t* target, void* hook, void** original) {
+    return InstallHook(target, kAbsJmpLen, hook, original);
+}
+
+bool PatchImport(HMODULE mod, const char* dll, const char* name, void* hook, void** orig) {
+    if (!mod) return false;
+    auto* base = reinterpret_cast<uint8_t*>(mod);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+
+    for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; imp++) {
+        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0) continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        auto* funcs = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, funcs++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            auto* ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (strcmp(reinterpret_cast<const char*>(ibn->Name), name) != 0) continue;
+            DWORD old = 0;
+            if (!VirtualProtect(&funcs->u1.Function, 8, PAGE_READWRITE, &old)) return false;
+            *orig = reinterpret_cast<void*>(funcs->u1.Function);
+            funcs->u1.Function = reinterpret_cast<ULONGLONG>(hook);
+            VirtualProtect(&funcs->u1.Function, 8, old, &old);
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace dsl

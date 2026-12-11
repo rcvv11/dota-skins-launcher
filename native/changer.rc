@@ -1,0 +1,2 @@
+#define IDR_PANORAMA_JS 101
+IDR_PANORAMA_JS RCDATA "panorama_ui.js"

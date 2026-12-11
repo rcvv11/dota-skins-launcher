@@ -1,0 +1,28 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Release folder assembled by hand (launcher, DLL, generated catalog)
+/dist/
+
+# Native DLL build output (built from native/modelSwap.cpp)
+/native/*.dll
+/native/*.o
+
+# Local standalone regression checks
+/native/loadout_test.cpp
+/native/glow_lifetime_test.cpp
+/native/taunt_input_test.js
+
+# Local developer tools and third-party binaries
+/tools/
+
+# Generated catalog previews (gencatalog)
+/assets/previews/*
+!/assets/previews/.gitkeep
+
+# Crash dumps, logs, editor files
+*.mdmp
+*.log
+.vscode/
+.idea/
