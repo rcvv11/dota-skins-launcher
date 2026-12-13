@@ -213,6 +213,7 @@ static std::string StanceHeroOf(void* npc) {
     if (!g_actModsCount || g_unitNameOffset <= 0) return std::string();
     const char* unit = UnitNameOf(npc);
     if (g_inMenu) return unit && strncmp(unit, "npc_dota_hero_", 14) == 0 ? std::string(unit) : std::string();
+    if (unit && *unit && strncmp(unit, "npc_dota_hero_", 14) != 0) return std::string();
     std::string who;
     {
         SharedLock lock(g_rulesLock);

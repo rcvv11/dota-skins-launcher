@@ -375,7 +375,7 @@ ModelRef CaptureModelRef(const EntityRef& entity) {
     if (ref.model.empty() || !ref.node) return {};
     if (g_ih.modelHandle >= 0) {
         ref.binding = ReadAt<void*>(ref.node, static_cast<size_t>(g_ih.modelState + g_ih.modelHandle));
-        if (!IsReadableMem(ref.binding, 8) || !*reinterpret_cast<void* const*>(ref.binding)) {
+        if (!PlausiblePtr(ref.binding) || !*reinterpret_cast<void* const*>(ref.binding)) {
             return {};
         }
     }
@@ -389,17 +389,17 @@ bool ModelRefCurrent(const ModelRef& ref) {
 }
 
 const char* UnitNameOf(const void* npc) {
-    if (!npc || g_unitNameOffset < 0) return nullptr;
+    if (!PlausiblePtr(npc) || g_unitNameOffset < 0) return nullptr;
     const char* s = ReadAt<const char*>(npc, static_cast<size_t>(g_unitNameOffset));
-    return IsReadableMem(s, 1) ? s : nullptr;
+    return PlausiblePtr(s) ? s : nullptr;
 }
 
 const char* DesignerNameOf(const uint8_t* ent) {
-    if (!ent || g_ih.entity < 0 || g_ih.designerName < 0) return nullptr;
+    if (!PlausiblePtr(ent) || g_ih.entity < 0 || g_ih.designerName < 0) return nullptr;
     const uint8_t* id = ReadAt<const uint8_t*>(ent, static_cast<size_t>(g_ih.entity));
-    if (!IsReadableMem(id, static_cast<size_t>(g_ih.designerName) + 8)) return nullptr;
+    if (!PlausiblePtr(id)) return nullptr;
     const char* name = ReadAt<const char*>(id, static_cast<size_t>(g_ih.designerName));
-    return IsReadableMem(name, 1) ? name : nullptr;
+    return PlausiblePtr(name) ? name : nullptr;
 }
 
 }  // namespace dsl

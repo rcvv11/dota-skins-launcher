@@ -1318,7 +1318,7 @@ static const std::string* WearableModelFor(const Rules& rules, const uint8_t* en
     thread_local std::unordered_map<const void*, bool> wearables;
     if (!IsA(ent, ".?AVC_DOTAWearableItem@@", wearables)) return nullptr;
     const uint8_t* definition = ent + g_attrManagerOffset + g_attrItemOffset + g_viewDefOffset;
-    if (!IsReadableMem(definition, sizeof(uint16_t))) return nullptr;
+    if (!PlausiblePtr(definition)) return nullptr;
     auto item = hero->second.find(*(const uint16_t*)definition);
     return item != hero->second.end() ? &item->second : nullptr;
 }

@@ -105,7 +105,7 @@ static void* HookedGetItemInLoadout(void* inventory, int hero, int slot, bool ig
         int def = 0, style = 0;
         bool needsWorn = false;
         auto matchesReal = [&](void* real) {
-            if (!real || g_viewDefOffset < 0 || !IsReadableMem((uint8_t*)real + g_viewDefOffset, 2)) return false;
+            if (!PlausiblePtr(real) || g_viewDefOffset < 0) return false;
             int realDef = *(const uint16_t*)((uint8_t*)real + g_viewDefOffset);
             if (realDef != def) return false;
             const auto* vt = ReadAt<const void* const*>(real, 0);
@@ -126,7 +126,7 @@ static void* HookedGetItemInLoadout(void* inventory, int hero, int slot, bool ig
         }
         if (needsWorn) {
             void* worn = g_OrigGetItemInLoadout(inventory, hero, slot, ignorePreview);
-            if (g_viewDefOffset < 0 || !worn || !IsReadableMem((uint8_t*)worn + g_viewDefOffset, 2)) return worn;
+            if (g_viewDefOffset < 0 || !PlausiblePtr(worn)) return worn;
             int wornDef = *(const uint16_t*)((uint8_t*)worn + g_viewDefOffset);
             if (ResolveLoadoutOverride(hero, slot, wornDef, true, view, def, style, needsWorn) && view) {
                 if (NativeInventoryActive() && matchesReal(worn)) return worn;
@@ -475,7 +475,7 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
     if (alreadyApplied) return false;
     if (!previousDef && g_viewDefOffset >= 0) {
         auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, item.hero, slot, true);
-        if (account && IsReadableMem(account + g_viewDefOffset, 2)) previousDef = *(const uint16_t*)(account + g_viewDefOffset);
+        if (PlausiblePtr(account)) previousDef = *(const uint16_t*)(account + g_viewDefOffset);
     }
     if (item.restoreAccount) {
         bool selected = false;
@@ -492,7 +492,7 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
         }
         if (!selected && !pending) return false;
         auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, item.hero, slot, true);
-        if (account && g_viewDefOffset >= 0 && IsReadableMem(account + g_viewDefOffset, 2)) {
+        if (PlausiblePtr(account) && g_viewDefOffset >= 0) {
             int accountDef = *(const uint16_t*)(account + g_viewDefOffset);
             displayDef = accountDef;
             displayStyle = g_viewStyleOffset >= 0 ? account[g_viewStyleOffset] : 0;
@@ -1210,7 +1210,7 @@ bool GetEquippedItemInfo(int hero, int slot, int& outDef, uint64_t& outItemId) {
     if (!hero || slot < 0 || !g_OrigGetItemInLoadout || !g_inventoryManager || g_viewDefOffset < 0) return false;
     const auto* worn = reinterpret_cast<const uint8_t*>(
         g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, hero, slot, true));
-    if (!worn || !IsReadableMem(worn + g_viewDefOffset, 2)) return false;
+    if (!PlausiblePtr(worn)) return false;
     outDef = ReadAt<uint16_t>(worn, static_cast<size_t>(g_viewDefOffset));
     const auto* vt = ReadAt<const void* const*>(worn, 0);
     if (PlausiblePtr(vt) && PlausiblePtr(vt[14])) {

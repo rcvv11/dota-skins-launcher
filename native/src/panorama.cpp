@@ -201,20 +201,20 @@ bool CheckDslMessage(const char* msg) {
 }
 
 bool TryInterceptFmtImpl(const char* fmt, const void* arg1) {
-    if (!IsReadableMem(fmt, 1)) return false;
+    if (!PlausiblePtr(fmt)) return false;
     if (strstr(fmt, "DSL_")) return CheckDslMessage(fmt);
     const char* pct = strchr(fmt, '%');
     if (!pct) return CheckDslMessage(fmt);
     // Only inspect single-%s formats (e.g. "%s", "%s\n") without formatting arbitrary varargs.
     if (pct[1] == 's' && !strchr(pct + 2, '%')) {
         const char* s = static_cast<const char*>(arg1);
-        if (IsReadableMem(s, 1)) return CheckDslMessage(s);
+        if (PlausiblePtr(s)) return CheckDslMessage(s);
     }
     return false;
 }
 
 bool TryInterceptDirectImpl(const char* msg) {
-    return IsReadableMem(msg, 1) && CheckDslMessage(msg);
+    return PlausiblePtr(msg) && CheckDslMessage(msg);
 }
 
 }  // namespace
