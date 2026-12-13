@@ -1,0 +1,32 @@
+[package]
+name = "dota-skins-launcher"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight local cosmetics launcher for Dota 2 (file-based overrides, optional in-memory mode via changer.dll)"
+
+[[bin]]
+name = "dota-skins-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.29"
+ab_glyph = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ureq = "2"
+# pure-Rust Zstd decompressor for Source 2 binary KV3 animation/model blocks
+ruzstd = "0.7"
+# pure-Rust meshoptimizer decoder (vertex/index buffers v0/v1 inside Source 2 MBUF/MVTX/MIDX)
+meshopt-pure = "1"
+# native "open file / folder" dialogs for attaching own files to items
+rfd = "0.15"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
