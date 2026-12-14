@@ -1,6 +1,7 @@
 #include "state.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <sstream>
 
@@ -1042,11 +1043,13 @@ DWORD WINAPI WatchConfig(LPVOID) {
 }
 
 ULONGLONG NextPickTick() {
-    static ULONGLONG last = 0;
-    ULONGLONG now = GetTickCount64();
-    if (now <= last) now = last + 1;
-    last = now;
-    return now;
+    static std::atomic<ULONGLONG> last{0};
+    ULONGLONG prev = last.load(std::memory_order_relaxed);
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG next = (now > prev) ? now : (prev + 1);
+        if (last.compare_exchange_weak(prev, next, std::memory_order_relaxed)) return next;
+    }
 }
 
 void RecordPick(const char* payload, ULONGLONG tick) {

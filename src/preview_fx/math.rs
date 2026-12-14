@@ -1,0 +1,410 @@
+use super::*;
+
+pub(super) fn parse_color_blend_type(v: Option<&Kv3>) -> u8 {
+    let Some(v) = v else { return 0 };
+    if let Some(n) = v.as_i32() {
+        return n.clamp(0, 12) as u8;
+    }
+    match v.as_str().unwrap_or("") {
+        "PARTICLE_COLOR_BLEND_MULTIPLY" => 0,
+        "PARTICLE_COLOR_BLEND_MULTIPLY2X" => 1,
+        "PARTICLE_COLOR_BLEND_DIVIDE" => 2,
+        "PARTICLE_COLOR_BLEND_ADD" => 3,
+        "PARTICLE_COLOR_BLEND_SUBTRACT" => 4,
+        "PARTICLE_COLOR_BLEND_MOD2X" => 5,
+        "PARTICLE_COLOR_BLEND_SCREEN" => 6,
+        "PARTICLE_COLOR_BLEND_MAX" => 7,
+        "PARTICLE_COLOR_BLEND_MIN" => 8,
+        "PARTICLE_COLOR_BLEND_REPLACE" => 9,
+        "PARTICLE_COLOR_BLEND_AVERAGE" => 10,
+        "PARTICLE_COLOR_BLEND_NEGATE" => 11,
+        "PARTICLE_COLOR_BLEND_LUMINANCE" => 12,
+        _ => 0,
+    }
+}
+
+pub(super) fn parse_color_scale(v: Option<&Kv3>, cps: &CpBank) -> ColorScaleInput {
+    let Some(v) = v else { return ColorScaleInput::Const([1.0, 1.0, 1.0]) };
+    if let Some(arr) = v.as_vec3() {
+        return ColorScaleInput::Const(arr);
+    }
+    match v.get("m_nType").and_then(Kv3::as_str).unwrap_or("") {
+        "PVEC_TYPE_LITERAL_COLOR" => {
+            if let Some(c) = v.get("m_LiteralColor").and_then(Kv3::as_color) {
+                return ColorScaleInput::Const([c[0], c[1], c[2]]);
+            }
+            ColorScaleInput::Const([1.0, 1.0, 1.0])
+        }
+        "PVEC_TYPE_LITERAL" => {
+            ColorScaleInput::Const(v.get("m_vLiteralValue").and_then(Kv3::as_vec3).unwrap_or([1.0, 1.0, 1.0]))
+        }
+        "PVEC_TYPE_CP_VALUE" => {
+            let cp = v.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
+            let scale = v.get("m_vCPValueScale").and_then(Kv3::as_vec3).unwrap_or([1.0, 1.0, 1.0]);
+            let mut rgb = std::array::from_fn(|i| cps.raw(cp)[i] * scale[i]);
+            if rgb.iter().any(|&c| c > 1.5) {
+                rgb = rgb.map(|c| c / 255.0);
+            }
+            ColorScaleInput::Const(rgb)
+        }
+        "PVEC_TYPE_FLOAT_INTERP_GRADIENT" => {
+            if let Some(stops_arr) = v.get("m_Gradient").and_then(|g| g.get("m_Stops")).and_then(Kv3::as_arr) {
+                let mut stops: Vec<(f32, [f32; 3])> = stops_arr
+                    .iter()
+                    .filter_map(|s| {
+                        let pos = s.get("m_flPosition")?.as_f32()?;
+                        let c = s.get("m_Color")?.as_color()?;
+                        Some((pos, [c[0], c[1], c[2]]))
+                    })
+                    .collect();
+                if !stops.is_empty() {
+                    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let use_age_norm = v
+                        .get("m_FloatInterp")
+                        .and_then(|f| f.get("m_nType"))
+                        .and_then(Kv3::as_str)
+                        == Some("PF_TYPE_PARTICLE_AGE_NORMALIZED");
+                    return ColorScaleInput::Gradient { stops, use_age_norm };
+                }
+            }
+            if let Some(c) = v.get("m_LiteralColor").and_then(Kv3::as_color) {
+                return ColorScaleInput::Const([c[0], c[1], c[2]]);
+            }
+            ColorScaleInput::Const([1.0, 1.0, 1.0])
+        }
+        _ => ColorScaleInput::Const(eval_vec3(v, [1.0, 1.0, 1.0])),
+    }
+}
+
+pub(super) fn eval_vec3(v: &Kv3, default: [f32; 3]) -> [f32; 3] {
+    if let Some(arr) = v.as_vec3() {
+        return arr;
+    }
+    if v.get("m_nType").and_then(Kv3::as_str) == Some("PVEC_TYPE_LITERAL_COLOR") {
+        if let Some(c) = v.get("m_LiteralColor").and_then(Kv3::as_color) {
+            return [c[0], c[1], c[2]];
+        }
+    }
+    v.get("m_vLiteralValue")
+        .or_else(|| v.get("m_vRandomMin"))
+        .and_then(Kv3::as_vec3)
+        .unwrap_or(default)
+}
+
+pub(super) fn eval_color_gradient(stops: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
+    if stops.is_empty() {
+        return [1.0, 1.0, 1.0];
+    }
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let u = if (t1 - t0).abs() < 1e-6 {
+                0.0
+            } else {
+                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+            };
+            return [
+                (c0[0] + (c1[0] - c0[0]) * u).clamp(0.0, 1.0),
+                (c0[1] + (c1[1] - c0[1]) * u).clamp(0.0, 1.0),
+                (c0[2] + (c1[2] - c0[2]) * u).clamp(0.0, 1.0),
+            ];
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+// ---------------------------------------------------------------- Source 2 float input evaluation
+
+pub(super) fn float_range(v: &Kv3, cps: &CpBank, allow_sign_flip: bool) -> (f32, f32) {
+    if let Some(n) = v.as_f32() {
+        return (n, n);
+    }
+    let kind = v.get("m_nType").and_then(Kv3::as_str).unwrap_or("");
+    let sign_flip = allow_sign_flip && v.get("m_bHasRandomSignFlip").and_then(Kv3::as_bool).unwrap_or(false);
+    let (mut lo, hi) = match kind {
+        "PF_TYPE_LITERAL" => {
+            let x = v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(0.0);
+            (x, x)
+        }
+        "PF_TYPE_RANDOM_UNIFORM" | "PF_TYPE_RANDOM_BIASED" => {
+            let a = v.get("m_flRandomMin").and_then(Kv3::as_f32).unwrap_or(0.0);
+            let b = v.get("m_flRandomMax").and_then(Kv3::as_f32).unwrap_or(a);
+            (a.min(b), a.max(b))
+        }
+        "PF_TYPE_CONTROL_POINT_COMPONENT" => {
+            let mut rng = 1u64;
+            let x = eval_float(v, cps, &mut rng, 0.0);
+            (x, x)
+        }
+        _ => {
+            let x = v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(1.0);
+            (x, x)
+        }
+    };
+    if sign_flip && lo >= 0.0 {
+        lo = -hi;
+    }
+    (lo, hi)
+}
+
+pub(super) fn eval_float(v: &Kv3, cps: &CpBank, rng: &mut u64, default: f32) -> f32 {
+    eval_float_at(v,cps,rng,default,0.0)
+}
+
+pub(super) fn eval_float_at(v: &Kv3, cps: &CpBank, rng: &mut u64, default: f32, collection_age: f32) -> f32 {
+    if let Some(n) = v.as_f32() {
+        return n;
+    }
+    let kind = v.get("m_nType").and_then(Kv3::as_str).unwrap_or("");
+    let raw = match kind {
+        // Literal inputs retain inactive map settings in compiled resources.
+        "PF_TYPE_LITERAL" => return v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(default),
+        "PF_TYPE_RANDOM_UNIFORM" | "PF_TYPE_RANDOM_BIASED" => {
+            let a = v.get("m_flRandomMin").and_then(Kv3::as_f32).unwrap_or(default);
+            let b = v.get("m_flRandomMax").and_then(Kv3::as_f32).unwrap_or(a);
+            let mut val = rand_range(rng, a.min(b), a.max(b));
+            if v.get("m_bHasRandomSignFlip").and_then(Kv3::as_bool) == Some(true) && rand01(rng) < 0.5 {
+                val = -val;
+            }
+            return val;
+        }
+        "PF_TYPE_CONTROL_POINT_COMPONENT" => {
+            let cp = v.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
+            let comp = v.get("m_nVectorComponent").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 2) as usize;
+            cps.raw(cp)[comp]
+        }
+        "PF_TYPE_COLLECTION_AGE" => collection_age,
+        _ => return v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(default),
+    };
+    map_float_input(v,raw)
+}
+
+pub(super) fn map_float_input(v: &Kv3, raw: f32) -> f32 {
+    match v.get("m_nMapType").and_then(Kv3::as_str).unwrap_or("") {
+        "PF_MAP_TYPE_MULT" => raw*v.get("m_flMultFactor").and_then(Kv3::as_f32).unwrap_or(1.0),
+        "PF_MAP_TYPE_REMAP" => {
+                let i0 = v.get("m_flInput0").and_then(Kv3::as_f32).unwrap_or(0.0);
+                let i1 = v.get("m_flInput1").and_then(Kv3::as_f32).unwrap_or(1.0);
+                let o0 = v.get("m_flOutput0").and_then(Kv3::as_f32).unwrap_or(0.0);
+                let o1 = v.get("m_flOutput1").and_then(Kv3::as_f32).unwrap_or(1.0);
+                let t = if (i1 - i0).abs() < 1e-6 {
+                    if raw >= i0 { 1.0 } else { 0.0 }
+                } else {
+                    ((raw - i0) / (i1 - i0)).clamp(0.0, 1.0)
+                };
+                o0 + (o1 - o0) * t
+        }
+        "PF_MAP_TYPE_CURVE" => {
+            let mut knots: Vec<_> = v.get("m_Curve").and_then(|c| c.get("m_spline"))
+                .and_then(Kv3::as_arr).into_iter().flatten().filter_map(|k| Some(ScalarCurveKey {
+                    x:k.get("x")?.as_f32()?,y:k.get("y")?.as_f32()?,
+                    incoming:k.get("m_flSlopeIncoming").and_then(Kv3::as_f32),
+                    outgoing:k.get("m_flSlopeOutgoing").and_then(Kv3::as_f32),
+                })).filter(|k| k.x.is_finite() && k.y.is_finite()).collect();
+            knots.sort_by(|a,b| a.x.total_cmp(&b.x));
+            sample_scalar_curve(&knots,raw)
+        }
+        _ => raw,
+    }
+}
+
+// ---------------------------------------------------------------- math & rng
+
+pub(super) fn s2_world_to_gltf(v: [f32; 3]) -> [f32; 3] {
+    [v[1] * S2_SCALE, v[2] * S2_SCALE, v[0] * S2_SCALE]
+}
+
+pub(super) fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
+        }
+    }
+    out
+}
+
+pub(super) fn quat_to_mat4(q: [f32; 4]) -> Mat4 {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len < 1e-6 {
+        return IDENTITY;
+    }
+    let (x, y, z, w) = (q[0] / len, q[1] / len, q[2] / len, q[3] / len);
+    [
+        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),       2.0 * (x * z - w * y),       0.0,
+        2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),       0.0,
+        2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y), 0.0,
+        0.0,                         0.0,                         0.0,                         1.0,
+    ]
+}
+
+pub(super) fn transform_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+pub(super) fn transform_dir(m: &Mat4, d: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
+        m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
+        m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
+    ]
+}
+
+pub(super) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub(super) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(super) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(super) fn len3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+pub(super) fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let l = len3(v).max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+pub(super) fn rotate_around_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (c, s) = (angle.cos(), angle.sin());
+    let kxv = cross(axis, v);
+    let kdv = dot(axis, v);
+    [
+        v[0] * c + kxv[0] * s + axis[0] * kdv * (1.0 - c),
+        v[1] * c + kxv[1] * s + axis[1] * kdv * (1.0 - c),
+        v[2] * c + kxv[2] * s + axis[2] * kdv * (1.0 - c),
+    ]
+}
+
+pub(super) fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+pub(super) fn rand01(state: &mut u64) -> f32 {
+    ((next_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+pub(super) fn rand_range(state: &mut u64, lo: f32, hi: f32) -> f32 {
+    if (hi - lo).abs() < 1e-6 {
+        lo
+    } else {
+        lo + (hi - lo) * rand01(state)
+    }
+}
+
+/// Exact Schlick bias used by Source 2 `C_OP_InterpolateRadius` (`decompile_2699.c` L206).
+pub(super) fn schlick_bias(u: f32, bias: f32) -> f32 {
+    let b = bias.clamp(0.001, 0.999);
+    let k = 1.0 / b - 2.0;
+    let denom = k * (1.0 - u) + 1.0;
+    if denom.abs() < 1e-6 {
+        u
+    } else {
+        (u / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Catmull-Rom spline interpolation matching Source 2 `C_OP_RenderRopes` (`decompile_2653.c`).
+pub(super) fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+pub(super) fn catmull_rom_vec3(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        catmull_rom_f32(p0[0], p1[0], p2[0], p3[0], t),
+        catmull_rom_f32(p0[1], p1[1], p2[1], p3[1], t),
+        catmull_rom_f32(p0[2], p1[2], p2[2], p3[2], t),
+    ]
+}
+
+pub(super) fn lattice_hash(x: i32, y: i32, z: i32, w: i32, salt: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x27d4_eb2d)
+        ^ (y as u32).wrapping_mul(0x1656_67b1)
+        ^ (z as u32).wrapping_mul(0x9e37_79b9)
+        ^ (w as u32).wrapping_mul(0x85eb_ca6b)
+        ^ salt.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    ((h >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+}
+
+pub(super) fn value_noise4(x: f32, y: f32, z: f32, w: f32, salt: u32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let zi = z.floor() as i32;
+    let wi = w.floor() as i32;
+    let fx = x - xi as f32;
+    let fy = y - yi as f32;
+    let fz = z - zi as f32;
+    let fw = w - wi as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let sw = fw * fw * (3.0 - 2.0 * fw);
+
+    let mut acc = 0.0f32;
+    for dw in 0..=1 {
+        let ww = if dw == 0 { 1.0 - sw } else { sw };
+        for dz in 0..=1 {
+            let wz = ww * if dz == 0 { 1.0 - sz } else { sz };
+            for dy in 0..=1 {
+                let wy = wz * if dy == 0 { 1.0 - sy } else { sy };
+                let n0 = lattice_hash(xi, yi + dy, zi + dz, wi + dw, salt);
+                let n1 = lattice_hash(xi + 1, yi + dy, zi + dz, wi + dw, salt);
+                acc += wy * (n0 + (n1 - n0) * sx);
+            }
+        }
+    }
+    acc
+}
+
+/// Coherent 4D vector noise field for `C_OP_VectorNoise` (`0x18019b970`), returning `[-1, 1]^3`.
+pub(super) fn coherent_noise3(pos_s2: [f32; 3], time: f32, scale: f32) -> [f32; 3] {
+    let px = pos_s2[0] * scale;
+    let py = pos_s2[1] * scale;
+    let pz = pos_s2[2] * scale;
+    let pt = time * (scale * 12.0).clamp(0.25, 2.5);
+    [
+        value_noise4(px, py, pz, pt, 1),
+        value_noise4(px + 31.7, py - 19.3, pz + 11.1, pt, 2),
+        value_noise4(px - 13.4, py + 47.2, pz - 29.8, pt, 3),
+    ]
+}
+
+pub(super) fn rand_unit_vec3(state: &mut u64) -> [f32; 3] {
+    let z = rand_range(state, -1.0, 1.0);
+    let a = rand_range(state, 0.0, std::f32::consts::TAU);
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    [r * a.cos(), z, r * a.sin()]
+}

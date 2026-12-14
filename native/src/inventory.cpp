@@ -110,6 +110,7 @@ volatile LONG g_injected = 0;
 
 SRWLOCK g_invLock = SRWLOCK_INIT;
 SRWLOCK g_typeCacheLock = SRWLOCK_INIT;
+SRWLOCK g_soNotifyLock = SRWLOCK_INIT;
 std::unordered_map<uint32_t, uint8_t*> g_virtualItems;
 std::unordered_map<uint32_t, VirtualItemMeta> g_virtualMeta;
 std::unordered_map<uint32_t, uint8_t> g_origSkipCombine;
@@ -447,6 +448,17 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
 
 void NotifyItemUpdated(uint8_t* inv, uint8_t* item) {
     if (!inv || !item || !g_SoUpdated) return;
+    SharedLock notifyLock(g_soNotifyLock);
+    bool alive = false;
+    {
+        SharedLock lock(g_invLock);
+        if (g_injected) {
+            const uint32_t def = ReadAt<uint32_t>(item, off::inventory::kEconItemDef);
+            auto it = g_virtualItems.find(def);
+            alive = (it != g_virtualItems.end() && it->second == item);
+        }
+    }
+    if (!alive) return;
     g_SoUpdated(inv, PtrAt(inv, off::inventory::kInvOwnerSoid), item, 4);
 }
 
@@ -1474,10 +1486,15 @@ void HookedSoCacheSubscribed(void* inv, const void* soid, void* soCache) {
 void HookedSoCacheUnsubscribed(void* inv, const void* soid) {
     uint8_t* local = LocalPlayerInventory();
     if (local && inv == local && SameSoid(local, soid)) {
-        UniqueLock lock(g_invLock);
-        g_virtualItems.clear();
-        g_virtualMeta.clear();
-        InterlockedExchange(&g_injected, 0);
+        UniqueLock notifyLock(g_soNotifyLock);
+        {
+            UniqueLock lock(g_invLock);
+            g_virtualItems.clear();
+            g_virtualMeta.clear();
+            InterlockedExchange(&g_injected, 0);
+        }
+        g_OrigSoCacheUnsub(inv, soid);
+        return;
     }
     g_OrigSoCacheUnsub(inv, soid);
 }
