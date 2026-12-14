@@ -11,6 +11,7 @@ struct X64Insn {
     bool hasRipRel = false;     // ModRM mod==0 rm==5 (disp32 relative to next RIP)
     bool hasRel32 = false;      // E8 call / E9 jmp / 0F 8x jcc rel32
     bool hasShortBranch = false; // EB / 7x / E0..E3 rel8 (cannot cross trampoline)
+    bool isTerminator = false;  // RET / INT3 (function boundary / padding)
     uint8_t dispOff = 0;        // offset of int32 displacement within instruction
 };
 

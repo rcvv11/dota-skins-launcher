@@ -113,10 +113,12 @@ using PurgeFn = void (*)(void* self, int allocatedSize);
 extern PurgeFn g_Purge;
 
 inline const char* BufStr_Get(void* s) {
+    if (!s) return "";
     uint32_t alloc = *reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(s) + 4);
     if (alloc & 0x40000000u) return reinterpret_cast<const char*>(s) + 8;
     if ((alloc & 0x3FFFFFFFu) == 0) return "";
-    return *reinterpret_cast<const char**>(reinterpret_cast<char*>(s) + 8);
+    const char* p = *reinterpret_cast<const char**>(reinterpret_cast<char*>(s) + 8);
+    return p ? p : "";
 }
 
 struct StackBufferString {

@@ -1,4 +1,5 @@
 #include "state.h"
+#include "gc_proto.h"
 #include "hook.h"
 #include "offsets.h"
 
@@ -109,6 +110,7 @@ volatile LONG g_nativeInvReady = 0;
 volatile LONG g_injected = 0;
 
 SRWLOCK g_invLock = SRWLOCK_INIT;
+SRWLOCK g_injectLock = SRWLOCK_INIT;
 SRWLOCK g_typeCacheLock = SRWLOCK_INIT;
 SRWLOCK g_soNotifyLock = SRWLOCK_INIT;
 std::unordered_map<uint32_t, uint8_t*> g_virtualItems;
@@ -137,200 +139,7 @@ bool SameSoid(const uint8_t* inv, const void* soid) {
            ReadAt<uint16_t>(soid, 0x0A) == ReadAt<uint16_t>(inv, off::inventory::kInvOwnerType);
 }
 
-// --- Minimal protobuf reader for GC firewall ---
-
-bool ReadVarint(const uint8_t* data, size_t len, size_t& pos, uint64_t& out) {
-    out = 0;
-    int shift = 0;
-    while (pos < len && shift < 64) {
-        uint8_t b = data[pos++];
-        out |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-        if ((b & 0x80u) == 0) return true;
-        shift += 7;
-    }
-    return false;
-}
-
-bool PackedVarintsContainVirtualId(const uint8_t* data, size_t len) {
-    if (!data || len < 5) return false;
-    size_t pos = 0;
-    bool hit = false;
-    while (pos < len) {
-        uint64_t v = 0;
-        if (!ReadVarint(data, len, pos, v)) return false;
-        if (IsVirtualItemId(v)) hit = true;
-    }
-    return hit;
-}
-
-bool PackedFixed64ContainsVirtualId(const uint8_t* data, size_t len) {
-    if (!data || len < 8 || (len % 8) != 0) return false;
-    for (size_t pos = 0; pos < len; pos += 8) {
-        uint64_t v = 0;
-        memcpy(&v, data + pos, 8);
-        if (IsVirtualItemId(v)) return true;
-    }
-    return false;
-}
-
-// Fail-closed at top level (depth == 0) and on excessive nesting (> 16).
-// Inside length-delimited fields (depth > 0), checks packed varints, packed
-// fixed64, and nested submessages without false-positiving on UTF-8 strings.
-bool ProtoContainsVirtualId(const uint8_t* data, size_t len, int depth = 0) {
-    if (!data || !len) return false;
-    if (depth > 16) return true;
-    const bool failClosed = (depth == 0);
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!ReadVarint(data, len, pos, tag)) return failClosed;
-        const uint32_t wire = static_cast<uint32_t>(tag & 7u);
-        if (wire == 0) {
-            uint64_t v = 0;
-            if (!ReadVarint(data, len, pos, v)) return failClosed;
-            if (IsVirtualItemId(v)) return true;
-        } else if (wire == 1) {
-            if (pos + 8 > len) return failClosed;
-            uint64_t v = 0;
-            memcpy(&v, data + pos, 8);
-            pos += 8;
-            if (IsVirtualItemId(v)) return true;
-        } else if (wire == 2) {
-            uint64_t subLen = 0;
-            if (!ReadVarint(data, len, pos, subLen) || subLen > len - pos) return failClosed;
-            const uint8_t* sub = data + pos;
-            const size_t n = static_cast<size_t>(subLen);
-            if (PackedVarintsContainVirtualId(sub, n) ||
-                PackedFixed64ContainsVirtualId(sub, n) ||
-                (n >= 2 && ProtoContainsVirtualId(sub, n, depth + 1))) {
-                return true;
-            }
-            pos += n;
-        } else if (wire == 5) {
-            if (pos + 4 > len) return failClosed;
-            pos += 4;
-        } else {
-            return failClosed;
-        }
-    }
-    return false;
-}
-
-bool RawContainsVirtualId(const uint8_t* data, size_t len) {
-    if (!data || len < 8) return false;
-    for (size_t i = 0; i + 8 <= len; i++) {
-        uint64_t v = 0;
-        memcpy(&v, data + i, 8);
-        if (IsVirtualItemId(v)) return true;
-    }
-    return false;
-}
-
-struct EquipChange {
-    uint64_t itemId = 0;
-    uint32_t newClass = 0;
-    uint32_t newSlot = 0xFFFFu;
-    uint32_t styleIndex = 0xFFu;
-};
-
-bool DecodeAdjustEquip(const uint8_t* data, size_t len, EquipChange& out) {
-    out = {};
-    bool hasClass = false;
-    bool hasSlot = false;
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!ReadVarint(data, len, pos, tag)) return false;
-        const uint32_t field = static_cast<uint32_t>(tag >> 3);
-        const uint32_t wire = static_cast<uint32_t>(tag & 7u);
-        if (wire == 0) {
-            uint64_t v = 0;
-            if (!ReadVarint(data, len, pos, v)) return false;
-            if (field == 1) out.itemId = v;
-            else if (field == 2) { out.newClass = static_cast<uint32_t>(v); hasClass = true; }
-            else if (field == 3) { out.newSlot = static_cast<uint32_t>(v); hasSlot = true; }
-            else if (field == 4) out.styleIndex = static_cast<uint32_t>(v);
-        } else if (wire == 1) {
-            if (pos + 8 > len) return false;
-            pos += 8;
-        } else if (wire == 2) {
-            uint64_t n = 0;
-            if (!ReadVarint(data, len, pos, n) || n > len - pos) return false;
-            pos += static_cast<size_t>(n);
-        } else if (wire == 5) {
-            if (pos + 4 > len) return false;
-            pos += 4;
-        } else {
-            return false;
-        }
-    }
-    return out.itemId != 0 || (hasClass && hasSlot);
-}
-
-bool DecodeEquipItems(const uint8_t* data, size_t len, std::vector<EquipChange>& out) {
-    out.clear();
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!ReadVarint(data, len, pos, tag)) return false;
-        const uint32_t field = static_cast<uint32_t>(tag >> 3);
-        const uint32_t wire = static_cast<uint32_t>(tag & 7u);
-        if (wire == 2 && field == 1) {
-            uint64_t n = 0;
-            if (!ReadVarint(data, len, pos, n) || n > len - pos) return false;
-            EquipChange ch;
-            if (DecodeAdjustEquip(data + pos, static_cast<size_t>(n), ch)) out.push_back(ch);
-            pos += static_cast<size_t>(n);
-        } else if (wire == 0) {
-            uint64_t v = 0;
-            if (!ReadVarint(data, len, pos, v)) return false;
-        } else if (wire == 1) {
-            if (pos + 8 > len) return false;
-            pos += 8;
-        } else if (wire == 2) {
-            uint64_t n = 0;
-            if (!ReadVarint(data, len, pos, n) || n > len - pos) return false;
-            pos += static_cast<size_t>(n);
-        } else if (wire == 5) {
-            if (pos + 4 > len) return false;
-            pos += 4;
-        } else {
-            return false;
-        }
-    }
-    return !out.empty();
-}
-
-bool DecodeSetItemStyle(const uint8_t* data, size_t len, uint64_t& itemId, uint32_t& styleIndex) {
-    itemId = 0;
-    styleIndex = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!ReadVarint(data, len, pos, tag)) return false;
-        const uint32_t field = static_cast<uint32_t>(tag >> 3);
-        const uint32_t wire = static_cast<uint32_t>(tag & 7u);
-        if (wire == 0) {
-            uint64_t v = 0;
-            if (!ReadVarint(data, len, pos, v)) return false;
-            if (field == 1) itemId = v;
-            else if (field == 2) styleIndex = static_cast<uint32_t>(v);
-        } else if (wire == 1) {
-            if (pos + 8 > len) return false;
-            pos += 8;
-        } else if (wire == 2) {
-            uint64_t n = 0;
-            if (!ReadVarint(data, len, pos, n) || n > len - pos) return false;
-            pos += static_cast<size_t>(n);
-        } else if (wire == 5) {
-            if (pos + 4 > len) return false;
-            pos += 4;
-        } else {
-            return false;
-        }
-    }
-    return itemId != 0;
-}
+// Protobuf reader/decoder helpers live in gc_proto.h / gc_proto.cpp.
 
 // --- Preset state helpers ---
 
@@ -460,10 +269,6 @@ void NotifyItemUpdated(uint8_t* inv, uint8_t* item) {
     }
     if (!alive) return;
     g_SoUpdated(inv, PtrAt(inv, off::inventory::kInvOwnerSoid), item, 4);
-}
-
-bool IsEmptyItemId(uint64_t id) {
-    return id == 0 || id == ~0ull;
 }
 
 bool HasEquippedVirtualAt(uint32_t heroClass, uint32_t slot) {
@@ -712,11 +517,8 @@ bool HookedBSendMessage(void* gcClient, uint32_t unMsgType, const uint8_t* pubDa
         }
     }
 
-    const bool leaksVirtual = isProto
-        ? (ProtoContainsVirtualId(hdr, hdrLen) || ProtoContainsVirtualId(body, bodyLen))
-        : RawContainsVirtualId(pubData, cubData);
-    if (leaksVirtual) {
-        Log("[!] GC firewall blocked msg %u (%u bytes) referencing virtual item", msgId, cubData);
+    if (GcPacketLeaksVirtualId(isProto, pubData, cubData)) {
+        Log("[!] GC firewall blocked msg %u (%u bytes) referencing virtual item or malformed framing", msgId, cubData);
         return false;
     }
 
@@ -975,6 +777,19 @@ std::string ReadDefStringLower(const uint8_t* itemDef, size_t offset) {
     return out;
 }
 
+std::string ReadDefStringLowerFast(const uint8_t* itemDef, size_t offset) {
+    if (!PlausiblePtr(itemDef)) return {};
+    const char* raw = ReadAt<const char*>(itemDef, offset);
+    if (!PlausiblePtr(raw) || !raw[0]) return {};
+    std::string out;
+    out.reserve(32);
+    for (size_t i = 0; i < 128 && raw[i]; i++) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    return out;
+}
+
 bool ContainsAnyToken(const std::string& value, const char* const* tokens, size_t count) {
     if (value.empty()) return false;
     for (size_t i = 0; i < count; i++) {
@@ -993,11 +808,11 @@ bool ShouldInjectDef(uint32_t def, const uint8_t* itemDef, const std::unordered_
     const uint8_t typeFlags = ReadAt<uint8_t>(itemDef, off::inventory::kDefTypeFlags);
     if ((typeFlags & 0xC0u) != 0) return false;  // supply_crate (treasures) and keys
 
-    const std::string itemSlot = ReadDefStringLower(itemDef, off::inventory::kDefItemSlot);
+    const std::string itemSlot = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemSlot);
     if (itemSlot == "none") return false;
 
-    const std::string itemClass = ReadDefStringLower(itemDef, off::inventory::kDefItemClass);
-    const std::string prefab = ReadDefStringLower(itemDef, off::inventory::kDefPrefab);
+    const std::string itemClass = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemClass);
+    const std::string prefab = ReadDefStringLowerFast(itemDef, off::inventory::kDefPrefab);
 
     static constexpr const char* kBlockedClasses[] = {
         "supply_crate", "treasure", "chest", "crate", "capsule", "bundle", "gem",
@@ -1039,7 +854,7 @@ bool IsBaseSocketableDef(const uint8_t* itemDef) {
     if (heroId <= 0) return false;
     const uint8_t typeFlags = ReadAt<uint8_t>(itemDef, off::inventory::kDefTypeFlags);
     if ((typeFlags & 0x02u) != 0) return false;  // taunts
-    const std::string itemSlot = ReadDefStringLower(itemDef, off::inventory::kDefItemSlot);
+    const std::string itemSlot = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemSlot);
     static constexpr const char* kNonSocketableSlots[] = {
         "taunt", "voice", "persona_selector", "ability_effects", "loading_screen",
         "emoticon", "action_item", "cursor_pack", "music", "announcer", "mega_kills",
@@ -1188,6 +1003,9 @@ bool VerifySchemaOffsets(const std::unordered_map<uint32_t, const uint8_t*>& sch
 
 void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed) {
     if (!g_nativeInvReady || !inv || !soCache || !g_GetItemSchema || !g_FindTypeCache) return;
+    UniqueLock injectLock(g_injectLock);
+    if (alreadySubscribed && InterlockedCompareExchange(&g_injected, 0, 0) != 0) return;
+    const ULONGLONG t0 = GetTickCount64();
     void* schema = g_GetItemSchema();
     if (!schema) return;
 
@@ -1311,13 +1129,16 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         }
     }
 
+    size_t addedToCache = 0;
     if (!created.empty()) {
         UniqueLock tcLock(g_typeCacheLock);
         tc = g_FindTypeCache(soCache, 1);
         size_t startIdx = 0;
         if (!tc) {
             auto addClean = reinterpret_cast<CacheAddCleanFn>((*reinterpret_cast<void***>(soCache))[3]);
-            addClean(soCache, created[0]);
+            if (addClean(soCache, created[0])) {
+                addedToCache = 1;
+            }
             startIdx = 1;
             tc = g_FindTypeCache(soCache, 1);
         }
@@ -1329,21 +1150,26 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
             for (size_t i = startIdx; i < created.size(); i++) {
                 tcAddClean(tc, created[i]);
             }
+            addedToCache = created.size();
         }
     }
 
+    size_t totalVirtual = 0;
     {
         UniqueLock lock(g_invLock);
         g_virtualItems = std::move(existingVirtual);
         g_virtualMeta = std::move(newMeta);
-        for (uint8_t* item : created) {
+        for (size_t i = 0; i < addedToCache; i++) {
+            uint8_t* item = created[i];
             g_virtualItems[ReadAt<uint32_t>(item, off::inventory::kEconItemDef)] = item;
         }
+        totalVirtual = g_virtualItems.size();
     }
 
-    if (alreadySubscribed && !created.empty() && g_InsertById && g_OnItemAdded) {
+    if (alreadySubscribed && addedToCache > 0 && g_InsertById && g_OnItemAdded) {
         void* mapById = PtrAt(inv, off::inventory::kInvMapById);
-        for (uint8_t* item : created) {
+        for (size_t i = 0; i < addedToCache; i++) {
+            uint8_t* item = created[i];
             uint64_t id = ReadAt<uint64_t>(item, off::inventory::kEconItemId);
             void* ptr = item;
             g_InsertById(mapById, &id, &ptr, nullptr);
@@ -1352,7 +1178,7 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         if (g_PostInvUpdate) g_PostInvUpdate(inv);
     }
 
-    if (created.empty() && g_virtualItems.empty()) {
+    if (addedToCache == 0 && totalVirtual == 0) {
         Log("[*] Native inventory: schema not ready yet (maxIdx=%d, real=%zu), will retry",
             maxIdx, realOwnedDefs.size());
         return;
@@ -1362,8 +1188,9 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
     g_lastSyncedSocketVer = socketVer;
     InterlockedExchange(&g_injected, 1);
     InvalidateEquippedSetCache();
-    Log("[+] Native inventory: injected %zu virtual items (%zu socketed, %zu real preserved, %s)",
-        created.size(), socketedCount, realOwnedDefs.size(), alreadySubscribed ? "mid-session" : "on-subscribe");
+    Log("[+] Native inventory: injected %zu virtual items (%zu socketed, %zu real preserved, %s, %llu ms)",
+        created.size(), socketedCount, realOwnedDefs.size(), alreadySubscribed ? "mid-session" : "on-subscribe",
+        static_cast<unsigned long long>(GetTickCount64() - t0));
 }
 
 void VirtualInventorySyncGems(uint8_t* inv) {

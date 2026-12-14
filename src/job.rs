@@ -72,6 +72,8 @@ pub fn spawn(plan: Plan, ctx: egui::Context) -> Receiver<Msg> {
 }
 
 fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
+    static APPLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     dota::check_installation(&plan.dota_exe)?;
     let was_running = dota::is_running();
 
@@ -676,7 +678,7 @@ fn run_in_memory(
     weather: Option<u32>,
     river: Option<u32>,
     no_combine: bool,
-    mut skipped: Vec<crate::extract::Skip>,
+    skipped: Vec<crate::extract::Skip>,
     was_running: bool,
     step: &dyn Fn(&str),
 ) -> Result<String, String> {
@@ -691,8 +693,9 @@ fn run_in_memory(
         plan.hero_items.iter().filter(|h| h.slot == "persona_selector").map(|h| h.item.name.clone()).collect();
     let rules = crate::inject::write_config(reqs, &lines, hero_of, &personas, &plan.menu_only)?;
     crate::picks::trace("  swap table written");
+    let mut mem_skipped: Vec<crate::extract::Skip> = Vec::new();
     if !plan.install.files.is_empty() {
-        skipped.push(crate::extract::Skip::new(crate::tr!("Свои файлы", "Own files"), crate::tr!("в режиме «в памяти» не применяются", "do not apply in memory mode")));
+        mem_skipped.push(crate::extract::Skip::new(crate::tr!("Свои файлы", "Own files"), crate::tr!("в режиме «в памяти» не применяются", "do not apply in memory mode")));
     }
     // Files left by the file mode would apply on top of the table.
     if apply::clear_mod(&plan.install.mod_dir).is_ok() {
@@ -702,14 +705,14 @@ fn run_in_memory(
     if let Some(game_dir) = vpk::game_dir_from_exe(&plan.dota_exe) {
         // the DLL shows the emblem on your hero: the selection ring stays the game's own
         if let Err(e) = crate::autoexec::keep_ring(&game_dir, false) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Кольцо эмблемы", "Emblem ring"), e));
+            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Кольцо эмблемы", "Emblem ring"), e));
         }
         // Weather & river vial: no file to swap, the game turns them on by their type.
         if let Err(e) = crate::autoexec::keep_weather(&game_dir, weather) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Погода", "Weather"), e));
+            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Погода", "Weather"), e));
         }
         if let Err(e) = crate::autoexec::keep_river(&game_dir, river) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Эликсир реки", "River vial"), e));
+            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Эликсир реки", "River vial"), e));
         }
         // dota_combine_models is not a console variable in the release game: the line
         // did nothing. Kept only to take an old line out of autoexec.cfg.
@@ -718,6 +721,7 @@ fn run_in_memory(
     }
 
     let _ = (rules, &skipped);
+    let note = skipped_note(&mem_skipped);
     if was_running && !plan.restart {
         step(crate::tr!("Передаю пресет в запущенную Dota…", "Passing the preset to the running Dota…"));
         crate::inject::apply_to_running()?;
@@ -725,11 +729,18 @@ fn run_in_memory(
         if empty_slots > 0 {
             msg.push_str(&crate::trf!(", предметы для пустых слотов ({empty_slots}) появятся после перезапуска Dota", ", items for empty slots ({empty_slots}) appear after Dota restarts"));
         }
+        if let Some(note) = note {
+            msg.push_str(&note);
+        }
         return Ok(msg);
     }
     crate::schema_mount::remember_loaded(&plan.dota_exe);
     crate::inject::launch_and_inject(&plan.dota_exe, &gsi::with_launch_flag(&plan.launch_args), step)?;
-    Ok(crate::tr!("Dota 2 успешно запущена", "Dota 2 launched successfully").into())
+    let mut msg = String::from(crate::tr!("Dota 2 успешно запущена", "Dota 2 launched successfully"));
+    if let Some(note) = note {
+        msg.push_str(&note);
+    }
+    Ok(msg)
 }
 
 /// " – not applied: A, B" (in the UI language) or `None` when nothing was skipped.

@@ -56,27 +56,31 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     keptData = data;
     g_clientRdata = &keptRdata;
     g_clientData = &keptData;
+    if (ok) {
+        g_ih = o;
+        if (!g_entityList) g_entityList = list;
+        InterlockedExchange(&g_itemHostsReady, 1);
+    }
+    // Hook Personas + NativeInventory first so SoCacheSubscribed is intercepted before GC connects,
+    // avoiding a multi-second mid-session inventory injection stall on the main UI thread.
+    ResolvePersonas(text, rdata, data);
+    ResolveNativeInventory((const uint8_t*)cl, text, rdata, data);
     ResolveParticles((const uint8_t*)cl, text, rdata, data);
     ResolveProjectiles(text, rdata);
     ResolveAbilityIcons((const uint8_t*)cl, text, rdata, data);
-    ResolveUiState(text, rdata, data);
+    ResolveUiState((const uint8_t*)cl, text, rdata, data);
     ResolveWeather(cl, text, rdata);
     ResolveTerrainAndHud(text);
     ResolveShaders(text);
     ResolveMatGroups(text, rdata);
     ResolveGems(text, rdata, data);
-    ResolvePersonas(text, rdata, data);
     ResolveCosmeticPicker(text, rdata);
-    ResolveNativeInventory((const uint8_t*)cl, text, rdata, data);
     ResolveStances(text, rdata, data);
     ResolvePersonaEvent(text);
     // the function asserting "CSkeletonInstance::SetModel"
     g_SkeletonSetModel = (SkeletonSetModelFn)FunctionStart(FindRipRef(text, FindString(rdata, "CSkeletonInstance::SetModel")));
     Log("[%c] Live models: CSkeletonInstance::SetModel %p", g_SkeletonSetModel ? '+' : '-', (void*)g_SkeletonSetModel);
     if (!ok) return 1;
-    g_ih = o;
-    if (!g_entityList) g_entityList = list;
-    InterlockedExchange(&g_itemHostsReady, 1);
     return 0;
 }
 
@@ -654,9 +658,12 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
             const uint8_t* ent = (const uint8_t*)desc->entity;
             const uint8_t* holder = ent;
             const uint8_t* node = nullptr;
-            if (!ModelOf(ent, &node).empty() && node) {
+            if (g_itemHostsReady && !ModelOf(ent, &node).empty() && node && g_ih.parent >= 0 && g_ih.owner >= 0) {
                 const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-                if (parentNode) holder = *(const uint8_t* const*)(parentNode + g_ih.owner);
+                if (PlausiblePtr(parentNode)) {
+                    const uint8_t* parentHolder = *(const uint8_t* const*)(parentNode + g_ih.owner);
+                    if (PlausiblePtr(parentHolder)) holder = parentHolder;
+                }
             }
             int index = EntityIndexOf(holder);
             bool mine = false;
@@ -886,12 +893,13 @@ void MatchGlowTick() {
     bool fresh = version != g_matchFxVersion || gemVer != g_matchFxGemVersion;
     g_matchFxVersion = version;
     g_matchFxGemVersion = gemVer;
-    if (hero && !g_heroUnit.empty() && !fresh) {
+    const std::string heroUnit = GetHeroUnit();
+    if (hero && !heroUnit.empty() && !fresh) {
         for (size_t gi = 0; gi < defs.size(); gi++) {
             auto& d = defs[gi];
             if (QuickNpc(d.npc)) continue;
             // "*": an effect for whichever hero you play (the emblem)
-            if (d.npc != g_heroUnit && d.npc != "*") continue;
+            if (d.npc != heroUnit && d.npc != "*") continue;
             if (d.place == 1) continue;  // the item spawns it in the menu's preview only
             const ItemHost* host = nullptr;
             for (auto& h : hosts)
@@ -929,7 +937,7 @@ void MatchGlowTick() {
                     SharedLock lock(g_rulesLock);
                     local = g_localNpc;
                 }
-                if (d.npc != local && d.npc != g_heroUnit) continue;
+                if (d.npc != local && d.npc != heroUnit) continue;
                 const std::string& fx = d.fx;
                 std::string key = "h" + std::to_string(h.handle) + "|" + fx;
                 alive.insert(key);

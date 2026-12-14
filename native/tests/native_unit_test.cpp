@@ -1,0 +1,255 @@
+#include "common.h"
+#include "gc_proto.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failed = 0;
+
+void Expect(bool cond, const char* expr, int line) {
+    if (!cond) {
+        fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+        g_failed++;
+    }
+}
+
+#define EXPECT(cond) Expect((cond), #cond, __LINE__)
+
+void PushVarint(std::vector<uint8_t>& out, uint64_t v) {
+    while (v >= 0x80u) {
+        out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+    }
+    out.push_back(static_cast<uint8_t>(v));
+}
+
+void PushFieldVarint(std::vector<uint8_t>& out, uint32_t field, uint64_t v) {
+    PushVarint(out, (static_cast<uint64_t>(field) << 3) | 0u);
+    PushVarint(out, v);
+}
+
+void PushFieldFixed64(std::vector<uint8_t>& out, uint32_t field, uint64_t v) {
+    PushVarint(out, (static_cast<uint64_t>(field) << 3) | 1u);
+    uint8_t b[8];
+    memcpy(b, &v, 8);
+    out.insert(out.end(), b, b + 8);
+}
+
+void PushFieldBytes(std::vector<uint8_t>& out, uint32_t field, const std::vector<uint8_t>& bytes) {
+    PushVarint(out, (static_cast<uint64_t>(field) << 3) | 2u);
+    PushVarint(out, bytes.size());
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+std::vector<uint8_t> MakeGcProtoPacket(uint32_t msgId, const std::vector<uint8_t>& hdr,
+                                       const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> pkt(8, 0);
+    uint32_t rawType = msgId | 0x80000000u;
+    uint32_t hl = static_cast<uint32_t>(hdr.size());
+    memcpy(pkt.data(), &rawType, 4);
+    memcpy(pkt.data() + 4, &hl, 4);
+    pkt.insert(pkt.end(), hdr.begin(), hdr.end());
+    pkt.insert(pkt.end(), body.begin(), body.end());
+    return pkt;
+}
+
+void TestVirtualItemIds() {
+    const uint64_t virt = dsl::kVirtualItemIdTag | 4098ULL;
+    EXPECT(dsl::IsVirtualItemId(virt));
+    EXPECT(dsl::VirtualItemDef(virt) == 4098u);
+    EXPECT(!dsl::IsVirtualItemId(0));
+    EXPECT(!dsl::IsVirtualItemId(4098ULL));
+    EXPECT(!dsl::IsVirtualItemId(0x000D520000004098ULL));
+    EXPECT(dsl::IsEmptyItemId(0));
+    EXPECT(dsl::IsEmptyItemId(~0ull));
+    EXPECT(!dsl::IsEmptyItemId(virt));
+}
+
+void TestProtoFirewall() {
+    const uint64_t virt = dsl::kVirtualItemIdTag | 12345ULL;
+    const uint64_t realId = 9876543210123ULL;
+
+    // Clean protobuf with real item ID and UTF-8 string
+    std::vector<uint8_t> clean;
+    PushFieldVarint(clean, 1, realId);
+    std::string text = "Hello Dota 2 UTF-8 \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82";
+    PushFieldBytes(clean, 2, std::vector<uint8_t>(text.begin(), text.end()));
+    EXPECT(!dsl::ProtoContainsVirtualId(clean.data(), clean.size()));
+
+    // Direct varint virtual ID
+    std::vector<uint8_t> directVarint;
+    PushFieldVarint(directVarint, 1, virt);
+    EXPECT(dsl::ProtoContainsVirtualId(directVarint.data(), directVarint.size()));
+
+    // Direct fixed64 virtual ID
+    std::vector<uint8_t> directFixed;
+    PushFieldFixed64(directFixed, 3, virt);
+    EXPECT(dsl::ProtoContainsVirtualId(directFixed.data(), directFixed.size()));
+
+    // Packed varint virtual ID
+    std::vector<uint8_t> packedVarint;
+    PushVarint(packedVarint, realId);
+    PushVarint(packedVarint, virt);
+    std::vector<uint8_t> msgPackedVarint;
+    PushFieldBytes(msgPackedVarint, 4, packedVarint);
+    EXPECT(dsl::ProtoContainsVirtualId(msgPackedVarint.data(), msgPackedVarint.size()));
+
+    // Packed fixed64 virtual ID
+    std::vector<uint8_t> packedFixed(16, 0);
+    memcpy(packedFixed.data(), &realId, 8);
+    memcpy(packedFixed.data() + 8, &virt, 8);
+    std::vector<uint8_t> msgPackedFixed;
+    PushFieldBytes(msgPackedFixed, 5, packedFixed);
+    EXPECT(dsl::ProtoContainsVirtualId(msgPackedFixed.data(), msgPackedFixed.size()));
+
+    // Nested submessage containing virtual ID
+    std::vector<uint8_t> nested;
+    PushFieldBytes(nested, 2, directVarint);
+    EXPECT(dsl::ProtoContainsVirtualId(nested.data(), nested.size()));
+
+    // Truncated top-level proto fails closed
+    std::vector<uint8_t> truncated = {0x08, 0xFF, 0xFF};
+    EXPECT(dsl::ProtoContainsVirtualId(truncated.data(), truncated.size()));
+
+    // Invalid wire type (6) at top level fails closed
+    std::vector<uint8_t> badWire = {0x0E};
+    EXPECT(dsl::ProtoContainsVirtualId(badWire.data(), badWire.size()));
+
+    // Excessive nesting (> 16) fails closed
+    std::vector<uint8_t> deep = clean;
+    for (int i = 0; i < 18; i++) {
+        std::vector<uint8_t> wrap;
+        PushFieldBytes(wrap, 1, deep);
+        deep = std::move(wrap);
+    }
+    EXPECT(dsl::ProtoContainsVirtualId(deep.data(), deep.size()));
+}
+
+void TestGcPacketFramingFirewall() {
+    const uint64_t virt = dsl::kVirtualItemIdTag | 777ULL;
+    std::vector<uint8_t> cleanHdr;
+    PushFieldVarint(cleanHdr, 1, 123456);
+    std::vector<uint8_t> cleanBody;
+    PushFieldVarint(cleanBody, 1, 999999);
+    std::vector<uint8_t> virtBody;
+    PushFieldVarint(virtBody, 1, virt);
+
+    // Valid clean proto packet passes
+    auto okPkt = MakeGcProtoPacket(2569, cleanHdr, cleanBody);
+    EXPECT(!dsl::GcPacketLeaksVirtualId(true, okPkt.data(), static_cast<uint32_t>(okPkt.size())));
+
+    // Valid proto packet with virtual ID in body is blocked
+    auto leakBodyPkt = MakeGcProtoPacket(2569, cleanHdr, virtBody);
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, leakBodyPkt.data(), static_cast<uint32_t>(leakBodyPkt.size())));
+
+    // Valid proto packet with virtual ID in header is blocked
+    auto leakHdrPkt = MakeGcProtoPacket(2569, virtBody, cleanBody);
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, leakHdrPkt.data(), static_cast<uint32_t>(leakHdrPkt.size())));
+
+    // CRITICAL REGRESSION: malformed proto framing (< 8 bytes) MUST fail closed!
+    uint8_t shortBuf[4] = {0x01, 0x02, 0x03, 0x04};
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, shortBuf, 4));
+
+    // CRITICAL REGRESSION: overflowing header length (8 + hl > cubData) MUST fail closed!
+    std::vector<uint8_t> badHlPkt = okPkt;
+    uint32_t hugeHl = 0xFFFFFFF0u;
+    memcpy(badHlPkt.data() + 4, &hugeHl, 4);
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, badHlPkt.data(), static_cast<uint32_t>(badHlPkt.size())));
+
+    uint32_t slightlyTooBigHl = static_cast<uint32_t>(badHlPkt.size());
+    memcpy(badHlPkt.data() + 4, &slightlyTooBigHl, 4);
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, badHlPkt.data(), static_cast<uint32_t>(badHlPkt.size())));
+
+    // Null pointer with non-zero length fails closed; 0 bytes passes
+    EXPECT(dsl::GcPacketLeaksVirtualId(true, nullptr, 16));
+    EXPECT(!dsl::GcPacketLeaksVirtualId(true, nullptr, 0));
+
+    // Non-proto raw scan catches unaligned virtual ID
+    std::vector<uint8_t> raw(12, 0xAA);
+    memcpy(raw.data() + 3, &virt, 8);
+    EXPECT(dsl::GcPacketLeaksVirtualId(false, raw.data(), static_cast<uint32_t>(raw.size())));
+    std::vector<uint8_t> cleanRaw(16, 0x11);
+    EXPECT(!dsl::GcPacketLeaksVirtualId(false, cleanRaw.data(), static_cast<uint32_t>(cleanRaw.size())));
+}
+
+void TestEquipDecoders() {
+    const uint64_t virt = dsl::kVirtualItemIdTag | 4098ULL;
+
+    std::vector<uint8_t> adj;
+    PushFieldVarint(adj, 1, virt);
+    PushFieldVarint(adj, 2, 14);
+    PushFieldVarint(adj, 3, 2);
+    PushFieldVarint(adj, 4, 1);
+
+    dsl::EquipChange single;
+    EXPECT(dsl::DecodeAdjustEquip(adj.data(), adj.size(), single));
+    EXPECT(single.itemId == virt);
+    EXPECT(single.newClass == 14u);
+    EXPECT(single.newSlot == 2u);
+    EXPECT(single.styleIndex == 1u);
+
+    std::vector<uint8_t> batch;
+    PushFieldBytes(batch, 1, adj);
+    std::vector<dsl::EquipChange> changes;
+    EXPECT(dsl::DecodeEquipItems(batch.data(), batch.size(), changes));
+    EXPECT(changes.size() == 1);
+    EXPECT(changes[0].itemId == virt);
+
+    std::vector<uint8_t> setStyle;
+    PushFieldVarint(setStyle, 1, virt);
+    PushFieldVarint(setStyle, 2, 3);
+    uint64_t itemId = 0;
+    uint32_t styleIdx = 0;
+    EXPECT(dsl::DecodeSetItemStyle(setStyle.data(), setStyle.size(), itemId, styleIdx));
+    EXPECT(itemId == virt);
+    EXPECT(styleIdx == 3u);
+}
+
+void TestCommonHelpers() {
+    // JsonWriter escapes control chars, quotes, and UTF-8 U+2028 / U+2029
+    dsl::JsonWriter jw;
+    jw.BeginObject();
+    jw.Key("s");
+    std::string withLsPs = "a\"b\nc\xE2\x80\xA8" "d\xE2\x80\xA9" "e";
+    jw.String(withLsPs);
+    jw.EndObject();
+    EXPECT(jw.Str() == "{\"s\":\"a\\\"b\\nc\\u2028d\\u2029e\"}");
+
+    EXPECT(dsl::Normalize("  Models\\Heroes\\Axe.VMDL \r") == "models/heroes/axe.vmdl");
+    auto parts = dsl::Split("a|b||c", '|');
+    EXPECT(parts.size() == 4 && parts[0] == "a" && parts[1] == "b" && parts[2].empty() && parts[3] == "c");
+
+    // BufStr_Get safety on null / empty / heap-null / inline
+    EXPECT(std::string(dsl::BufStr_Get(nullptr)).empty());
+    struct FakeBufStr {
+        uint32_t len;
+        uint32_t alloc;
+        const char* ptr;
+    };
+    FakeBufStr heapNull{0, 16, nullptr};
+    EXPECT(std::string(dsl::BufStr_Get(&heapNull)).empty());
+    const char* sample = "models/test.vmdl";
+    FakeBufStr heapValid{16, 32, sample};
+    EXPECT(std::string(dsl::BufStr_Get(&heapValid)) == sample);
+}
+
+}  // namespace
+
+int main() {
+    TestVirtualItemIds();
+    TestProtoFirewall();
+    TestGcPacketFramingFirewall();
+    TestEquipDecoders();
+    TestCommonHelpers();
+    if (g_failed) {
+        fprintf(stderr, "%d native unit test(s) failed\n", g_failed);
+        return 1;
+    }
+    printf("All native unit tests passed!\n");
+    return 0;
+}

@@ -180,7 +180,7 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
     if (isVmdl) LoadStandInNow(rs, name);
 
     if (isVmdl && (g_inMenu || g_preGame) && g_SetResourceName && g_BlockingLoad &&
-        !t_inJitLoad && CurrentUiState() != kUiLoading) {
+        !t_inJitLoad && GetCurrentThreadId() == g_mainThread && CurrentUiState() != kUiLoading) {
         std::string path = Normalize(cur);
         if (path.size() > 2 && path.compare(path.size() - 2, 2, "_c") == 0) path.resize(path.size() - 2);
         if (path.size() > 5 && path.compare(0, kOwnPrefixLen, kOwnPrefix) != 0 &&

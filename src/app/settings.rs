@@ -23,6 +23,7 @@ impl LauncherApp {
         let can_delete = self.profiles.len() > 1;
         let mut activate: Option<usize> = None;
         let mut action: Option<(usize, PresetMenuAction)> = None;
+        let active_idx = self.active_index();
         for (i, profile) in self.profiles.iter().enumerate() {
             let (clicked, menu_act) = profile_row(
                 ui,
@@ -30,7 +31,7 @@ impl LauncherApp {
                 i,
                 &profile.name,
                 profile.skins.len(),
-                i == self.active,
+                i == active_idx,
                 can_delete,
             );
             if clicked {

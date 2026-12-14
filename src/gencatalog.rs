@@ -10,10 +10,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ITEMS_URL: &str =
     "https://raw.githubusercontent.com/dotabuff/d2vpkr/master/dota/scripts/items/items_game.txt";
@@ -532,7 +535,8 @@ fn download_to(url: &str, path: &Path) -> Result<(), String> {
 
     // curl.exe first: Steam's limiter rejects some TLS fingerprints outright.
     if let Ok(output) = std::process::Command::new("curl.exe")
-        .args(["-s", "-L", "--max-time", "60", "-o"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", "-f", "-L", "--max-time", "60", "-o"])
         .arg(path)
         .arg(url)
         .output()
@@ -542,6 +546,7 @@ fn download_to(url: &str, path: &Path) -> Result<(), String> {
                 return Ok(());
             }
         }
+        let _ = std::fs::remove_file(path);
     }
 
     let mut buf = Vec::new();
@@ -558,8 +563,10 @@ fn download_to(url: &str, path: &Path) -> Result<(), String> {
 /// Text GET: curl.exe first, ureq as the portable fallback.
 fn http_text(url: &str) -> Result<String, String> {
     if let Ok(output) = std::process::Command::new("curl.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-s",
+            "-f",
             "-L",
             "--max-time",
             "30",

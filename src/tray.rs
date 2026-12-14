@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use eframe::egui;
@@ -149,6 +149,7 @@ extern "system" {
     fn Shell_NotifyIconW(msg: u32, data: *mut NOTIFYICONDATAW) -> i32;
 }
 
+#[derive(Clone)]
 struct TrayState {
     ctx: egui::Context,
     taskbar_created: u32,
@@ -156,7 +157,7 @@ struct TrayState {
     own_icon: bool,
 }
 
-static TRAY_STATE: OnceLock<TrayState> = OnceLock::new();
+static TRAY_STATE: Mutex<Option<TrayState>> = Mutex::new(None);
 static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_window_hidden(hidden: bool) {
@@ -170,29 +171,34 @@ pub fn is_window_hidden() -> bool {
 /// Restores the main launcher window if it is currently hidden in the tray.
 pub fn restore_if_hidden() {
     if is_window_hidden() {
-        if let Some(state) = TRAY_STATE.get() {
-            show_main_window(state);
+        let state = TRAY_STATE.lock().ok().and_then(|g| g.clone());
+        if let Some(state) = state {
+            show_main_window(&state);
         }
     }
 }
 
 pub struct Tray {
     hwnd: Arc<AtomicIsize>,
+    shutdown_req: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Tray {
     pub fn start(ctx: egui::Context) -> Self {
         let hwnd = Arc::new(AtomicIsize::new(0));
+        let shutdown_req = Arc::new(AtomicBool::new(false));
         let hwnd_bg = hwnd.clone();
+        let shut_bg = shutdown_req.clone();
         let thread = std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || run_loop(ctx, hwnd_bg))
+            .spawn(move || run_loop(ctx, hwnd_bg, shut_bg))
             .ok();
-        Self { hwnd, thread }
+        Self { hwnd, shutdown_req, thread }
     }
 
     pub fn shutdown(&mut self) {
+        self.shutdown_req.store(true, Ordering::SeqCst);
         let h = self.hwnd.swap(0, Ordering::SeqCst);
         if h != 0 {
             unsafe { PostMessageW(h, WM_TRAY_QUIT, 0, 0) };
@@ -288,12 +294,22 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
 }
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
-    if let Some(state) = TRAY_STATE.get() {
+    if msg == WM_DESTROY {
+        let taken = TRAY_STATE.lock().ok().and_then(|mut g| g.take());
+        if let Some(state) = taken {
+            if state.own_icon && state.hicon != 0 {
+                unsafe { DestroyIcon(state.hicon) };
+            }
+        }
+        unsafe { PostQuitMessage(0) };
+        return 0;
+    }
+    if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
         if msg == WM_TRAY_ICON {
             let ev = (lparam as u32) & 0xFFFF;
             match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(state),
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd, state),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(&state),
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd, &state),
                 _ => {}
             }
             return 0;
@@ -308,8 +324,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
         }
         if msg == WM_COMMAND {
             match wparam & 0xFFFF {
-                ID_OPEN => show_main_window(state),
-                ID_EXIT => exit_main_window(state),
+                ID_OPEN => show_main_window(&state),
+                ID_EXIT => exit_main_window(&state),
                 _ => {}
             }
             return 0;
@@ -319,18 +335,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
             unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) };
             return 0;
         }
-        if msg == WM_DESTROY {
-            if state.own_icon && state.hicon != 0 {
-                unsafe { DestroyIcon(state.hicon) };
-            }
-            unsafe { PostQuitMessage(0) };
-            return 0;
-        }
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>) {
+fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<AtomicBool>) {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let cls = win::wide("DotaSkinsLauncherTrayWnd");
@@ -358,12 +367,18 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>) {
             (LoadIconW(0, IDI_APPLICATION as *const u16), false)
         };
 
-        let _ = TRAY_STATE.set(TrayState {
-            ctx,
-            taskbar_created: taskbar_msg,
-            hicon,
-            own_icon,
-        });
+        if let Ok(mut guard) = TRAY_STATE.lock() {
+            if let Some(prev) = guard.replace(TrayState {
+                ctx,
+                taskbar_created: taskbar_msg,
+                hicon,
+                own_icon,
+            }) {
+                if prev.own_icon && prev.hicon != 0 {
+                    DestroyIcon(prev.hicon);
+                }
+            }
+        }
 
         let hwnd = CreateWindowExW(
             0,
@@ -380,9 +395,21 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>) {
             std::ptr::null_mut(),
         );
         if hwnd == 0 {
+            if let Ok(mut guard) = TRAY_STATE.lock() {
+                if let Some(st) = guard.take() {
+                    if st.own_icon && st.hicon != 0 {
+                        DestroyIcon(st.hicon);
+                    }
+                }
+            }
             return;
         }
         out_hwnd.store(hwnd, Ordering::SeqCst);
+        if shutdown_req.load(Ordering::SeqCst) {
+            out_hwnd.store(0, Ordering::SeqCst);
+            DestroyWindow(hwnd);
+            return;
+        }
 
         let mut nid = fill_nid(hwnd, hicon);
         Shell_NotifyIconW(NIM_ADD, &mut nid);

@@ -281,13 +281,20 @@ int SlotIndexOf(int hero, int type) {
 
 
 int SlotTypeOf(const std::string& slot) {
-    static std::map<std::string, int> cache;  // main thread
-    auto c = cache.find(slot);
-    if (c != cache.end()) return c->second;
+    static SRWLOCK cacheLock = SRWLOCK_INIT;
+    static std::map<std::string, int> cache;
+    {
+        SharedLock lock(cacheLock);
+        auto c = cache.find(slot);
+        if (c != cache.end()) return c->second;
+    }
     std::string name = "DOTA_LOADOUT_TYPE_";
     for (char ch : slot) name += (char)toupper((unsigned char)ch);
     int type = SlotTypeOfIn(name);
-    cache[slot] = type;
+    {
+        UniqueLock lock(cacheLock);
+        cache[slot] = type;
+    }
     return type;
 }
 
@@ -953,8 +960,8 @@ static void HookedOnItemSearchComplete(void* picker, void* result) {
                 if (bIsDefault != 0 || ownedCount > 0 || !pItemDef) continue;
                 bool show = (bAvailable != 0);
                 if (!show) {
-                    uint8_t f108 = pItemDef[0x108];
-                    uint8_t f109 = pItemDef[0x109];
+                    uint8_t f108 = ReadAt<uint8_t>(pItemDef, off::inventory::kDefFlags108);
+                    uint8_t f109 = ReadAt<uint8_t>(pItemDef, off::inventory::kDefFlags109);
                     if ((f108 & 3) == 0 && (f109 & 0x10) != 0)
                         show = g_IsItemVisible ? (g_IsItemVisible(pItemDef) != 0) : true;
                 }

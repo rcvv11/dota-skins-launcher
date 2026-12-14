@@ -143,6 +143,17 @@ uint8_t* AllocTrampolinePage(uint8_t* target, bool needNear) {
     return page;
 }
 
+void FreeTrampolinePage(uint8_t* page) {
+    if (!page) return;
+    VirtualFree(page, kPageSize, MEM_DECOMMIT);
+    for (auto& slab : g_slabs) {
+        if (slab.used >= kPageSize && slab.base + slab.used - kPageSize == page) {
+            slab.used -= kPageSize;
+            break;
+        }
+    }
+}
+
 // Suspends all other threads in the current process while patching code and fixes up
 // any thread whose RIP sits inside the overwritten prologue. Zero heap allocations occur
 // while any thread is suspended to avoid Windows heap-lock deadlocks.
@@ -364,9 +375,13 @@ bool DecodeX64Insn(const uint8_t* code, X64Insn& out) {
         if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
         pos += 1;
     } else if (op == 0xC2 || op == 0xCA) {
+        out.isTerminator = true;
         pos += 2;
-    } else if (op == 0xC3 || op == 0xC9 || op == 0xCB || op == 0xCC || op == 0xCF) {
-        // RET / LEAVE / INT3
+    } else if (op == 0xC3 || op == 0xCB || op == 0xCC || op == 0xCF) {
+        // RET / INT3 / IRET
+        out.isTerminator = true;
+    } else if (op == 0xC9) {
+        // LEAVE
     } else if (op == 0xC7) {
         if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
         pos += immSize;
@@ -431,6 +446,11 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
                 target, stolen, target[stolen]);
             return false;
         }
+        if (target[stolen] == 0xCC || (insn.isTerminator && stolen + insn.len < wanted)) {
+            Log("[-] InstallHook: hit function terminator/padding (0x%02X) at %p+%zu before %zu bytes",
+                target[stolen], target, stolen, wanted);
+            return false;
+        }
         if (insn.hasShortBranch) {
             int8_t rel = static_cast<int8_t>(target[stolen + insn.len - 1]);
             intptr_t destOff = static_cast<intptr_t>(stolen + insn.len) + rel;
@@ -465,7 +485,7 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
             const intptr_t newDisp = absDest - trampNext;
             if (newDisp < INT32_MIN || newDisp > INT32_MAX) {
                 Log("[-] InstallHook: RIP relocation out of range at %p+%zu", target, off);
-                VirtualFree(tramp, kPageSize, MEM_DECOMMIT);
+                FreeTrampolinePage(tramp);
                 return false;
             }
             int32_t disp32 = static_cast<int32_t>(newDisp);
@@ -478,14 +498,14 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
     // Lock the trampoline page as RX (never RWX) before activating the hook.
     DWORD trampProt = 0;
     if (!VirtualProtect(tramp, kPageSize, PAGE_EXECUTE_READ, &trampProt)) {
-        VirtualFree(tramp, kPageSize, MEM_DECOMMIT);
+        FreeTrampolinePage(tramp);
         return false;
     }
     FlushInstructionCache(GetCurrentProcess(), tramp, stolen + kAbsJmpLen);
 
     DWORD oldProt = 0;
     if (!VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        VirtualFree(tramp, kPageSize, MEM_DECOMMIT);
+        FreeTrampolinePage(tramp);
         return false;
     }
 
@@ -531,7 +551,7 @@ bool PatchImport(HMODULE mod, const char* dll, const char* name, void* hook, voi
             DWORD old = 0;
             if (!VirtualProtect(&funcs->u1.Function, 8, PAGE_READWRITE, &old)) return false;
             *orig = reinterpret_cast<void*>(funcs->u1.Function);
-            funcs->u1.Function = reinterpret_cast<ULONGLONG>(hook);
+            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&funcs->u1.Function), hook);
             VirtualProtect(&funcs->u1.Function, 8, old, &old);
             return true;
         }

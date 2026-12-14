@@ -12,7 +12,18 @@ const Section* g_clientData = nullptr;
 ItemHostOffsets g_ih{};
 int g_unitNameOffset = -1;
 int g_heroIndex = -1;
+SRWLOCK g_heroLock = SRWLOCK_INIT;
 std::string g_heroUnit;
+
+std::string GetHeroUnit() {
+    SharedLock lock(g_heroLock);
+    return g_heroUnit;
+}
+
+void SetHeroUnit(const std::string& unit) {
+    UniqueLock lock(g_heroLock);
+    g_heroUnit = unit;
+}
 SkeletonSetModelFn g_SkeletonSetModel = nullptr;
 WorldScan* g_tickScan = nullptr;
 volatile LONG g_itemHostsReady = 0;
@@ -27,9 +38,12 @@ SetWearableStyleFn g_SetWearableStyle = nullptr;
 SetHiddenByCombinerFn g_SetHiddenByCombiner = nullptr;
 
 bool ModuleSection(HMODULE mod, const char* name, Section& out) {
+    if (!mod || !name) return false;
     auto* base = reinterpret_cast<uint8_t*>(mod);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
         if (strncmp(reinterpret_cast<const char*>(sec->Name), name, 8) == 0) {
@@ -73,14 +87,31 @@ uint8_t* FindCallTo(const Section& text, const uint8_t* target) {
 }
 
 uint8_t* FunctionStart(uint8_t* p, size_t limit) {
-    for (uint8_t* q = p; p && q > p - limit; q--) {
-        if (q[-1] == 0xCC && q[-2] == 0xCC && q[0] != 0xCC) return q;
+    if (!p || limit == 0) return nullptr;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi)) || !mbi.BaseAddress) return nullptr;
+    auto* minAddr = static_cast<uint8_t*>(mbi.BaseAddress) + 2;
+    if (p > minAddr) {
+        const size_t avail = static_cast<size_t>(p - minAddr);
+        uint8_t* floor = (avail > limit) ? (p - limit) : minAddr;
+        for (uint8_t* q = p; q > floor; q--) {
+            if (q[-1] == 0xCC && q[-2] == 0xCC && q[0] != 0xCC) return q;
+        }
+    }
+    // Fallback for functions further than `limit` from CC CC padding or with <2 pad bytes.
+    DWORD64 imageBase = 0;
+    if (PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(p), &imageBase, nullptr)) {
+        if (imageBase && rf->BeginAddress) {
+            return reinterpret_cast<uint8_t*>(imageBase + rf->BeginAddress);
+        }
     }
     return nullptr;
 }
 
 uint8_t* CallAfter(uint8_t* from, size_t len, const uint8_t* pattern, size_t n) {
-    for (uint8_t* p = from; from && p < from + len; p++) {
+    if (!from || !pattern || len == 0 || n == 0) return nullptr;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t* p = from + i;
         if (memcmp(p, pattern, n) == 0) return p + n + 4 + *reinterpret_cast<int32_t*>(p + n);
     }
     return nullptr;
@@ -164,14 +195,25 @@ int ReadSchemaClassSize(const Section& rdata, const Section& data, const char* c
     return -1;
 }
 
-uint8_t* FindMasked(const Section& text, const char* sig) {
+namespace {
+std::vector<int> ParseHexPattern(const char* sig) {
     std::vector<int> bytes;
+    if (!sig) return bytes;
     for (const char* c = sig; *c;) {
         if (*c == ' ') { c++; continue; }
         if (c[0] == '?') { bytes.push_back(-1); c += c[1] == '?' ? 2 : 1; continue; }
-        bytes.push_back(static_cast<int>(strtoul(std::string(c, 2).c_str(), nullptr, 16)));
+        if (!c[1]) break;
+        char hex[3] = {c[0], c[1], '\0'};
+        bytes.push_back(static_cast<int>(strtoul(hex, nullptr, 16)));
         c += 2;
     }
+    return bytes;
+}
+}  // namespace
+
+uint8_t* FindMasked(const Section& text, const char* sig) {
+    std::vector<int> bytes = ParseHexPattern(sig);
+    if (bytes.empty()) return nullptr;
     uint8_t* found = nullptr;
     for (size_t i = 0; i + bytes.size() <= text.size; i++) {
         size_t k = 0;
@@ -184,13 +226,8 @@ uint8_t* FindMasked(const Section& text, const char* sig) {
 }
 
 uint8_t* FindWild(const Section& s, const char* pattern, uint8_t* from) {
-    std::vector<int> bytes;
-    for (const char* c = pattern; *c;) {
-        if (*c == ' ') { c++; continue; }
-        if (c[0] == '?') { bytes.push_back(-1); c += c[1] == '?' ? 2 : 1; continue; }
-        bytes.push_back(static_cast<int>(strtoul(std::string(c, 2).c_str(), nullptr, 16)));
-        c += 2;
-    }
+    std::vector<int> bytes = ParseHexPattern(pattern);
+    if (bytes.empty()) return nullptr;
     size_t i = (from && from >= s.start) ? static_cast<size_t>(from - s.start) : 0;
     for (; i + bytes.size() <= s.size; i++) {
         size_t k = 0;
@@ -215,7 +252,9 @@ uint8_t* BindingImpl(const Section& text, const Section& rdata, const char* name
               p + 7 + *reinterpret_cast<int32_t*>(p + 3) == s)) {
             continue;
         }
-        for (uint8_t* q = p - 7; q >= p - 0x28; q--) {
+        if (i < 7) continue;
+        uint8_t* floor = (i >= 0x28) ? (p - 0x28) : text.start;
+        for (uint8_t* q = p - 7; q >= floor; q--) {
             if (q[0] != 0x48 || q[1] != 0x8D || q[2] != 0x05) continue;
             uint8_t* impl = q + 7 + *reinterpret_cast<int32_t*>(q + 3);
             if (impl >= text.start && impl < text.start + text.size) return impl;
@@ -316,6 +355,10 @@ bool IsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>
 }
 
 std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut) {
+    if (!ent || !g_itemHostsReady || g_ih.body < 0 || g_ih.sceneNode < 0 ||
+        g_ih.skeleton < 0 || g_ih.modelState < 0 || g_ih.modelName < 0) {
+        return {};
+    }
     thread_local std::unordered_map<const void*, bool> entities, skeletons;
     thread_local std::unordered_map<const char*, std::pair<std::string, std::string>> modelCache;
     if (!IsA(ent, ".?AVC_BaseEntity@@", entities)) return {};

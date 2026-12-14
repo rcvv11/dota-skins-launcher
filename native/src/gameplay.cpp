@@ -524,7 +524,7 @@ static uint64_t HookedChangeUiState(void* self, int state) {
     return g_OrigChangeUiState(self, state);
 }
 
-void ResolveUiState(const Section& text, const Section& rdata, const Section& data) {
+void ResolveUiState(const uint8_t* base, const Section& text, const Section& rdata, const Section& data) {
     uint8_t* fn = FunctionStart(FindRipRef(text, FindString(rdata, "ChangeGameUIState: %s -> %s\n")));
     // push rbp; push rsi; push r14; sub rsp,40h; movsxd r14,dword [rcx+130h] (16 bytes, no RIP-relative)
     static const uint8_t kProlog[] = {0x40, 0x55, 0x56, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40,
@@ -536,13 +536,17 @@ void ResolveUiState(const Section& text, const Section& rdata, const Section& da
     if (hooked) return;
     const uint8_t* message = FindString(rdata, "ChangeUIState: %s -> %s\n");
     if (!message) return;
-    std::unordered_map<const void*, bool> types;
+    // Resolve CDOTAClientUI vtable once via RTTI (~2 ms) instead of calling IsA on every 8-byte slot in .data (~5 s).
+    const uint8_t* const* wantVt = FindVtableByRtti(base, text, rdata, data, ".?AVCDOTAClientUI@@");
+    if (!wantVt || (const uint8_t*)(wantVt + 32) > rdata.start + rdata.size) {
+        Log("[-] Interface state: CDOTAClientUI vtable not found");
+        return;
+    }
     const volatile LONG* stateField = nullptr;
     for (size_t i = 0; i + 0x80 <= data.size; i += 8) {
         uint8_t* object = data.start + i;
         auto vt = *(const uint8_t* const* const*)object;
-        if ((const uint8_t*)vt < rdata.start || (const uint8_t*)(vt + 32) > rdata.start + rdata.size ||
-            !IsA(object, ".?AVCDOTAClientUI@@", types)) continue;
+        if (vt != wantVt) continue;
         for (int slot = 0; slot < 32; slot++) {
             const uint8_t* method = vt[slot];
             if (method < text.start || method >= text.start + text.size) continue;
@@ -1249,7 +1253,10 @@ void ResolveWeather(HMODULE cl, const Section& text, const Section& rdata) {
                 q[7] == 0x4C && q[8] == 0x8B && q[9] == 0xB4 && q[10] == 0xC1) {
                 auto table = (const char* const*)((uint8_t*)cl + *(int32_t*)(q + 11));
                 // weather 0 has none, the others are effects
-                if (!table[0] && table[1] && strncmp(table[1], "particles/", 10) == 0) g_weatherFx = table;
+                if (IsReadableMem(table, sizeof(const char*) * 2) &&
+                    !table[0] && IsReadableMem(table[1], 10) && strncmp(table[1], "particles/", 10) == 0) {
+                    g_weatherFx = table;
+                }
             }
         }
     }
@@ -1357,12 +1364,14 @@ void SetLocalNpc(const char* v) {
 
 // "index|unit name" from the interface script
 void SetLocalHero(const char* v) {
+    if (!v) return;
     g_heroIndex = atoi(v);
     const char* bar = strchr(v, '|');
-    g_heroUnit = bar ? std::string(bar + 1) : std::string();
-    while (!g_heroUnit.empty() && (g_heroUnit.back() == '\n' || g_heroUnit.back() == '\r' || g_heroUnit.back() == ' '))
-        g_heroUnit.pop_back();
-    Log("[*] Your hero: %s (entity %d)", g_heroUnit.c_str(), g_heroIndex);
+    std::string unit = bar ? std::string(bar + 1) : std::string();
+    while (!unit.empty() && (unit.back() == '\n' || unit.back() == '\r' || unit.back() == ' '))
+        unit.pop_back();
+    SetHeroUnit(unit);
+    Log("[*] Your hero: %s (entity %d)", unit.c_str(), g_heroIndex);
 }
 
 struct ParsedTaunt {
@@ -1470,7 +1479,8 @@ static TauntPlan ResolveTauntPlan(const std::string& npc) {
 }
 
 static void SyncNativeTauntSuppression() {
-    if (g_inMenu || g_heroIndex <= 0 || g_heroUnit.empty()) {
+    const std::string heroUnit = GetHeroUnit();
+    if (g_inMenu || g_heroIndex <= 0 || heroUnit.empty()) {
         InterlockedExchange(&g_suppressNativeTaunt, 0);
         return;
     }
@@ -1482,22 +1492,23 @@ static void SyncNativeTauntSuppression() {
             g_tauntActSpecial = g_LookupActivity(ent, "ACT_DOTA_TAUNT_SPECIAL");
         }
     }
-    TauntPlan plan = ResolveTauntPlan(g_heroUnit);
+    TauntPlan plan = ResolveTauntPlan(heroUnit);
     InterlockedExchange(&g_suppressNativeTaunt, plan.suppressNative ? 1 : 0);
 }
 
 void StartTaunt() {
-    TauntPlan plan = ResolveTauntPlan(g_heroUnit);
+    const std::string heroUnit = GetHeroUnit();
+    TauntPlan plan = ResolveTauntPlan(heroUnit);
     InterlockedExchange(&g_suppressNativeTaunt, plan.suppressNative ? 1 : 0);
     if (!plan.playClient || plan.cfg.empty()) {
         if (plan.realDef > 0) {
-            Log("[*] Taunt: real equipped item %d on %s handled natively", plan.realDef, g_heroUnit.c_str());
+            Log("[*] Taunt: real equipped item %d on %s handled natively", plan.realDef, heroUnit.c_str());
         } else {
-            Log("[*] Taunt: no virtual taunt for %s", g_heroUnit.c_str());
+            Log("[*] Taunt: no virtual taunt for %s", heroUnit.c_str());
         }
         return;
     }
-    if (plan.virtualDef) Log("[*] Taunt: using virtual item %d for %s", plan.virtualDef, g_heroUnit.c_str());
+    if (plan.virtualDef) Log("[*] Taunt: using virtual item %d for %s", plan.virtualDef, heroUnit.c_str());
     ParsedTaunt parsed = ParseTauntConfig(plan.cfg);
 
     EntityRef entRef = EntityRefAt(g_heroIndex);
@@ -1506,7 +1517,7 @@ void StartTaunt() {
     void* state = *(void**)((uint8_t*)ent + g_animStateOffset);
     if (!state) return;
     int activity = g_LookupActivity(ent, parsed.activity.c_str());
-    if (activity < 0) { Log("[-] Taunt: %s has no %s", g_heroUnit.c_str(), parsed.activity.c_str()); return; }
+    if (activity < 0) { Log("[-] Taunt: %s has no %s", heroUnit.c_str(), parsed.activity.c_str()); return; }
 
     g_tauntState = nullptr;
     RemoveAddedModifier();
@@ -1528,7 +1539,7 @@ void StartTaunt() {
     int seq = -1;
     select(ent, &seq, activity, mods.empty() ? nullptr : mods.data(), (int)mods.size());
     if (seq < 0) seq = parsed.fallback;
-    if (seq < 0) { Log("[-] Taunt: no sequence for %s/%s on %s", parsed.activity.c_str(), parsed.modifier.c_str(), g_heroUnit.c_str()); return; }
+    if (seq < 0) { Log("[-] Taunt: no sequence for %s/%s on %s", parsed.activity.c_str(), parsed.modifier.c_str(), heroUnit.c_str()); return; }
     if (sym != 0xFFFF && !hasSym && data && *cnt < alloc && !(flags & 0x40000000)) {
         data[*cnt] = sym;
         (*cnt)++;
@@ -1557,7 +1568,7 @@ void StartTaunt() {
     g_tauntStart = GetTickCount64();
     g_tauntRestores = 0;
     g_tauntState = state;
-    Log("[*] Taunt: %s on %s (%s %s, sequence %d, %.1f s)", parsed.seqs.c_str(), g_heroUnit.c_str(),
+    Log("[*] Taunt: %s on %s (%s %s, sequence %d, %.1f s)", parsed.seqs.c_str(), heroUnit.c_str(),
         parsed.activity.c_str(), parsed.modifier.c_str(), seq, 1.0f / g_tauntCycleRate);
 }
 
@@ -1758,7 +1769,7 @@ void TrackGemEffect(void* npc, int32_t fx) {
 void OnGameplayMenuChanged(bool) {
     g_abilityIconsRefreshedHero = -1;
     g_heroIndex = -1;
-    g_heroUnit.clear();
+    SetHeroUnit({});
     g_hudShown = nullptr;
     g_tauntState = nullptr;
     g_addedModRef = {};

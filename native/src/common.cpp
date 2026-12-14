@@ -94,10 +94,12 @@ void LogShutdown() {
 
 void Log(const char* fmt, ...) {
     char buf[4096];
+    buf[0] = '\0';
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
+    int written = vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
+    if (written < 0) buf[0] = '\0';
 
     const ULONGLONG now = GetTickCount64();
     const bool urgent = (buf[0] == '[' && (buf[1] == '-' || buf[1] == '!'));
@@ -148,7 +150,16 @@ std::string HeroKey(std::string_view name) {
 
 void JsonWriter::AppendEscaped(std::string_view s) {
     buf_.push_back('"');
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        // Escape UTF-8 U+2028 (LS) and U+2029 (PS) so JSON is valid JS source in older V8.
+        if (c == 0xE2 && i + 2 < s.size() &&
+            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(s[i + 2]) == 0xA8 || static_cast<unsigned char>(s[i + 2]) == 0xA9)) {
+            buf_ += (static_cast<unsigned char>(s[i + 2]) == 0xA8) ? "\\u2028" : "\\u2029";
+            i += 2;
+            continue;
+        }
         switch (c) {
             case '\\': buf_ += "\\\\"; break;
             case '"':  buf_ += "\\\""; break;

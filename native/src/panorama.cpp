@@ -12,7 +12,7 @@ namespace dsl {
 RunScriptFn g_OrigRunScript = nullptr;
 thread_local bool t_inOurScript = false;
 void* g_uiEngine = nullptr;
-void* g_injectPanel = nullptr;
+thread_local void* g_injectPanel = nullptr;
 void* g_loopPanels[2] = {nullptr, nullptr};
 const char* const kLoopNames[2] = {"dash", "hud"};
 volatile LONG g_glowsSent[2] = {-1, -1};

@@ -1085,7 +1085,10 @@ impl LauncherApp {
                     self.profiles[idx].skins.clear();
                     self.profiles[idx].styles.clear();
                     self.profiles[idx].gems.clear();
+                    self.profiles[idx].kinetic_gems.clear();
+                    self.profiles[idx].ethereal_gems.clear();
                     self.profiles[idx].ability_effects.clear();
+                    self.profiles[idx].persona_items.clear();
                     if idx == self.active_index() {
                         self.only_selected = false;
                         self.heroes_only_equipped = false;

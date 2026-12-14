@@ -566,11 +566,18 @@ impl LauncherApp {
         }
         if let Some(exe) = restart_exe {
             let _ = config::save_config(&self.config);
-            self.tray = None;
+            if self.profiles_dirty {
+                let _ = config::save_profiles(&self.profiles);
+                self.profiles_dirty = false;
+            }
             crate::win::release_single_instance();
             match std::process::Command::new(&exe).spawn() {
-                Ok(_) => std::process::exit(0),
+                Ok(_) => {
+                    self.tray = None;
+                    std::process::exit(0);
+                }
                 Err(e) => {
+                    let _ = crate::win::single_instance(crate::WINDOW_TITLE);
                     self.set_status(
                         StatusKind::Error,
                         crate::trf!(
@@ -586,7 +593,18 @@ impl LauncherApp {
 
     fn poll_catalog_job(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.catalog_job else { return };
-        let Ok(result) = rx.try_recv() else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.catalog_job = None;
+                self.set_status(
+                    StatusKind::Error,
+                    crate::tr!("Фоновое обновление каталога прервалось", "Background catalog refresh stopped unexpectedly"),
+                );
+                return;
+            }
+        };
         self.catalog_job = None;
         match result {
             Ok(_) => {
@@ -1108,6 +1126,7 @@ impl LauncherApp {
             Ok(msg) => {
                 self.set_status(StatusKind::Ok, msg);
                 if self.config.minimize_to_tray_on_launch {
+                    crate::tray::set_window_hidden(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             }
@@ -1120,17 +1139,28 @@ impl LauncherApp {
         let mut finished = false;
         let mut succeeded = false;
         let mut latest: Option<(StatusKind, String)> = None;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                job::Msg::Step(s) => latest = Some((StatusKind::Warn, s)),
-                job::Msg::Done(Ok(s)) => {
+        loop {
+            match rx.try_recv() {
+                Ok(job::Msg::Step(s)) => latest = Some((StatusKind::Warn, s)),
+                Ok(job::Msg::Done(Ok(s))) => {
                     latest = Some((StatusKind::Ok, s));
                     finished = true;
                     succeeded = true;
                 }
-                job::Msg::Done(Err(e)) => {
+                Ok(job::Msg::Done(Err(e))) => {
                     latest = Some((StatusKind::Error, e));
                     finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !finished {
+                        latest = Some((
+                            StatusKind::Error,
+                            crate::tr!("Фоновая задача завершилась аварийно", "Background task terminated unexpectedly").into(),
+                        ));
+                        finished = true;
+                    }
+                    break;
                 }
             }
         }
@@ -1831,6 +1861,9 @@ impl eframe::App for LauncherApp {
                 let fresh = config::load_profiles();
                 if !fresh.is_empty() && fresh != self.profiles {
                     self.profiles = fresh;
+                    if self.active >= self.profiles.len() {
+                        self.active = self.profiles.len() - 1;
+                    }
                     self.set_status(StatusKind::Ok, crate::tr!("Пресет изменён из игры.", "Preset changed from the game."));
                 }
             }
@@ -1850,7 +1883,9 @@ impl eframe::App for LauncherApp {
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
-        let _ = config::save_profiles(&self.profiles);
+        if self.profiles_dirty {
+            let _ = config::save_profiles(&self.profiles);
+        }
         let _ = config::save_config(&self.config);
     }
 

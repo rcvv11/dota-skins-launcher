@@ -1053,6 +1053,7 @@ ULONGLONG NextPickTick() {
 }
 
 void RecordPick(const char* payload, ULONGLONG tick) {
+    if (!payload) return;
     uint32_t def = static_cast<uint32_t>(strtoul(payload, nullptr, 10));
     const char* bar = strchr(payload, '|');
     std::string labels = bar ? bar + 1 : "";

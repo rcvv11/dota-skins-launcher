@@ -125,6 +125,23 @@ int main() {
     const uint8_t callRel[] = {0xE8, 0x10, 0x00, 0x00, 0x00};
     assert(DecodeX64Insn(callRel, insn) && insn.len == 5 && insn.hasRel32 && insn.dispOff == 1);
 
+    // SIB mod=0 base=5 (disp32 without RIP-rel): mov rax, [rax*4 + 0x12345678]
+    const uint8_t sibDisp32[] = {0x48, 0x8B, 0x04, 0x85, 0x78, 0x56, 0x34, 0x12};
+    assert(DecodeX64Insn(sibDisp32, insn) && insn.len == 8 && !insn.hasRipRel);
+
+    // RET / INT3 terminator flags + short function rejection in InstallHook
+    const uint8_t retOp[] = {0xC3};
+    assert(DecodeX64Insn(retOp, insn) && insn.len == 1 && insn.isTerminator);
+    const uint8_t int3Op[] = {0xCC};
+    assert(DecodeX64Insn(int3Op, insn) && insn.len == 1 && insn.isTerminator);
+    uint8_t shortFn[24];
+    memset(shortFn, 0xCC, sizeof(shortFn));
+    shortFn[0] = 0x31; shortFn[1] = 0xC0;  // xor eax, eax
+    shortFn[2] = 0xC3;                      // ret
+    void* dummyOrig = nullptr;
+    assert(!InstallHook(shortFn, reinterpret_cast<void*>(&HookedTargetAdd), &dummyOrig));
+    assert(dummyOrig == nullptr);
+
     // Live InstallHook + verify trampoline is RX (never RWX).
     assert(TargetAdd(2, 3) == 35);
     assert(InstallHook(reinterpret_cast<uint8_t*>(&TargetAdd),

@@ -51,13 +51,11 @@ pub fn write_catalog(data: &GameData, game_dir: &Path) -> Result<(), String> {
         *written = version;
         return Ok(());
     }
-    let tmp = path.with_extension("cfg.tmp");
     let mut text = catalog_text(data);
     text.push_str(&hero_key_lines(data));
-    std::fs::create_dir_all(crate::config::app_dir())
-        .and_then(|_| std::fs::write(&tmp, text))
-        .and_then(|_| std::fs::rename(&tmp, &path))
-        .and_then(|_| std::fs::write(stamp, &version)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(crate::config::app_dir()).map_err(|e| e.to_string())?;
+    crate::config::atomic_write(&path, text.as_bytes())?;
+    crate::config::atomic_write(&stamp, version.as_bytes())?;
     *written = version;
     Ok(())
 }
@@ -88,8 +86,10 @@ fn write_requests(rows: Vec<(u64, String)>, tick: u64) {
     recent.extend(rows);
     let text: String = recent.iter().map(|(at, payload)| format!("{at}|{payload}\n")).collect();
     let path = crate::config::app_dir().join("quick_picks.cfg");
-    let tmp = path.with_extension("cfg.tmp");
-    if let Err(error) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(tmp, path)) {
+    let res = std::fs::create_dir_all(crate::config::app_dir())
+        .map_err(|e| e.to_string())
+        .and_then(|_| crate::config::atomic_write(&path, text.as_bytes()));
+    if let Err(error) = res {
         crate::picks::trace(&format!("immediate equip request failed: {error}"));
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "gc_proto.h"
 #include "offsets.h"
 
 #include <map>
@@ -326,7 +327,7 @@ using RunScriptFn = void (*)(void* engine, void* panel, const char* script, cons
 extern RunScriptFn g_OrigRunScript;
 extern thread_local bool t_inOurScript;
 extern void* g_uiEngine;
-extern void* g_injectPanel;
+extern thread_local void* g_injectPanel;
 extern void* g_loopPanels[2];
 extern const char* const kLoopNames[2];
 extern volatile LONG g_glowsSent[2];
@@ -336,7 +337,10 @@ extern const Section* g_clientData;
 extern ItemHostOffsets g_ih;
 extern int g_unitNameOffset;
 extern int g_heroIndex;
+extern SRWLOCK g_heroLock;
 extern std::string g_heroUnit;
+std::string GetHeroUnit();
+void SetHeroUnit(const std::string& unit);
 extern WorldScan* g_tickScan;
 extern volatile LONG g_itemHostsReady;
 extern int g_attrManagerOffset;
@@ -539,10 +543,6 @@ bool IsItemDefVisible(void* itemDef);
 void QuickUnequipSlot(int hero, int slot, int prevDef, ULONGLONG at);
 
 // --- inventory.cpp ---
-inline constexpr uint64_t kVirtualItemIdTag  = 0x000D510000000000ULL;
-inline constexpr uint64_t kVirtualItemIdMask = 0xFFFFFFFFFF000000ULL;
-inline bool IsVirtualItemId(uint64_t id) { return (id & kVirtualItemIdMask) == kVirtualItemIdTag; }
-inline uint32_t VirtualItemDef(uint64_t id) { return static_cast<uint32_t>(id & 0x00FFFFFFULL); }
 void ResolveNativeInventory(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 void InventoryTick(int kind);
 bool NativeInventoryActive();
@@ -576,7 +576,7 @@ void ResolveProjectiles(const Section& text, const Section& rdata);
 void ResolveTaunts();
 void ResolveStances(const Section& text, const Section& rdata, const Section& data);
 void ResolveAbilityIcons(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
-void ResolveUiState(const Section& text, const Section& rdata, const Section& data);
+void ResolveUiState(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 void ResolveTerrainAndHud(const Section& text);
 void ResolveShaders(const Section& text);
 void ResolveMatGroups(const Section& text, const Section& rdata);

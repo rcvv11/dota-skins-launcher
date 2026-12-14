@@ -940,6 +940,7 @@ struct Gpu {
     locs: GpuLocs,
     post: Option<PostFx>,
     post_failed: bool,
+    destroyed: bool,
 }
 
 const QUAD_VS: &str = r#"#version 330 core
@@ -2213,6 +2214,7 @@ impl Gpu {
             locs,
             post: None,
             post_failed: false,
+            destroyed: false,
         })
     }
 
@@ -2625,6 +2627,9 @@ impl Gpu {
         camera_direction: [f32;3],
         depth_projection: [f32;2],
     ) {
+        if self.destroyed {
+            return;
+        }
         let vp = info.viewport_in_pixels();
         let prev_fbo = std::num::NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
             .map(glow::NativeFramebuffer);
@@ -2809,9 +2814,13 @@ impl Gpu {
         if !seamless_cubes { gl.disable(glow::TEXTURE_CUBE_MAP_SEAMLESS); }
     }
 
-    unsafe fn destroy(&self, gl: &glow::Context) {
-        if let Some(shadow)=&self.shadow {shadow.destroy(gl);}
-        if let Some(p) = &self.post {
+    unsafe fn destroy(&mut self, gl: &glow::Context) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        if let Some(shadow) = self.shadow.take() { shadow.destroy(gl); }
+        if let Some(p) = self.post.take() {
             p.destroy(gl);
         }
         for p in &self.parts {
@@ -3119,7 +3128,7 @@ impl Preview {
 
     pub fn destroy_context(&mut self, gl: Option<&glow::Context>) {
         if let (Some(gpu), Some(gl)) = (self.gpu.take(), gl) {
-            if let Ok(g) = gpu.lock() {
+            if let Ok(mut g) = gpu.lock() {
                 unsafe { g.destroy(gl) };
             }
         }
@@ -3128,16 +3137,28 @@ impl Preview {
     fn prepare(&mut self, gl: Option<&Arc<glow::Context>>) -> f32 {
         // Upload once the worker is done (needs the GL context, i.e. the UI thread).
         if self.loading {
+            let mut failed = false;
             let ready = match self.state.lock() {
                 Ok(mut s) => match std::mem::replace(&mut *s, Load::Working(crate::tr!("Загрузка в видеокарту…", "Uploading to the GPU…"))) {
                     Load::Ready(m) => Some(m),
+                    Load::Failed(e) => {
+                        *s = Load::Failed(e);
+                        failed = true;
+                        None
+                    }
                     other => {
                         *s = other;
                         None
                     }
                 },
-                Err(_) => None,
+                Err(_) => {
+                    failed = true;
+                    None
+                }
             };
+            if failed {
+                self.loading = false;
+            }
             if let Some(m) = ready {
                 match gl.map(|gl| unsafe { Gpu::new(gl, &m) }) {
                     Some(Ok(gpu)) => {

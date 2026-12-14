@@ -6,6 +6,12 @@ namespace dsl {
 
 namespace {
 
+void SpawnDetachedThread(LPTHREAD_START_ROUTINE fn) {
+    if (HANDLE th = CreateThread(nullptr, 0, fn, nullptr, 0, nullptr)) {
+        CloseHandle(th);
+    }
+}
+
 DWORD WINAPI WaitMeshHooks(LPVOID) {
     if (HMODULE ms = WaitForModule("meshsystem.dll", 30000)) SetupMeshHooks(ms);
     return 0;
@@ -35,18 +41,18 @@ DWORD WINAPI MainThread(LPVOID) {
     if (!LoadConfig(cfg)) {
         Log("[*] No config at %s yet, waiting for the launcher", cfg.c_str());
     }
-    CreateThread(nullptr, 0, WatchConfig, nullptr, 0, nullptr);
+    SpawnDetachedThread(WatchConfig);
 
     if (!SetupResourceHooks(rs)) return 1;
     if (HMODULE ms = GetModuleHandleA("meshsystem.dll")) {
         SetupMeshHooks(ms);
     } else {
-        CreateThread(nullptr, 0, WaitMeshHooks, nullptr, 0, nullptr);
+        SpawnDetachedThread(WaitMeshHooks);
     }
 
-    CreateThread(nullptr, 0, HookPanorama, nullptr, 0, nullptr);
-    CreateThread(nullptr, 0, WriteEquips, nullptr, 0, nullptr);
-    CreateThread(nullptr, 0, ResolveItemHosts, nullptr, 0, nullptr);
+    SpawnDetachedThread(HookPanorama);
+    SpawnDetachedThread(WriteEquips);
+    SpawnDetachedThread(ResolveItemHosts);
     return 0;
 }
 
@@ -64,7 +70,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (dsl::g_shutdownEvent) SetEvent(dsl::g_shutdownEvent);
-        if (!lpvReserved) dsl::LogShutdown();
+        // Never acquire locks or close handles still used by worker threads under the loader lock.
+        if (!lpvReserved) {
+            if (dsl::g_equipsEvent) SetEvent(dsl::g_equipsEvent);
+        }
     }
     return TRUE;
 }

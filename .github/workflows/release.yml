@@ -50,6 +50,8 @@ jobs:
           cargo test
           g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -static -Inative/src native/tests/hook_decoder_test.cpp native/src/hook.cpp native/src/log_thunks.cpp -o target/hook_decoder_test.exe -lpsapi
           .\target\hook_decoder_test.exe
+          g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -static -Inative/src native/tests/native_unit_test.cpp native/src/common.cpp native/src/gc_proto.cpp -o target/native_unit_test.exe -lpsapi
+          .\target\native_unit_test.exe
 
       - name: Сборка
         shell: pwsh

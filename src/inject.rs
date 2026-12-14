@@ -85,10 +85,9 @@ pub fn write_config(
         text.push('\n');
     }
     let path = config_path();
-    let tmp = path.with_extension("cfg.tmp");
     std::fs::create_dir_all(crate::config::app_dir())
-        .and_then(|_| std::fs::write(&tmp, text))
-        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))?;
+    crate::config::atomic_write(&path, text.as_bytes())
         .map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))?;
     Ok(n)
 }
@@ -276,12 +275,13 @@ pub fn launch_and_inject(dota_exe: &str, args: &str, step: &dyn Fn(&str)) -> Res
 }
 
 /// Dota is already running: the DLL picks up the rewritten table by itself;
-/// inject it in case Dota was started without the launcher (a second
-/// `LoadLibraryW` of a loaded DLL does nothing).
+/// only inject if `changer.dll` is not already loaded (e.g. Dota was started without the launcher).
 pub fn apply_to_running() -> Result<String, String> {
-    let dll = find_dll().ok_or_else(|| crate::trf!("не найден {DLL_NAME} рядом с лаунчером", "{DLL_NAME} not found next to the launcher"))?;
     let pid = *win::find_processes("dota2.exe").first().ok_or(crate::tr!("dota2.exe уже не запущена", "dota2.exe is no longer running"))?;
-    inject(pid, &dll)?;
+    if !is_module_loaded(pid, DLL_NAME) {
+        let dll = find_dll().ok_or_else(|| crate::trf!("не найден {DLL_NAME} рядом с лаунчером", "{DLL_NAME} not found next to the launcher"))?;
+        inject(pid, &dll)?;
+    }
     Ok(crate::tr!("Применено без перезапуска: модели, которые уже загружены, сменятся со следующей загрузки \
         героя (например, в следующем матче)", "Applied without a restart: models already loaded change on the hero's next load (the next match, say)")
         .into())

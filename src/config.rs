@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static PROFILES_IO_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -126,27 +129,19 @@ pub fn app_dir() -> PathBuf {
     base.join("dota-skins")
 }
 
-/// Places where an `assets` folder with `catalog.json` may live, most specific first.
+/// Places where an `assets` folder with `catalog.json` may live.
+/// Never walks up into parent source trees so running from `dist\` or `target\`
+/// cannot overwrite the tracked demo `assets/catalog.json` in a git repo.
 pub fn assets_candidates() -> Vec<PathBuf> {
     let mut list: Vec<PathBuf> = Vec::new();
 
     if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(|p| p.to_path_buf());
-        // exe dir and up to three parents (covers target\release, target, repo root)
-        for _ in 0..4 {
-            match dir {
-                Some(d) => {
-                    list.push(d.join("assets"));
-                    list.push(d.join("dist").join("assets"));
-                    dir = d.parent().map(|p| p.to_path_buf());
-                }
-                None => break,
+        if let Some(exe_dir) = exe.parent() {
+            // Portable `assets\` next to the launcher exe (skip Cargo source-tree dirs).
+            if !exe_dir.join("Cargo.toml").is_file() {
+                list.push(exe_dir.join("assets"));
             }
         }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        list.push(cwd.join("assets"));
     }
 
     list.push(app_dir().join("assets"));
@@ -209,6 +204,7 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
 }
 
 pub fn load_profiles() -> Vec<Profile> {
+    let _guard = PROFILES_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = profiles_file();
     if let Ok(raw) = std::fs::read_to_string(&path) {
         match serde_json::from_str::<Vec<Profile>>(&raw) {
@@ -229,6 +225,7 @@ pub fn load_profiles() -> Vec<Profile> {
 }
 
 pub fn save_profiles(profiles: &[Profile]) -> Result<(), String> {
+    let _guard = PROFILES_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure_app_dir()?;
     let path = profiles_file();
     if path.is_file() {
@@ -239,7 +236,7 @@ pub fn save_profiles(profiles: &[Profile]) -> Result<(), String> {
 }
 
 /// Atomically replaces `path` via write -> sync_all -> MoveFileExW(MOVEFILE_REPLACE_EXISTING).
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -386,22 +383,35 @@ pub fn detect_dota() -> Option<PathBuf> {
 }
 
 fn last_quoted(line: &str) -> Option<&str> {
-    let mut end = line.len();
-    while end > 1 {
-        if let Some(start) = line[..end].rfind('"') {
-            let inner_end = start;
-            if let Some(inner_start) = line[..inner_end].rfind('"') {
-                let value = &line[inner_start + 1..inner_end];
-                if !value.is_empty() {
-                    return Some(value);
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut last: Option<&str> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
                 }
             }
-            end = inner_end;
+            if i < bytes.len() {
+                count += 1;
+                last = Some(&line[start..i]);
+                i += 1;
+            }
         } else {
-            return None;
+            i += 1;
         }
     }
-    None
+    if count >= 2 {
+        last.filter(|v| !v.is_empty())
+    } else {
+        None
+    }
 }
 
 /// Resolve a possibly-relative override folder against the Dota install root.
@@ -423,7 +433,7 @@ pub fn resolve_mod_dir(cfg: &Config) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::atomic_write;
+    use super::{atomic_write, last_quoted};
 
     #[test]
     fn atomic_write_replaces_existing_file_cleanly() {
@@ -435,5 +445,14 @@ mod tests {
         atomic_write(&target, b"second-payload").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_quoted_handles_valid_and_empty_vdf_values() {
+        assert_eq!(last_quoted("\"buildid\"\t\t\"12345678\""), Some("12345678"));
+        assert_eq!(last_quoted("\"path\"\t\t\"D:\\\\Steam\""), Some("D:\\\\Steam"));
+        assert_eq!(last_quoted("\"path\"\t\t\"\""), None);
+        assert_eq!(last_quoted("\"buildid\"\t\t\"\""), None);
+        assert_eq!(last_quoted("\"onlykey\""), None);
     }
 }
