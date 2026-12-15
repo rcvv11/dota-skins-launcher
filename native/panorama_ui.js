@@ -902,7 +902,9 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             })(hpg);
           }
         } catch (err) { $.Msg("DSL_LOG persona error " + err); }
-        try { DSLGemTick(root); } catch (err) { $.Msg("DSL_LOG gem error " + err); }
+        if (loopKind !== "dash" || Date.now() - dslDetailsTicked > 400) {
+          try { DSLGemTick(root); } catch (err) { $.Msg("DSL_LOG gem error " + err); }
+        }
       } else if (loopKind === "hud" && preGame) {
         try {
           var strat = root.FindChildTraverse("StrategyScreen");
@@ -921,7 +923,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     $.Schedule(nextDelay, tick);
   }
   function fastTick() {
-    var delay = 0.05;
+    var delay = lastMenu ? 0.15 : 0.08;
     try {
       if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
       var inActiveMatch = lastMenu === false && lastPreGame === false;
@@ -947,7 +949,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     $.Schedule(delay, fastTick);
   }
   fastTick();
-  var cachedPopupMgr = null, cachedDashPages = null;
+  var cachedPopupMgr = null, cachedDashPages = null, dslDetailsTicked = 0;
   function detailsWatchTick() {
     var delay = 0.1;
     try {
@@ -963,6 +965,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             var ch = host.GetChild(i);
             if (!ch || !ch.IsValid() || !ch.visible) continue;
             if (ch.paneltype === "PopupItemDetails" || ch.paneltype === "DOTAOwnedItemDetailsPage") {
+              dslDetailsTicked = Date.now();
               DSLGemTick(root, ch);
             }
           }

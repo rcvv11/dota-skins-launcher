@@ -1764,11 +1764,9 @@ void InventoryTick(int kind) {
             if (soCache) {
                 InjectVirtualInventory(inv, soCache, true);
                 if (g_injected && g_uiEngine && g_loopPanels[kind] && g_OrigRunScript) {
-                    static int runs = 0;
-                    std::string name = "dota_skins_inv_ready_" + std::to_string(++runs) + ".js";
                     t_inOurScript = true;
                     g_OrigRunScript(g_uiEngine, g_loopPanels[kind],
-                                    "$.DispatchEvent('DOTALoadoutChanged');", name.c_str(), 0);
+                                    "$.DispatchEvent('DOTALoadoutChanged');", "dota_skins_inv_ready.js", 0);
                     t_inOurScript = false;
                 }
             }

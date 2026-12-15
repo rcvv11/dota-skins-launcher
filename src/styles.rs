@@ -51,7 +51,7 @@ pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
                 }
             }
         }
-        let _ = STYLES.set(resolve(parse(table), &tokens));
+        let _ = STYLES.set(resolve(parse(&table), &tokens));
         ctx.request_repaint();
     });
 }

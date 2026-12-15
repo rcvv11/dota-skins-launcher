@@ -330,7 +330,7 @@ pub(super) struct EmitterState {
     pub(super) vector_noises: Vec<VectorNoiseOp>,
     pub(super) scalar_noises: Vec<ScalarNoiseOp>,
     pub(super) set_float_curves: Vec<SetFloatCurveOp>,
-    pub(super) init_float_inputs: Vec<(i32, bool, Kv3)>,
+    pub(super) init_float_inputs: Vec<(i32, bool, CompiledFloatInput)>,
     pub(super) ramp_scalars: Vec<RampScalarOp>,
     pub(super) lerp_scalars: Vec<LerpScalarOp>,
     pub(super) spin_rate: f32,
@@ -671,12 +671,27 @@ pub(super) fn build_emitter(
                         Some(path) => load_texture(pak, &norm_res(path), seq, textures, tex_map),
                         None => 0,
                     };
+                    let controls = input.get("m_TextureControls");
+                    let ctrl = |name: &str, default: f32| {
+                        controls
+                            .and_then(|c| c.get(name))
+                            .map(|v| CompiledFloatInput::from_kv(v, default))
+                    };
+                    let zoom = input.get("m_nTextureType").and_then(Kv3::as_str) == Some("SPRITECARD_TEXTURE_ZOOM");
                     TextureLayerDef {
                         order,
                         texture_idx,
-                        mix: texture_mix(input), blend: input.get("m_flTextureBlend").cloned(),
-                        controls: input.get("m_TextureControls").cloned(),
-                        zoom: input.get("m_nTextureType").and_then(Kv3::as_str)==Some("SPRITECARD_TEXTURE_ZOOM"),
+                        mix: texture_mix(input),
+                        blend: input.get("m_flTextureBlend").map(|v| CompiledFloatInput::from_kv(v, 1.0)),
+                        scale_u: ctrl("m_flFinalTextureScaleU", 1.0),
+                        scale_v: ctrl("m_flFinalTextureScaleV", 1.0),
+                        offset_u: ctrl("m_flFinalTextureOffsetU", 0.0),
+                        offset_v: ctrl("m_flFinalTextureOffsetV", 0.0),
+                        rotation: ctrl("m_flFinalTextureUVRotation", 0.0),
+                        zoom_scale: zoom.then(|| ctrl("m_flZoomScale", 1.0).unwrap_or(CompiledFloatInput {
+                            source: FloatInputSource::Literal(1.0),
+                            map: CompiledFloatMap::Identity,
+                        })),
                     }
                 }).take(3).collect();
             let add_self = r
@@ -1037,29 +1052,43 @@ pub(super) fn build_emitter(
 }
 
 
-pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Option<&str>, skinned: bool) -> (Vec<[f32;3]>,Vec<[f32;3]>) {
+pub(super) fn skin_snapshot<'a>(snap: &'a SnapshotData, rig: &ModelRig, item_key: Option<&str>, skinned: bool) -> (Vec<[f32;3]>,Vec<[f32;3]>) {
     let mut pts = Vec::with_capacity(snap.positions.len());
-    let mut norms = Vec::new();
     let has_normals = snap.normals.len() == snap.positions.len();
+    let mut norms = if has_normals { Vec::with_capacity(snap.normals.len()) } else { Vec::new() };
     let bones = item_key
         .and_then(|k| rig.item_bones.get(k))
         .unwrap_or(&rig.hero_bones);
     let primary_skin = item_key.and_then(|k| rig.item_skin_mats.get(k));
     let mut item_skin_keys: Vec<&String> = rig.item_skin_mats.keys().collect();
     item_skin_keys.sort();
-    let lookup_skin_mat = |bname: &str| -> Option<Mat4> {
-        if let Some(m) = primary_skin.and_then(|sm| lookup_bone(sm, bname)) {
-            return Some(m);
+    let mut skin_cache: HashMap<&'a str, Option<Mat4>> = HashMap::new();
+    let mut bone_cache: HashMap<&'a str, Option<Mat4>> = HashMap::new();
+    let mut lookup_skin_mat = |bname: &'a str| -> Option<Mat4> {
+        if let Some(&cached) = skin_cache.get(bname) {
+            return cached;
         }
-        if let Some(m) = lookup_bone(&rig.hero_skin_mats, bname) {
-            return Some(m);
+        let found = primary_skin
+            .and_then(|sm| lookup_bone(sm, bname))
+            .or_else(|| lookup_bone(&rig.hero_skin_mats, bname))
+            .or_else(|| {
+                for k in &item_skin_keys {
+                    if let Some(m) = rig.item_skin_mats.get(*k).and_then(|sm| lookup_bone(sm, bname)) {
+                        return Some(m);
+                    }
+                }
+                None
+            });
+        skin_cache.insert(bname, found);
+        found
+    };
+    let mut lookup_rigid_bone = |bname: &'a str| -> Option<Mat4> {
+        if let Some(&cached) = bone_cache.get(bname) {
+            return cached;
         }
-        for k in &item_skin_keys {
-            if let Some(m) = rig.item_skin_mats.get(*k).and_then(|sm| lookup_bone(sm, bname)) {
-                return Some(m);
-            }
-        }
-        None
+        let found = lookup_bone(bones, bname).or_else(|| lookup_bone(&rig.hero_bones, bname));
+        bone_cache.insert(bname, found);
+        found
     };
     for (i, &p) in snap.positions.iter().enumerate() {
         if skinned {
@@ -1073,7 +1102,7 @@ pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Optio
                 let mut total_w = 0.0f32;
                 let n_bind = has_normals.then(|| s2_world_to_gltf(snap.normals[i]));
                 for (bname, w) in influences {
-                    if let Some(sm) = lookup_skin_mat(bname) {
+                    if let Some(sm) = lookup_skin_mat(bname.as_str()) {
                         let tp = transform_point(&sm, p_bind);
                         acc[0] += tp[0] * *w;
                         acc[1] += tp[1] * *w;
@@ -1097,7 +1126,7 @@ pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Optio
             }
             // 2. Hitbox + hitbox_offset (bone-local offset).
             if let (Some(hb), Some(&off)) = (snap.hitboxes.get(i), snap.hitbox_offsets.get(i)) {
-                if let Some(bm) = lookup_bone(bones, hb).or_else(|| lookup_bone(&rig.hero_bones, hb)) {
+                if let Some(bm) = lookup_rigid_bone(hb.as_str()) {
                     let loc = [off[0] * S2_SCALE, off[1] * S2_SCALE, off[2] * S2_SCALE];
                     pts.push(transform_point(&bm, loc));
                     if has_normals {
@@ -1109,7 +1138,7 @@ pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Optio
             // 3. Legacy `bone_index` + `string_list`.
             if let Some(&bi) = snap.bone_indices.get(i) {
                 if let Some(bname) = snap.bone_names.get(bi) {
-                    if let Some(bm) = lookup_bone(bones, bname).or_else(|| lookup_bone(&rig.hero_bones, bname)) {
+                    if let Some(bm) = lookup_rigid_bone(bname.as_str()) {
                         let loc = [p[0] * S2_SCALE, p[1] * S2_SCALE, p[2] * S2_SCALE];
                         pts.push(transform_point(&bm, loc));
                         if has_normals {
@@ -1481,7 +1510,7 @@ pub(super) fn parse_initializer(
             if matches!(val.get("m_nType").and_then(Kv3::as_str),
                 Some("PF_TYPE_PARTICLE_NUMBER" | "PF_TYPE_PARTICLE_NUMBER_NORMALIZED" | "PF_TYPE_COLLECTION_AGE" | "PF_TYPE_PARTICLE_FLOAT")) {
                 if !first_wins || !st.init_float_inputs.iter().any(|(f,_,_)| *f==field) {
-                    st.init_float_inputs.push((field,scale_mode,val.clone()));
+                    st.init_float_inputs.push((field, scale_mode, CompiledFloatInput::from_kv(val, 1.0)));
                 }
                 return;
             }

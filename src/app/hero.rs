@@ -496,11 +496,13 @@ impl LauncherApp {
         let active_kinetics = self.profiles[self.active_index()].kinetic_gems.clone();
         let active_ethereals = self.profiles[self.active_index()].ethereal_gems.clone();
         let cached_gd = crate::gamedata::cached();
-        let gem_items_list = cached_gd.map(|gd| gd.index.gem_items());
-        let gem_palette = cached_gd
-            .map(|gd| crate::gems::palette(&gd.index))
-            .unwrap_or_default();
+        let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
+        let gem_palette: &[crate::gems::GemColor] = cached_gd
+            .as_deref()
+            .map(|gd| gd.gem_palette.as_slice())
+            .unwrap_or(&[]);
         let ethereal_list: &[crate::gems::EtherealGem] = cached_gd
+            .as_deref()
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
         let hero_worn_skins: Vec<&Skin> = all_skins.iter().copied().filter(|s| selected.contains(&s.id)).collect();
@@ -784,7 +786,7 @@ impl LauncherApp {
                                         })
                                         .or_else(|| {
                                             item.and_then(|s| {
-                                                gem_badge_for(s, &active_gems, gem_items_list.as_deref(), &gem_palette)
+                                                gem_badge_for(s, &active_gems, gem_items_list, gem_palette)
                                                     .flatten()
                                                     .map(|(_, rgb)| SlotGemKind::Prismatic(rgb))
                                             })
@@ -969,8 +971,8 @@ impl LauncherApp {
                                             &active_gems,
                                             &active_kinetics,
                                             &active_ethereals,
-                                            gem_items_list.as_deref(),
-                                            &gem_palette,
+                                            gem_items_list,
+                                            gem_palette,
                                             ethereal_list,
                                         );
                                         let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), false);
@@ -1051,8 +1053,8 @@ impl LauncherApp {
                                     &active_gems,
                                     &active_kinetics,
                                     &active_ethereals,
-                                    gem_items_list.as_deref(),
-                                    &gem_palette,
+                                    gem_items_list,
+                                    gem_palette,
                                     ethereal_list,
                                 );
                                 let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), false);

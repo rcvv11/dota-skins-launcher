@@ -8,6 +8,14 @@ pub struct Catalog {
     /// Hero display name -> base models and default wearables (3D preview).
     #[serde(default)]
     pub hero_models: std::collections::HashMap<String, HeroModel>,
+    #[serde(skip)]
+    by_id: std::collections::HashMap<String, usize>,
+    #[serde(skip)]
+    heroes_cache: Vec<String>,
+    #[serde(skip)]
+    slots_cache: Vec<String>,
+    #[serde(skip)]
+    has_general_cache: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -131,7 +139,7 @@ pub fn persona_slot_skins(
         if !is_persona_slot(slot) {
             continue;
         }
-        let Some(base) = catalog.skins.iter().find(|s| s.id == *id) else { continue };
+        let Some(base) = catalog.get(id) else { continue };
         let mut s = base.clone();
         s.hero = hero.to_string();
         s.heroes = vec![hero.to_string()];
@@ -258,7 +266,49 @@ impl Catalog {
             )
             .to_lowercase();
         }
+        catalog.rebuild_index();
         Ok(catalog)
+    }
+
+    pub fn rebuild_index(&mut self) {
+        self.by_id.clear();
+        self.by_id.reserve(self.skins.len());
+        let mut heroes: Vec<String> = Vec::new();
+        let mut slots: Vec<String> = Vec::new();
+        let mut has_general = false;
+        for (i, s) in self.skins.iter().enumerate() {
+            self.by_id.entry(s.id.clone()).or_insert(i);
+            let names = s.hero_names();
+            if names.is_empty() {
+                has_general = true;
+            } else {
+                for h in names {
+                    heroes.push(h.to_string());
+                }
+            }
+            if !s.slot.is_empty() {
+                slots.push(s.slot.clone());
+            }
+        }
+        heroes.sort();
+        heroes.dedup();
+        slots.sort_by(|a, b| slot_label(a).cmp(&slot_label(b)));
+        slots.dedup();
+        self.heroes_cache = heroes;
+        self.slots_cache = slots;
+        self.has_general_cache = has_general;
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Skin> {
+        if let Some(&idx) = self.by_id.get(id) {
+            self.skins.get(idx)
+        } else {
+            self.skins.iter().find(|s| s.id == id)
+        }
+    }
+
+    pub fn has_general(&self) -> bool {
+        self.has_general_cache
     }
 
     /// Whether a 3D preview can be built: its own model, or a hero to wear it
@@ -282,16 +332,8 @@ impl Catalog {
         }
     }
 
-    pub fn heroes(&self) -> Vec<String> {
-        let mut list: Vec<String> = self
-            .skins
-            .iter()
-            .flat_map(|s| s.hero_names())
-            .map(str::to_string)
-            .collect();
-        list.sort();
-        list.dedup();
-        list
+    pub fn heroes(&self) -> &[String] {
+        &self.heroes_cache
     }
 
     /// Selected + forced skins worn by a hero in the given look (matching [`Self::outfit`]).
@@ -302,7 +344,7 @@ impl Catalog {
         selected: &std::collections::BTreeSet<String>,
         forced: Option<&str>,
     ) -> Vec<&'a Skin> {
-        let forced = forced.and_then(|id| self.skins.iter().find(|s| s.id == id));
+        let forced = forced.and_then(|id| self.get(id));
         self.skins
             .iter()
             .filter(|s| {
@@ -337,7 +379,7 @@ impl Catalog {
                 if !is_persona_slot(slot) {
                     continue;
                 }
-                let Some(base) = self.skins.iter().find(|s| s.id == *id) else { continue };
+                let Some(base) = self.get(id) else { continue };
                 out.retain(|s| s.slot != slot);
                 let mut cloned = base.clone();
                 cloned.hero = hero.to_string();
@@ -408,16 +450,8 @@ impl Catalog {
         Some(out)
     }
 
-    pub fn slots(&self) -> Vec<String> {
-        let mut list: Vec<String> = self
-            .skins
-            .iter()
-            .map(|s| s.slot.clone())
-            .filter(|s| !s.is_empty())
-            .collect();
-        list.sort_by(|a, b| slot_label(a).cmp(&slot_label(b)));
-        list.dedup();
-        list
+    pub fn slots(&self) -> &[String] {
+        &self.slots_cache
     }
 }
 

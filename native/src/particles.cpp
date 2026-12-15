@@ -174,6 +174,16 @@ void RefreshItemHosts(bool force) {
 }
 static std::unordered_map<std::string, void*> g_cpuMeshBindings;
 static std::unordered_map<std::string, ULONGLONG> g_cpuMeshRetry;
+static void SafeDecrementRefCount(volatile LONG* refs);
+
+static void ReleaseCpuMeshBindings() {
+    for (auto& [model, binding] : g_cpuMeshBindings) {
+        if (!binding) continue;
+        SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(binding) + 0x20));
+    }
+    g_cpuMeshBindings.clear();
+    g_cpuMeshRetry.clear();
+}
 
 static void* CpuMeshBinding(const std::string& model) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return nullptr;
@@ -198,6 +208,9 @@ static void* CpuMeshBinding(const std::string& model) {
     }
     g_cpuMeshRetry.erase(model);
     if (it == g_cpuMeshBindings.end() || it->second != binding) {
+        if (it != g_cpuMeshBindings.end() && it->second) {
+            SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(it->second) + 0x20));
+        }
         InterlockedIncrement((volatile LONG*)((uint8_t*)binding + 0x20));
     }
     g_cpuMeshBindings[model] = binding;
@@ -269,6 +282,8 @@ void MaybeSendItemHosts(int kind) {
             }
         }
     }
+    // JS DSLGlowTick runs only on the dashboard in menu; skip V8 script compilation during matches.
+    if (!g_inMenu || kind != kDash) return;
     const std::string& js = g_itemHostsJs;
     const std::string& gemsJs = g_entityGemsJs;
     bool sendHosts = js != g_itemHostsSent[kind];
@@ -794,15 +809,10 @@ static bool KeepMatchEffect(void* mgr, const std::string& key) {
 
 // Applies preset style override onto local hero wearables.
 static bool TellStyle(uint8_t* ent, const char* when) {
-    static std::unordered_map<const void*, bool> wearables;  // (the interface thread's only... and the effects')
+    static std::unordered_map<const void*, bool> wearables;
     static SRWLOCK lock = SRWLOCK_INIT;
     if (g_attrManagerOffset <= 0 || g_attrItemOffset < 0 || g_viewDefOffset < 0 || g_viewStyleOffset <= 0) return false;
-    bool wearable = false;
-    {
-        UniqueLock guard(lock);
-        wearable = IsA(ent, ".?AVC_DOTAWearableItem@@", wearables);
-    }
-    if (!wearable) return false;
+    if (!CachedIsA(ent, ".?AVC_DOTAWearableItem@@", wearables, lock)) return false;
     uint8_t* view = ent + g_attrManagerOffset + g_attrItemOffset;
     int def = *(const uint16_t*)(view + g_viewDefOffset);
     int want = -1;
@@ -834,11 +844,7 @@ static bool TellStyle(uint8_t* ent, const char* when) {
     // the hero's visuals made again (an NPC only)
     static std::unordered_map<const void*, bool> npcs;
     static SRWLOCK npcLock = SRWLOCK_INIT;
-    bool npc = false;
-    {
-        UniqueLock guard(npcLock);
-        npc = IsA(holder, ".?AVC_DOTA_BaseNPC@@", npcs);
-    }
+    const bool npc = CachedIsA(holder, ".?AVC_DOTA_BaseNPC@@", npcs, npcLock);
     if (changed && npc && g_refreshVisualsSlot > 0) {
         using RefreshFn = void (*)(void* npc);
         (*(RefreshFn**)holder)[g_refreshVisualsSlot / 8]((void*)holder);
@@ -1544,6 +1550,7 @@ void OnParticlesMenuChanged(bool) {
     }
     ClearMatchEffects();
     ReleaseMatchParticleBindings();
+    ReleaseCpuMeshBindings();
     g_resourceRetry.clear();
     g_worldResources.clear();
     InterlockedExchange(&g_blankWorldReady, 0);

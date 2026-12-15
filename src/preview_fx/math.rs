@@ -183,33 +183,119 @@ pub(super) fn eval_float_at(v: &Kv3, cps: &CpBank, rng: &mut u64, default: f32, 
     map_float_input(v,raw)
 }
 
-pub(super) fn map_float_input(v: &Kv3, raw: f32) -> f32 {
-    match v.get("m_nMapType").and_then(Kv3::as_str).unwrap_or("") {
-        "PF_MAP_TYPE_MULT" => raw*v.get("m_flMultFactor").and_then(Kv3::as_f32).unwrap_or(1.0),
-        "PF_MAP_TYPE_REMAP" => {
-                let i0 = v.get("m_flInput0").and_then(Kv3::as_f32).unwrap_or(0.0);
-                let i1 = v.get("m_flInput1").and_then(Kv3::as_f32).unwrap_or(1.0);
-                let o0 = v.get("m_flOutput0").and_then(Kv3::as_f32).unwrap_or(0.0);
-                let o1 = v.get("m_flOutput1").and_then(Kv3::as_f32).unwrap_or(1.0);
+#[derive(Clone)]
+pub(super) enum CompiledFloatMap {
+    Identity,
+    Mult(f32),
+    Remap { i0: f32, i1: f32, o0: f32, o1: f32 },
+    Curve(Vec<ScalarCurveKey>),
+}
+
+impl CompiledFloatMap {
+    pub(super) fn from_kv(v: &Kv3) -> Self {
+        match v.get("m_nMapType").and_then(Kv3::as_str).unwrap_or("") {
+            "PF_MAP_TYPE_MULT" => Self::Mult(v.get("m_flMultFactor").and_then(Kv3::as_f32).unwrap_or(1.0)),
+            "PF_MAP_TYPE_REMAP" => Self::Remap {
+                i0: v.get("m_flInput0").and_then(Kv3::as_f32).unwrap_or(0.0),
+                i1: v.get("m_flInput1").and_then(Kv3::as_f32).unwrap_or(1.0),
+                o0: v.get("m_flOutput0").and_then(Kv3::as_f32).unwrap_or(0.0),
+                o1: v.get("m_flOutput1").and_then(Kv3::as_f32).unwrap_or(1.0),
+            },
+            "PF_MAP_TYPE_CURVE" => {
+                let mut knots: Vec<_> = v
+                    .get("m_Curve")
+                    .and_then(|c| c.get("m_spline"))
+                    .and_then(Kv3::as_arr)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|k| {
+                        Some(ScalarCurveKey {
+                            x: k.get("x")?.as_f32()?,
+                            y: k.get("y")?.as_f32()?,
+                            incoming: k.get("m_flSlopeIncoming").and_then(Kv3::as_f32),
+                            outgoing: k.get("m_flSlopeOutgoing").and_then(Kv3::as_f32),
+                        })
+                    })
+                    .filter(|k| k.x.is_finite() && k.y.is_finite())
+                    .collect();
+                knots.sort_by(|a, b| a.x.total_cmp(&b.x));
+                Self::Curve(knots)
+            }
+            _ => Self::Identity,
+        }
+    }
+
+    #[inline]
+    pub(super) fn apply(&self, raw: f32) -> f32 {
+        match self {
+            Self::Identity => raw,
+            Self::Mult(m) => raw * m,
+            Self::Remap { i0, i1, o0, o1 } => {
                 let t = if (i1 - i0).abs() < 1e-6 {
-                    if raw >= i0 { 1.0 } else { 0.0 }
+                    if raw >= *i0 { 1.0 } else { 0.0 }
                 } else {
                     ((raw - i0) / (i1 - i0)).clamp(0.0, 1.0)
                 };
                 o0 + (o1 - o0) * t
+            }
+            Self::Curve(knots) => sample_scalar_curve(knots, raw),
         }
-        "PF_MAP_TYPE_CURVE" => {
-            let mut knots: Vec<_> = v.get("m_Curve").and_then(|c| c.get("m_spline"))
-                .and_then(Kv3::as_arr).into_iter().flatten().filter_map(|k| Some(ScalarCurveKey {
-                    x:k.get("x")?.as_f32()?,y:k.get("y")?.as_f32()?,
-                    incoming:k.get("m_flSlopeIncoming").and_then(Kv3::as_f32),
-                    outgoing:k.get("m_flSlopeOutgoing").and_then(Kv3::as_f32),
-                })).filter(|k| k.x.is_finite() && k.y.is_finite()).collect();
-            knots.sort_by(|a,b| a.x.total_cmp(&b.x));
-            sample_scalar_curve(&knots,raw)
-        }
-        _ => raw,
     }
+}
+
+#[derive(Clone)]
+pub(super) enum FloatInputSource {
+    Literal(f32),
+    CpComp { cp: usize, comp: usize },
+    CollectionAge,
+    ParticleNumber,
+    ParticleNumberNormalized,
+    ParticleFloat(i32),
+}
+
+#[derive(Clone)]
+pub(super) struct CompiledFloatInput {
+    pub(super) source: FloatInputSource,
+    pub(super) map: CompiledFloatMap,
+}
+
+impl CompiledFloatInput {
+    pub(super) fn from_kv(v: &Kv3, default: f32) -> Self {
+        if let Some(x) = v.as_f32() {
+            return Self { source: FloatInputSource::Literal(x), map: CompiledFloatMap::Identity };
+        }
+        let source = match v.get("m_nType").and_then(Kv3::as_str).unwrap_or("") {
+            "PF_TYPE_CONTROL_POINT_COMPONENT" => FloatInputSource::CpComp {
+                cp: v.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize,
+                comp: v.get("m_nVectorComponent").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 2) as usize,
+            },
+            "PF_TYPE_COLLECTION_AGE" => FloatInputSource::CollectionAge,
+            "PF_TYPE_PARTICLE_NUMBER" => FloatInputSource::ParticleNumber,
+            "PF_TYPE_PARTICLE_NUMBER_NORMALIZED" => FloatInputSource::ParticleNumberNormalized,
+            "PF_TYPE_PARTICLE_FLOAT" => {
+                FloatInputSource::ParticleFloat(v.get("m_nScalarAttribute").and_then(Kv3::as_i32).unwrap_or(3))
+            }
+            _ => {
+                let lit = v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(default);
+                return Self { source: FloatInputSource::Literal(lit), map: CompiledFloatMap::Identity };
+            }
+        };
+        Self { source, map: CompiledFloatMap::from_kv(v) }
+    }
+
+    #[inline]
+    pub(super) fn eval_at(&self, cps: &CpBank, collection_age: f32) -> f32 {
+        match self.source {
+            FloatInputSource::Literal(x) => x,
+            FloatInputSource::CpComp { cp, comp } => self.map.apply(cps.raw(cp)[comp]),
+            FloatInputSource::CollectionAge => self.map.apply(collection_age),
+            _ => self.map.apply(collection_age),
+        }
+    }
+}
+
+pub(super) fn map_float_input(v: &Kv3, raw: f32) -> f32 {
+    CompiledFloatMap::from_kv(v).apply(raw)
 }
 
 // ---------------------------------------------------------------- math & rng

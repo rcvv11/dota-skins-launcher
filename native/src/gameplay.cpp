@@ -395,11 +395,7 @@ static bool IsLocalHeroAbilityCaster(const uint8_t* caster, int casterIndex, con
         if (!ent || g_ih.ownerNpc < 0) return -1;
         static std::unordered_map<const void*, bool> npcs;
         static SRWLOCK lock = SRWLOCK_INIT;
-        bool isNpc = false;
-        {
-            UniqueLock guard(lock);
-            isNpc = IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs);
-        }
+        const bool isNpc = CachedIsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs, lock);
         return isNpc ? ownerIndexOf(ent, g_ih.ownerNpc) : -1;
     };
     if (heroIdx > 0) {
@@ -1343,7 +1339,6 @@ void MaybeRefreshAbilityIcons(int kind) {
     g_abilityIconsRefreshedVer = abVer;
     g_abilityIconsRefreshedQuick = qVer;
     g_abilityIconsRefreshedPersona = pVer;
-    static LONG scriptVer = 0;
     static const char kScript[] =
         "(function(){try{"
         "var r=$.GetContextPanel();while(r&&r.GetParent&&r.GetParent())r=r.GetParent();"
@@ -1357,10 +1352,9 @@ void MaybeRefreshAbilityIcons(int kind) {
         "for(var k=0;k<n;k++)stack.push(p.GetChild(k));"
         "}"
         "}catch(e){}})();";
-    std::string name = "dota_skins_abicons_" + std::to_string(++scriptVer) + ".js";
     bool prev = t_inOurScript;
     t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, kScript, name.c_str(), 0);
+    g_OrigRunScript(g_uiEngine, panel, kScript, "dota_skins_abicons.js", 0);
     t_inOurScript = prev;
 }
 
@@ -1795,8 +1789,20 @@ void OnGameplayMenuChanged(bool) {
     g_abilityIconsRefreshedHero = -1;
     g_heroIndex = -1;
     SetHeroUnit({});
-    g_hudShown = nullptr;
-    g_tauntState = nullptr;
+    {
+        UniqueLock lock(g_hudLock);
+        g_hudShown = nullptr;
+        g_hudShownSkin.clear();
+        g_hudAfter.clear();
+    }
+    {
+        UniqueLock lock(g_tauntPlayLock);
+        g_tauntState = nullptr;
+    }
+    {
+        UniqueLock lock(g_gemLock);
+        g_gemFx.clear();
+    }
     g_addedModRef = {};
     g_addedMod = 0xFFFF;
     InterlockedExchange(&g_suppressNativeTaunt, 0);

@@ -35,8 +35,8 @@ impl NameIndex {
                 }
             }
         }
-        let mut index = Self::build(table, &tokens);
-        index.defaults = default_items(table, &tokens);
+        let mut index = Self::build(&table, &tokens);
+        index.defaults = default_items(&table, &tokens);
         Ok(index)
     }
 

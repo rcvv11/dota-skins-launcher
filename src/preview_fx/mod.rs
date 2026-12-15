@@ -67,14 +67,11 @@ pub struct PreviewFxItem {
 }
 
 /// Resolves worn items (with their styles and prismatic/kinetic/ethereal gems) into concrete
-/// [`EffectSpec`]s using the game's `items_game.txt` (via `gamedata::load`).
-pub fn resolve_effects(game_dir: &Path, items: &[PreviewFxItem], hero_npc: Option<&str>) -> Vec<EffectSpec> {
+/// [`EffectSpec`]s using already-loaded [`GameData`].
+pub fn resolve_effects(data: &crate::gamedata::GameData, items: &[PreviewFxItem], hero_npc: Option<&str>) -> Vec<EffectSpec> {
     if items.is_empty() {
         return Vec::new();
     }
-    let Ok(data) = crate::gamedata::load(game_dir) else {
-        return Vec::new();
-    };
     let table = &data.index;
 
     // Resolve any active prismatic gem on the previewed items -> RGB 0..255.
@@ -82,15 +79,13 @@ pub fn resolve_effects(game_dir: &Path, items: &[PreviewFxItem], hero_npc: Optio
     let mut item_gems: Vec<Option<[f32; 3]>> = vec![None; items.len()];
     let has_any_gem = items.iter().any(|i| i.gem.is_some());
     if has_any_gem {
-        let colors = table.colors();
         for (idx, it) in items.iter().enumerate() {
             if let Some(gname) = it.gem.as_deref() {
-                if let Some((_, _, hex)) = colors.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(gname.trim())) {
-                    if let Some(rgb) = parse_hex_rgb(hex) {
-                        item_gems[idx] = Some(rgb);
-                        if hero_gem_rgb.is_none() {
-                            hero_gem_rgb = Some(rgb);
-                        }
+                if let Some(gc) = data.gem_palette.iter().find(|c| c.name.eq_ignore_ascii_case(gname.trim())) {
+                    let rgb = [gc.rgb[0] as f32, gc.rgb[1] as f32, gc.rgb[2] as f32];
+                    item_gems[idx] = Some(rgb);
+                    if hero_gem_rgb.is_none() {
+                        hero_gem_rgb = Some(rgb);
                     }
                 }
             }
@@ -277,17 +272,6 @@ pub fn resolve_effects(game_dir: &Path, items: &[PreviewFxItem], hero_npc: Optio
 
 fn is_null_particle(path: &str) -> bool {
     path.ends_with("/null.vpcf") || path.ends_with("_null.vpcf")
-}
-
-fn parse_hex_rgb(hex: &str) -> Option<[f32; 3]> {
-    let h = hex.trim().trim_start_matches('#');
-    if h.len() != 6 || !h.is_ascii() {
-        return None;
-    }
-    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32;
-    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32;
-    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32;
-    Some([r, g, b])
 }
 
 fn parse_cp_vec3(s: &str) -> Option<[f32; 3]> {
@@ -533,23 +517,29 @@ struct TextureLayerDef {
     order: usize,
     texture_idx: usize,
     mix: FxTextureMix,
-    blend: Option<Kv3>,
-    controls: Option<Kv3>,
-    zoom: bool,
+    blend: Option<CompiledFloatInput>,
+    scale_u: Option<CompiledFloatInput>,
+    scale_v: Option<CompiledFloatInput>,
+    offset_u: Option<CompiledFloatInput>,
+    offset_v: Option<CompiledFloatInput>,
+    rotation: Option<CompiledFloatInput>,
+    zoom_scale: Option<CompiledFloatInput>,
 }
 
 impl TextureLayerDef {
     fn at_time(&self, cps: &CpBank, time: f32) -> FxTextureLayer {
-        let value = |name: &str, default| self.controls.as_ref().and_then(|c| c.get(name))
-            .map(|v| eval_float_at(v, cps, &mut 1, default, time)).unwrap_or(default);
+        let eval = |opt: &Option<CompiledFloatInput>, default: f32| {
+            opt.as_ref().map(|v| v.eval_at(cps, time)).unwrap_or(default)
+        };
         FxTextureLayer {
             order: self.order,
-            texture_idx: self.texture_idx, mix: self.mix,
-            blend: self.blend.as_ref().map(|v| eval_float_at(v,cps,&mut 1,1.0,time)).unwrap_or(1.0),
-            scale: [value("m_flFinalTextureScaleU",1.0), value("m_flFinalTextureScaleV",1.0)],
-            offset: [value("m_flFinalTextureOffsetU",0.0), value("m_flFinalTextureOffsetV",0.0)],
-            rotation: value("m_flFinalTextureUVRotation",0.0).to_radians(),
-            zoom: self.zoom.then(|| value("m_flZoomScale",1.0)),
+            texture_idx: self.texture_idx,
+            mix: self.mix,
+            blend: eval(&self.blend, 1.0),
+            scale: [eval(&self.scale_u, 1.0), eval(&self.scale_v, 1.0)],
+            offset: [eval(&self.offset_u, 0.0), eval(&self.offset_v, 0.0)],
+            rotation: eval(&self.rotation, 0.0).to_radians(),
+            zoom: self.zoom_scale.as_ref().map(|v| v.eval_at(cps, time)),
         }
     }
 }
@@ -679,11 +669,13 @@ impl FxScene {
                 } else { None };
                 let collection_age=(emitter.elapsed-emitter.start_delay).max(0.0);
                 let layers = r.texture_layers.iter().map(|l| l.at_time(&emitter.cps,collection_age)).collect();
+                let est_verts = emitter.particles.len().saturating_mul(4 * FX_VERTEX_FLOATS);
+                let est_idxs = emitter.particles.len().saturating_mul(6);
                 groups.push(FxBatch {texture_idx:r.texture_idx,blend:r.blend,rope_rect,gradient:r.gradient.clone(),
                     base_mix:r.base_mix,base_enabled:r.base_enabled,texture_layers:layers,depth_feather:r.depth_feather,
                     depth_offset:cam_fwd.map(|v| -r.depth_bias*v),
                     bloom_only:r.bloom_only,
-                    vertices:Vec::new(),indices:Vec::new()});
+                    vertices:Vec::with_capacity(est_verts),indices:Vec::with_capacity(est_idxs)});
                 let group=groups.last_mut().unwrap();
                 let entry = &mut (&mut group.vertices,&mut group.indices);
                 let uv_for = |p: &Particle| -> SpriteSample {

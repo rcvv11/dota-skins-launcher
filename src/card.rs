@@ -282,7 +282,7 @@ fn default_item_slot(def: u32) -> Option<(String, String)> {
     }
     let dir = crate::vpk::game_dir_from_exe(&config::load_config().dota_path)?;
     let data = crate::gamedata::load(&dir).ok()?;
-    crate::schema::default_item_slot(data.table, def)
+    crate::schema::default_item_slot(&data.table, def)
 }
 
 /// The hero (npc name) and slot of the default item a press names: its hero from the
@@ -354,7 +354,7 @@ fn unwear_slot(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path,
     if profile.skins.len() == before && profile.persona_items.len() == before_persona {
         return Ok(false);
     }
-    crate::quick_equip::request_default(data, npc, slot, apply_tick);
+    crate::quick_equip::request_default(&data, npc, slot, apply_tick);
     save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick)?;
     Ok(true)
 }
@@ -432,8 +432,8 @@ fn set_ethereal(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path
                 config::EtherealTarget::Hero
             };
             let keep_color = gamedata
-                .and_then(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id))
-                .is_some_and(|e| e.colorable);
+                .as_deref()
+                .is_some_and(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id).is_some_and(|e| e.colorable));
             if let Some(s) = skin {
                 profile.ethereal_gems.remove(&s.name);
                 if !profile.skins.contains(&s.id) {
@@ -592,10 +592,10 @@ fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Pat
     let before_persona = profile.persona_items.len();
     let mut restored: Vec<(String, String)> = Vec::new();
     for id in ids {
-        if let Some(skin) = catalog.skins.iter().find(|s| &s.id == id) {
+        if let Some(skin) = catalog.get(id) {
             if profile.skins.contains(id) {
                 for h in skin.hero_names() {
-                    if let Some(npc) = gamedata.and_then(|gd| gd.npcs.get(&crate::schema::norm(h))) {
+                    if let Some(npc) = gamedata.as_deref().and_then(|gd| gd.npcs.get(&crate::schema::norm(h))) {
                         restored.push((npc.clone(), skin.slot.clone()));
                     }
                 }
@@ -606,7 +606,7 @@ fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Pat
     profile.persona_items.retain(|key, id| {
         if ids.contains(id) {
             if let Some((h, s)) = key.rsplit_once('|') {
-                if let Some(npc) = gamedata.and_then(|gd| gd.npcs.get(&crate::schema::norm(h))) {
+                if let Some(npc) = gamedata.as_deref().and_then(|gd| gd.npcs.get(&crate::schema::norm(h))) {
                     restored.push((npc.clone(), s.to_string()));
                 }
             }
@@ -618,9 +618,9 @@ fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Pat
     if profile.skins.len() == before_skins && profile.persona_items.len() == before_persona {
         return Ok(false);
     }
-    if let Some(data) = gamedata {
+    if let Some(data) = gamedata.as_deref() {
         for (npc, slot) in &restored {
-            crate::quick_equip::request_default(data, npc, slot, apply_tick);
+            crate::quick_equip::request_default(&data, npc, slot, apply_tick);
         }
     }
     save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick)?;
@@ -726,7 +726,7 @@ fn wear(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, picks:
                 continue;
             }
             if *persona {
-                if let Some(data) = gamedata {
+                if let Some(data) = gamedata.as_deref() {
                     let mut placed = false;
                     for h in item.hero_names() {
                         if let Some(pslot) = matching_persona_slot(data, h, item) {
@@ -809,7 +809,7 @@ fn wear(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, picks:
                     .any(|s| s.slot == "hero_base" && s.fits_hero(hero) && profile.skins.contains(&s.id));
                 if !has_new_base {
                     if let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) {
-                        crate::quick_equip::request_default(data, npc, "hero_base", apply_tick);
+                        crate::quick_equip::request_default(&data, npc, "hero_base", apply_tick);
                     }
                 }
             }

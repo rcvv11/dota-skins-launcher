@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::visuals::Table;
 
@@ -32,8 +32,8 @@ impl SlotEquipRule {
 }
 
 pub struct GameData {
-    pub table: &'static [u8],
-    pub index: Table<'static>,
+    pub table: Arc<[u8]>,
+    pub index: Table,
     /// Hero display name (normalized) -> `npc_dota_hero_*`.
     pub npcs: HashMap<String, String>,
     /// Unit name -> its model (heroes, creeps, buildings…).
@@ -54,6 +54,8 @@ pub struct GameData {
     pub persona_slot_rules: HashMap<(String, String), Vec<SlotEquipRule>>,
     /// Item def -> `(forced_slot_name, exception_defs)` from `force_default_item_into_slot_index_when_equipped`.
     pub force_default_slots: HashMap<u32, (String, Vec<u32>)>,
+    /// Cached prismatic gem colour palette from `items_game.txt`.
+    pub gem_palette: Vec<crate::gems::GemColor>,
     /// All Kinetic Gems parsed from `items_game.txt` `"asset_modifiers"`.
     pub kinetic_gems: Vec<crate::gems::KineticGem>,
     /// All Ethereal / Unusual Effect Gems parsed from `items_game.txt` `"attribute_controlled_attached_particles"`.
@@ -61,14 +63,13 @@ pub struct GameData {
 }
 
 /// Returns already-loaded game data without blocking or hitting disk.
-pub fn cached() -> Option<&'static GameData> {
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, d)| *d)
+pub fn cached() -> Option<Arc<GameData>> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, d)| Arc::clone(d))
 }
 
-/// `(game version key, data)`. A new game version replaces the entry; the old
-/// one stays allocated (a game update is rare and the launcher restarts often).
-static CACHE: Mutex<Option<(String, &'static GameData)>> = Mutex::new(None);
-static RAW_TABLE: Mutex<Option<(String, &'static [u8])>> = Mutex::new(None);
+/// `(game version key, data)`. Replacing the cache drops the old version once readers finish.
+static CACHE: Mutex<Option<(String, Arc<GameData>)>> = Mutex::new(None);
+static RAW_TABLE: Mutex<Option<(String, Arc<[u8]>)>> = Mutex::new(None);
 
 /// Size and time of the game's pak: changes with every game update.
 fn version_key(game_dir: &Path) -> String {
@@ -78,46 +79,47 @@ fn version_key(game_dir: &Path) -> String {
 }
 
 /// Reads `scripts/items/items_game.txt` once per game version and shares the bytes across all loaders.
-pub fn raw_table(game_dir: &Path) -> Result<&'static [u8], String> {
+pub fn raw_table(game_dir: &Path) -> Result<Arc<[u8]>, String> {
     let key = version_key(game_dir);
     let mut guard = RAW_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((k, bytes)) = guard.as_ref() {
         if !key.is_empty() && *k == key {
-            return Ok(bytes);
+            return Ok(Arc::clone(bytes));
         }
     }
     let table = crate::vpk::read_file(game_dir, crate::schema::SCHEMA_PATH)?.ok_or_else(|| {
         crate::trf!("в pak01_dir.vpk игры нет {}", "the game's pak01_dir.vpk has no {}", crate::schema::SCHEMA_PATH)
     })?;
-    let leaked: &'static [u8] = Box::leak(table.into_boxed_slice());
-    *guard = Some((key, leaked));
-    Ok(leaked)
+    let shared: Arc<[u8]> = Arc::from(table);
+    *guard = Some((key, Arc::clone(&shared)));
+    Ok(shared)
 }
 
 /// The parsed table of the installed game (read on first use).
-pub fn load(game_dir: &Path) -> Result<&'static GameData, String> {
+pub fn load(game_dir: &Path) -> Result<Arc<GameData>, String> {
     let key = version_key(game_dir);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((k, data)) = cache.as_ref() {
         if !key.is_empty() && *k == key {
-            return Ok(data);
+            return Ok(Arc::clone(data));
         }
     }
     let table = raw_table(game_dir)?;
     let units = crate::visuals::all_unit_models(game_dir)?;
     let slots = slot_texts(game_dir);
-    let index = Table::new(table);
+    let index = Table::new(Arc::clone(&table));
     let force_default_slots = index.force_default_slots(&slots.by_index);
-    let npcs = crate::schema::hero_npcs(table);
+    let gem_palette = crate::gems::palette(&index);
+    let npcs = crate::schema::hero_npcs(&table);
     let valid_npcs: std::collections::HashSet<String> = slots
         .hero_ids
         .keys()
         .cloned()
         .chain(npcs.values().map(|s| s.to_ascii_lowercase()))
         .collect();
-    let kinetic_gems = crate::gems::parse_kinetic_gems(table, &slots.loc_en, &slots.loc_ru, &valid_npcs);
-    let ethereal_gems = crate::gems::parse_ethereal_gems(table, &slots.loc_en, &slots.loc_ru);
-    let data: &'static GameData = Box::leak(Box::new(GameData {
+    let kinetic_gems = crate::gems::parse_kinetic_gems(&table, &slots.loc_en, &slots.loc_ru, &valid_npcs);
+    let ethereal_gems = crate::gems::parse_ethereal_gems(&table, &slots.loc_en, &slots.loc_ru);
+    let data = Arc::new(GameData {
         table,
         index,
         npcs,
@@ -129,10 +131,11 @@ pub fn load(game_dir: &Path) -> Result<&'static GameData, String> {
         hero_ids: slots.hero_ids,
         persona_slot_rules: slots.persona_rules,
         force_default_slots,
+        gem_palette,
         kinetic_gems,
         ethereal_gems,
-    }));
-    *cache = Some((key, data));
+    });
+    *cache = Some((key, Arc::clone(&data)));
     Ok(data)
 }
 
@@ -142,14 +145,13 @@ pub fn load(game_dir: &Path) -> Result<&'static GameData, String> {
 pub fn warm_up(dota_exe: String) {
     std::thread::spawn(move || {
         if let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) {
-            // and the items with a prismatic gem socket (a pass over the whole table)
             if let Ok(data) = load(&dir) {
-                let _ = crate::quick_equip::write_catalog(data, &dir);
-                let _ = data.index.gem_items();
+                let _ = crate::quick_equip::write_catalog(&data, &dir);
+                let _ = data.index.gem_items_slice();
                 if crate::schema_mount::is_mounted(&dota_exe) && !crate::dota::is_running() {
                     if let Ok(catalog) = crate::catalog::Catalog::load(&crate::config::assets_dir()) {
-                        let (slots, no_merge) = crate::job::schema_layout(data, &catalog);
-                        let _ = crate::schema_mount::apply(&dota_exe, data.table, &slots, &no_merge);
+                        let (slots, no_merge) = crate::job::schema_layout(&data, &catalog);
+                        let _ = crate::schema_mount::apply(&dota_exe, &data.table, &slots, &no_merge);
                     }
                 }
             }

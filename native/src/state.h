@@ -467,6 +467,19 @@ int EntityIndexOf(const uint8_t* ent);
 bool PlausiblePtr(const void* p);
 bool IsReadableMem(const void* p, size_t size);
 bool IsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>& seen);
+
+inline bool CachedIsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>& seen, SRWLOCK& lock) {
+    if (!PlausiblePtr(obj)) return false;
+    const uint8_t* vt = ReadAt<const uint8_t*>(obj, 0);
+    if (!PlausiblePtr(vt)) return false;
+    {
+        SharedLock guard(lock);
+        auto it = seen.find(vt);
+        if (it != seen.end()) return it->second;
+    }
+    UniqueLock guard(lock);
+    return IsA(obj, cls, seen);
+}
 std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut);
 void BuildWorldScan(WorldScan& out);
 ModelRef CaptureModelRef(const EntityRef& entity);

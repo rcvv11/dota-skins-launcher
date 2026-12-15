@@ -169,7 +169,7 @@ pub fn lines(
 pub fn chosen(catalog: &crate::catalog::Catalog, gems: &BTreeMap<String, String>) -> Vec<(HeroItem, String)> {
     gems.iter()
         .filter_map(|(id, color)| {
-            let skin = catalog.skins.iter().find(|s| &s.id == id)?;
+            let skin = catalog.get(id)?;
             let item = crate::visuals::hero_items(&[skin]).into_iter().next()?;
             Some((item, color.clone()))
         })

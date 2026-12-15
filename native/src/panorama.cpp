@@ -22,6 +22,8 @@ namespace {
 std::string g_panoramaJs;
 SRWLOCK g_lastInjectLock = SRWLOCK_INIT;
 std::unordered_map<void*, ULONGLONG> g_lastInject;
+ULONGLONG g_lastTickMs[2] = {0, 0};
+std::string g_injectedLang[2];
 
 constexpr uint8_t kRunScriptProlog[] = {
     0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18,
@@ -59,31 +61,38 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
     g_OrigRunScript(engine, panel, script, path, lineCol);
     if (t_inOurScript || !panel || g_panoramaJs.empty()) return;
 
+    std::string lang;
+    {
+        SharedLock lock(g_rulesLock);
+        lang = g_lang;
+    }
     const ULONGLONG now = GetTickCount64();
+    const int activeKind = g_inMenu ? kDash : kHud;
     {
         UniqueLock lock(g_lastInjectLock);
+        // Skip 40 KB script re-injection while the active loop is alive and its language matches.
+        if (g_loopPanels[activeKind] && g_lastTickMs[activeKind] &&
+            now - g_lastTickMs[activeKind] < 4000 && g_injectedLang[activeKind] == lang) {
+            return;
+        }
         auto last = g_lastInject.find(panel);
-        if (last != g_lastInject.end() && now - last->second < 5000) return;
+        if (last != g_lastInject.end() && now - last->second < 5000 && g_injectedLang[activeKind] == lang) return;
         if (g_lastInject.size() > 4096) {
             for (auto it = g_lastInject.begin(); it != g_lastInject.end();) {
                 it = (now - it->second > 60000) ? g_lastInject.erase(it) : std::next(it);
             }
         }
         g_lastInject[panel] = now;
+        g_injectedLang[activeKind] = lang;
     }
     t_inOurScript = true;
     g_uiEngine = engine;
     g_injectPanel = panel;
 
-    std::string lang;
-    {
-        SharedLock lock(g_rulesLock);
-        lang = g_lang;
-    }
     const char* texts = (lang == "en")
         ? "DSLTxt = { gemOwn: \"The item's own gem\", gemNote: \"Only you see the gem: the item on your account does not change.\", ethNone: \"No ethereal gem\", ethColor: \"COLOR\", ethColorDefault: \"Default color\", kinNone: \"Remove gem\", addGem: \"ADD GEM\", replaceGem: \"REPLACE GEM\", extractGem: \"EXTRACT GEM\" };"
         : "DSLTxt = { gemOwn: \"Свой самоцвет предмета\", gemNote: \"Самоцвет видите только вы: предмет на аккаунте не меняется.\", ethNone: \"Без потустороннего самоцвета\", ethColor: \"ЦВЕТ\", ethColorDefault: \"Стандартный цвет\", kinNone: \"Убрать самоцвет\", addGem: \"ДОБАВИТЬ САМОЦВЕТ\", replaceGem: \"ЗАМЕНИТЬ САМОЦВЕТ\", extractGem: \"ИЗВЛЕЧЬ САМОЦВЕТ\" };";
-    g_OrigRunScript(engine, panel, texts, "dota_skins_lang.js", 0);
+    g_OrigRunScript(engine, panel, texts, (lang == "en") ? "dota_skins_lang_en.js" : "dota_skins_lang_ru.js", 0);
     g_OrigRunScript(engine, panel, g_panoramaJs.c_str(), "dota_skins_pick.js", 0);
     g_injectPanel = nullptr;
     t_inOurScript = false;
@@ -111,6 +120,10 @@ bool CheckDslMessage(const char* msg) {
 
     if (ConsumePrefix(sv, "DSL_TICK")) {
         const int kind = ParseLoopKind(sv);
+        {
+            UniqueLock lock(g_lastInjectLock);
+            g_lastTickMs[kind] = GetTickCount64();
+        }
         size_t bar = sv.find('|');
         const bool blocked = (bar == std::string_view::npos || bar + 1 >= sv.size() || sv[bar + 1] != '0');
         SetTextInputState(kind, blocked);
@@ -230,6 +243,7 @@ bool DslTryInterceptDirect(const char* msg) {
 }  // extern "C"
 
 void MaybeSendGlows(int kind) {
+    if (kind != kDash) return;
     const LONG v = g_glowsVersion;
     void* panel = g_loopPanels[kind];
     if (v == g_glowsSent[kind] || !g_uiEngine || !panel || !g_OrigRunScript) return;
@@ -288,10 +302,8 @@ void MaybeRefreshPreview() {
         Log("[*] Models loaded, refreshing preview (effects still loading)");
     }
 
-    static int refreshes = 0;
-    const std::string name = "dota_skins_refresh_" + std::to_string(++refreshes) + ".js";
     t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, "if (typeof DSLRefresh === 'function') DSLRefresh();", name.c_str(), 0);
+    g_OrigRunScript(g_uiEngine, panel, "if (typeof DSLRefresh === 'function') DSLRefresh();", "dota_skins_refresh.js", 0);
     t_inOurScript = false;
 }
 

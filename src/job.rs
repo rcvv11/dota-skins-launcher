@@ -107,7 +107,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
     // table when Dota is running (it takes a few seconds when it changes and
     // only counts after a restart anyway)
     type Layout = (std::collections::HashSet<(String, String)>, Vec<(String, String)>);
-    let mut deferred_schema: Option<(&'static crate::gamedata::GameData, Layout)> = None;
+    let mut deferred_schema: Option<(std::sync::Arc<crate::gamedata::GameData>, Layout)> = None;
     // empty-slot picks the running Dota shows only after a restart
     let mut need_restart: Vec<String> = Vec::new();
     // hero items' names -> their heroes' npc names: in a match their swaps apply to
@@ -142,8 +142,9 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
     };
     if let (true, Some(game_dir)) = (needs_table, &game_dir) {
         // parsed once per game version (gamedata.rs)
-        let data = crate::gamedata::load(game_dir)?;
-        let (table, index, npcs) = (data.table, &data.index, &data.npcs);
+        let data_arc = crate::gamedata::load(game_dir)?;
+        let data = data_arc.as_ref();
+        let (table, index, npcs) = (&data.table[..], &data.index, &data.npcs);
         if plan.memory_swap {
             crate::quick_equip::write_catalog(data, game_dir)?;
             glow_lines.extend(crate::quick_equip::loadout_lines(data, &plan.hero_items));
@@ -448,7 +449,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
             glow_lines.extend(crate::slot_icons::persona_lines(data, &catalog, &plan.hero_items));
             let layout = schema_layout(data, &catalog);
             if was_running && !plan.restart {
-                deferred_schema = Some((data, layout));
+                deferred_schema = Some((std::sync::Arc::clone(&data_arc), layout));
             } else {
                 step(crate::tr!("Записываю таблицу предметов для пустых слотов…", "Writing the item table for empty slots…"));
                 if let Err(e) = crate::schema_mount::apply(&plan.dota_exe, table, &layout.0, &layout.1) {
@@ -520,7 +521,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
         let result = run_in_memory(plan, &reqs, &glow_lines, &hero_of, empty_slots, weather, river, no_combine, skipped, was_running, step);
         if let (Ok(_), Some((data, layout))) = (&result, deferred_schema) {
             step(crate::tr!("Записываю таблицу предметов для пустых слотов…", "Writing the item table for empty slots…"));
-            let _ = crate::schema_mount::apply(&plan.dota_exe, data.table, &layout.0, &layout.1);
+            let _ = crate::schema_mount::apply(&plan.dota_exe, &data.table, &layout.0, &layout.1);
         }
         return result;
     }

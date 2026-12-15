@@ -97,15 +97,15 @@ pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     // the launcher icon (res/icon.png), scaled once to the screen's pixel size
     let ppp = ui.ctx().pixels_per_point();
-    let id = egui::Id::new("brand_icon");
+    let px = (size * ppp).round().max(1.0) as u32;
+    let id = egui::Id::new(("brand_icon", px));
     let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let px = (size * ppp).round().max(1.0) as u32;
         let img = image::load_from_memory(include_bytes!("../../res/icon.png"))
             .map(|i| i.resize_exact(px, px, image::imageops::FilterType::Lanczos3).into_rgba8())
             .unwrap_or_default();
         let size = [img.width() as usize, img.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-        let tex = ui.ctx().load_texture("brand_icon", color, egui::TextureOptions::LINEAR);
+        let tex = ui.ctx().load_texture(format!("brand_icon_{px}"), color, egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
         tex
     });
@@ -121,11 +121,8 @@ pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
 pub(super) fn bold_outlines() -> Option<&'static ab_glyph::FontArc> {
     static FONT: std::sync::OnceLock<Option<ab_glyph::FontArc>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
-        // the same face the "bold" family uses
-        theme::SEMIBOLD_FILES.iter().find_map(|name| {
-            let bytes = std::fs::read(format!(r"C:\Windows\Fonts\{name}")).ok()?;
-            ab_glyph::FontArc::try_from_vec(bytes).ok()
-        })
+        let bytes = theme::semibold_font_bytes()?;
+        ab_glyph::FontArc::try_from_vec(bytes.to_vec()).ok()
     })
     .as_ref()
 }

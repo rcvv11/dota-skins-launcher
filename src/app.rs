@@ -696,7 +696,7 @@ impl LauncherApp {
         }
 
         let mut replaced: Vec<String> = Vec::new();
-        if let Some(new_skin) = self.catalog.skins.iter().find(|s| s.id == id) {
+        if let Some(new_skin) = self.catalog.get(id) {
             if catalog::is_persona_slot(&new_skin.slot) {
                 for h in new_skin.hero_names() {
                     self.profiles[idx]
@@ -706,7 +706,7 @@ impl LauncherApp {
             }
             let list = &mut self.profiles[idx].skins;
             list.retain(|other_id| {
-                let other = self.catalog.skins.iter().find(|s| &s.id == other_id);
+                let other = self.catalog.get(other_id);
                 match other {
                     Some(o) if new_skin.conflicts_with(o) => {
                         replaced.push(o.name.clone());
@@ -750,7 +750,7 @@ impl LauncherApp {
 
     /// Chosen style of an item (and of its set's worn pieces) in the active preset.
     fn set_style(&mut self, id: &str, style: u32) {
-        let Some(skin) = self.catalog.skins.iter().find(|s| s.id == id) else { return };
+        let Some(skin) = self.catalog.get(id) else { return };
         let idx = self.active_index();
         let worn: Vec<String> = self
             .catalog
@@ -775,7 +775,7 @@ impl LauncherApp {
 
     /// Chosen prismatic gem of an item in the active preset (`None` = item's own default colour).
     fn set_gem(&mut self, id: &str, color: Option<&str>) {
-        let Some(skin) = self.catalog.skins.iter().find(|s| s.id == id) else { return };
+        let Some(skin) = self.catalog.get(id) else { return };
         let name = skin.name.clone();
         let hero = skin.hero.clone();
         let same_hero_keys: Vec<String> = self
@@ -913,8 +913,7 @@ impl LauncherApp {
                     }
                 };
                 let keep_color = crate::gamedata::cached()
-                    .and_then(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id))
-                    .is_some_and(|e| e.colorable);
+                    .is_some_and(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id).is_some_and(|e| e.colorable));
                 self.profiles[idx].ethereal_gems.insert(
                     target_id.to_string(),
                     config::EtherealPick {
@@ -1227,11 +1226,12 @@ impl LauncherApp {
     /// The bar at the top of the content panel: search and filters, catalog actions.
     /// Returns its bottom edge.
     fn top_bar(&mut self, ctx: &egui::Context) -> f32 {
-        let mut heroes = self.catalog.heroes();
-        if self.catalog.skins.iter().any(Skin::is_general) {
-            heroes.insert(0, NO_HERO.to_string());
+        let mut heroes: Vec<String> = Vec::with_capacity(self.catalog.heroes().len() + 1);
+        if self.catalog.has_general() {
+            heroes.push(NO_HERO.to_string());
         }
-        let slots = self.catalog.slots();
+        heroes.extend(self.catalog.heroes().iter().cloned());
+        let slots = self.catalog.slots().to_vec();
         let mut want_refresh = false;
         let refreshing = self.catalog_job.is_some();
         let outdated = self.catalog_outdated.is_some();
@@ -1646,11 +1646,13 @@ impl LauncherApp {
         let active_kinetics = self.profiles[self.active_index()].kinetic_gems.clone();
         let active_ethereals = self.profiles[self.active_index()].ethereal_gems.clone();
         let cached_gd = crate::gamedata::cached();
-        let gem_items_list = cached_gd.map(|gd| gd.index.gem_items());
-        let gem_palette = cached_gd
-            .map(|gd| crate::gems::palette(&gd.index))
-            .unwrap_or_default();
+        let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
+        let gem_palette: &[crate::gems::GemColor] = cached_gd
+            .as_deref()
+            .map(|gd| gd.gem_palette.as_slice())
+            .unwrap_or(&[]);
         let ethereal_list: &[crate::gems::EtherealGem] = cached_gd
+            .as_deref()
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
         let visible: Vec<&Skin> = self
@@ -1746,8 +1748,8 @@ impl LauncherApp {
                                         &active_gems,
                                         &active_kinetics,
                                         &active_ethereals,
-                                        gem_items_list.as_deref(),
-                                        &gem_palette,
+                                        gem_items_list,
+                                        gem_palette,
                                         ethereal_list,
                                     );
                                     let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), true);
@@ -1930,7 +1932,7 @@ fn same_item_table(dota_exe: &str) -> bool {
     let Some(dir) = crate::vpk::game_dir_from_exe(dota_exe) else { return false };
     let Ok(game) = crate::gamedata::raw_table(&dir) else { return false };
     let Ok(made) = std::fs::read(config::app_dir().join("cache").join("items_game.txt")) else { return false };
-    catalog_items_hash(game) == catalog_items_hash(&made)
+    catalog_items_hash(&game) == catalog_items_hash(&made)
 }
 
 fn catalog_items_hash(raw: &[u8]) -> u64 {

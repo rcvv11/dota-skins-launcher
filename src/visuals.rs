@@ -151,8 +151,8 @@ fn children(text: &[u8], (open, close): (usize, usize)) -> Vec<(String, usize, u
 }
 
 /// The item table with its `"items"` blocks indexed once (the table is ~50 MB).
-pub struct Table<'a> {
-    text: &'a [u8],
+pub struct Table {
+    text: std::sync::Arc<[u8]>,
     items: HashMap<String, (usize, usize)>,
     /// `(npc_dota_hero_*, slot)` -> the hero's `default_item` block for that slot.
     defaults: HashMap<(String, String), (usize, usize)>,
@@ -160,17 +160,18 @@ pub struct Table<'a> {
     couriers: HashMap<(String, String), String>,
     /// `npc_dota_hero_*` (lowercase) -> the items it uses: definition index and block.
     hero_items: HashMap<String, Vec<(u32, (usize, usize))>>,
-    /// `gem_items`, worked out once (a pass over the whole table: ~0.1 s every pick)
+    /// `gem_items`, worked out once.
     gem_items: std::sync::OnceLock<Vec<String>>,
     taunt_defs: std::sync::OnceLock<Vec<(String, ItemRef)>>,
 }
 
-impl<'a> Table<'a> {
-    pub fn new(text: &'a [u8]) -> Self {
-        let items = items_section(text)
-            .and_then(|open| Some((open, block_end(text, open)?)))
+impl Table {
+    pub fn new(text: std::sync::Arc<[u8]>) -> Self {
+        let slice: &[u8] = &text;
+        let items = items_section(slice)
+            .and_then(|open| Some((open, block_end(slice, open)?)))
             .map(|range| {
-                children(text, range)
+                children(slice, range)
                     .into_iter()
                     .map(|(key, open, close)| (key, (open, close)))
                     .collect()
@@ -185,10 +186,11 @@ impl<'a> Table<'a> {
             gem_items: std::sync::OnceLock::new(),
             taunt_defs: std::sync::OnceLock::new(),
         };
+        let slice: &[u8] = &table.text;
         let mut defaults = HashMap::new();
         let mut hero_items: HashMap<String, Vec<(u32, (usize, usize))>> = HashMap::new();
         for (key, &(open, close)) in &table.items {
-            let block = &text[open..=close];
+            let block = &slice[open..=close];
             let Some(hero) = crate::schema::hero_of(block) else { continue };
             if let Ok(index) = key.trim().parse::<u32>() {
                 hero_items.entry(hero.to_ascii_lowercase()).or_default().push((index, (open, close)));
@@ -224,7 +226,7 @@ impl<'a> Table<'a> {
     /// The table's colours (top-level `colors`): key, `color_name`, `hex_color`, in
     /// table order (the prismatic gems' are the `unusual_*` ones).
     pub fn colors(&self) -> Vec<(String, String, String)> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let Some(at) = find_from(text, b"\n\t\"colors\"", 0) else { return Vec::new() };
         let Some(open) = find_from(text, b"{", at) else { return Vec::new() };
         let Some(close) = block_end(text, open) else { return Vec::new() };
@@ -237,16 +239,14 @@ impl<'a> Table<'a> {
             .collect()
     }
 
-    /// Items whose effects follow a prismatic gem (`affected_by_color_gems`), and the
-    /// bodies (`hero_base` with an `entity_model`) of their heroes: a gem colours its
-    /// hero, so their item pages offer one. Sorted, once each.
-    pub fn gem_items(&self) -> Vec<String> {
-        self.gem_items.get_or_init(|| self.find_gem_items()).clone()
+    /// Cached list of items whose effects follow a prismatic gem (`affected_by_color_gems`).
+    pub fn gem_items_slice(&self) -> &[String] {
+        self.gem_items.get_or_init(|| self.find_gem_items()).as_slice()
     }
 
     /// `(name, def)` pairs for all prismatic-gem-capable items.
     pub fn gem_item_defs(&self) -> Vec<(String, u32)> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let mut out: Vec<(String, u32)> = Vec::new();
         let mut heroes = std::collections::HashSet::new();
         for (key, &(open, close)) in &self.items {
@@ -285,7 +285,7 @@ impl<'a> Table<'a> {
     }
 
     fn find_gem_items(&self) -> Vec<String> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let mut names = Vec::new();
         let mut heroes = std::collections::HashSet::new();
         for &(open, close) in self.items.values() {
@@ -327,7 +327,7 @@ impl<'a> Table<'a> {
         &self,
         slot_by_index: &HashMap<(String, u32), String>,
     ) -> HashMap<u32, (String, Vec<u32>)> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let mut out = HashMap::new();
         for (hero, items) in &self.hero_items {
             for &(def, (open, close)) in items {
@@ -380,7 +380,7 @@ impl<'a> Table<'a> {
     /// The definition index of the hero's `default_item` for `slot` (the key before its block).
     pub fn default_def(&self, npc: &str, slot: &str) -> Option<u32> {
         let (open, _) = self.default_item(npc, slot)?;
-        key_before(self.text, open)?.trim().parse().ok()
+        key_before(&self.text, open)?.trim().parse().ok()
     }
 
     /// The hero's `default_item` block for `slot` (first one in the table).
@@ -405,7 +405,7 @@ impl<'a> Table<'a> {
     /// else its own icon.
     pub fn style_icon(&self, item: &ItemRef) -> Option<String> {
         let (open, close) = self.find(item)?;
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let child = |range: (usize, usize), name: &str| {
             children(text, range).into_iter().find(|(k, ..)| k.eq_ignore_ascii_case(name)).map(|(_, o, c)| (o, c))
         };
@@ -445,7 +445,7 @@ impl<'a> Table<'a> {
 
     /// Whether the item's visuals say `"skip_model_combine" "1"`.
     pub fn skips_model_combine(&self, item: &ItemRef) -> bool {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let Some(block) = self.find(item) else { return false };
         children(text, block)
             .into_iter()
@@ -457,7 +457,7 @@ impl<'a> Table<'a> {
 
     /// `weather_type` of a weather item's `"type" "weather"` modifier.
     pub fn weather_type(&self, item: &ItemRef) -> Option<u32> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let block = self.find(item)?;
         let (_, v_open, v_close) = children(text, block)
             .into_iter()
@@ -473,7 +473,7 @@ impl<'a> Table<'a> {
     /// The material group the item's `visuals` pick (`"skin" "2"` right in
     /// `visuals`, not inside an `asset_modifier`).
     pub fn visual_skin(&self, item: &ItemRef) -> Option<u32> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let block = self.find(item)?;
         let (_, v_open, v_close) = children(text, block)
             .into_iter()
@@ -784,7 +784,7 @@ impl<'a> Table<'a> {
 
     /// The models an item's styles give (`visuals` > `styles` > `N` > `model_player`).
     fn style_models(&self, block: (usize, usize)) -> Vec<String> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let child = |range: (usize, usize), name: &str| {
             children(text, range).into_iter().find(|(k, ..)| k.eq_ignore_ascii_case(name)).map(|(_, o, c)| (o, c))
         };
@@ -809,7 +809,7 @@ impl<'a> Table<'a> {
         if item.style == 0 {
             return None;
         }
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let child = |range: (usize, usize), name: &str| {
             children(text, range).into_iter().find(|(k, ..)| k.trim().eq_ignore_ascii_case(name)).map(|(_, o, c)| (o, c))
         };
@@ -874,7 +874,7 @@ impl<'a> Table<'a> {
             (Some("versus_screen"), _) | (_, Some("versus_screen")) => "versus_screen",
             _ => return None,
         };
-        let def = item.index.or_else(|| key_before(self.text, open)?.trim().parse().ok())?;
+        let def = item.index.or_else(|| key_before(&self.text, open)?.trim().parse().ok())?;
         Some((kind, def))
     }
 
@@ -943,7 +943,7 @@ impl<'a> Table<'a> {
 
     /// Every `asset_modifier` in the `visuals` of the block at `block`.
     fn modifiers_in(&self, block: (usize, usize)) -> Vec<Modifier> {
-        let text = self.text;
+        let text: &[u8] = &self.text;
         let Some((_, v_open, v_close)) = children(text, block)
             .into_iter()
             .find(|(k, ..)| k.eq_ignore_ascii_case("visuals"))

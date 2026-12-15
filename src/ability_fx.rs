@@ -108,7 +108,7 @@ struct LoadoutIconKey {
 }
 
 struct CosmeticIcons {
-    data: &'static crate::gamedata::GameData,
+    data: std::sync::Arc<crate::gamedata::GameData>,
     pak: Option<crate::vpk::IconPak>,
     cache: Option<(LoadoutIconKey,HashMap<String,String>)>,
 }
@@ -133,7 +133,7 @@ pub fn loadout_abilities(hero: &str,persona: bool,items: &[crate::visuals::HeroI
         items:items.iter().map(|h|(h.item.clone(),h.slot.clone())).collect(),picks:picks.to_vec()};
     if state.cache.as_ref().is_none_or(|(cached,_)|cached!=&key) {
         let npc=state.data.npcs.get(&key.hero).map(String::as_str).unwrap_or("");
-        let icons=crate::slot_icons::ability_icon_overrides(state.data,items,picks).into_iter()
+        let icons=crate::slot_icons::ability_icon_overrides(&state.data,items,picks).into_iter()
             .filter(|((owner,look,_),modifier)| owner==npc && *look==u8::from(persona) && modifier!="-")
             .filter_map(|((_,_,ability),modifier)| {
                 let path=ability_icon_path(&modifier);
@@ -199,7 +199,7 @@ pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
                 return;
             };
             let pak = crate::vpk::IconPak::open(&game_dir).ok();
-            let built = build_index(data, &game_dir, pak.as_ref());
+            let built = build_index(&data, &game_dir, pak.as_ref());
             *COSMETIC_ICONS.lock().unwrap_or_else(|e|e.into_inner())=Some(CosmeticIcons{
                 data,pak,cache:None,
             });

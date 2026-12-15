@@ -723,23 +723,21 @@ impl EmitterState {
         // These initializers sample the particle's creation index or an earlier
         // particle attribute (e.g. snapshot radius), not the inactive literal field.
         for (field, scale_mode, input) in &self.init_float_inputs {
-            let raw = match input.get("m_nType").and_then(Kv3::as_str) {
-                Some("PF_TYPE_PARTICLE_NUMBER_NORMALIZED") => {
+            let raw = match input.source {
+                FloatInputSource::ParticleNumberNormalized => {
                     (spawn_idx as f32 / self.emit_norm_count.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0)
                 }
-                Some("PF_TYPE_PARTICLE_NUMBER") => spawn_idx as f32,
-                Some("PF_TYPE_PARTICLE_FLOAT") => {
-                    match input.get("m_nScalarAttribute").and_then(Kv3::as_i32).unwrap_or(3) {
-                        1 => lifetime,
-                        3 => base_radius / S2_SCALE,
-                        7 => base_alpha,
-                        10 => trail_len_override.unwrap_or(self.trail_len_range.0),
-                        _ => 1.0,
-                    }
-                }
+                FloatInputSource::ParticleNumber => spawn_idx as f32,
+                FloatInputSource::ParticleFloat(attr) => match attr {
+                    1 => lifetime,
+                    3 => base_radius / S2_SCALE,
+                    7 => base_alpha,
+                    10 => trail_len_override.unwrap_or(self.trail_len_range.0),
+                    _ => 1.0,
+                },
                 _ => (self.elapsed - self.start_delay).max(0.0),
             };
-            let value = map_float_input(input, raw);
+            let value = input.map.apply(raw);
             match field {
                 1 => lifetime = if *scale_mode { lifetime * value } else { value }.max(0.05),
                 3 => base_radius = if *scale_mode { base_radius * value } else { value * S2_SCALE }.max(0.001),

@@ -17,7 +17,7 @@ extern "system" {
 pub fn wear(profile: &mut Profile, catalog: &Catalog, items: &[&Skin]) -> bool {
     let before = profile.skins.clone();
     profile.skins.retain(|id| {
-        let Some(worn) = catalog.skins.iter().find(|s| &s.id == id) else { return true };
+        let Some(worn) = catalog.get(id) else { return true };
         !items.iter().any(|new| new.conflicts_with(worn))
     });
     for s in items {
@@ -34,8 +34,8 @@ pub fn wear(profile: &mut Profile, catalog: &Catalog, items: &[&Skin]) -> bool {
 pub fn dedupe_slots(profile: &mut Profile, catalog: &Catalog) {
     let mut kept: Vec<String> = Vec::new();
     for id in profile.skins.iter().rev() {
-        let clash = catalog.skins.iter().find(|s| &s.id == id).is_some_and(|me| {
-            kept.iter().any(|k| catalog.skins.iter().find(|s| &s.id == k).is_some_and(|o| me.conflicts_with(o)))
+        let clash = catalog.get(id).is_some_and(|me| {
+            kept.iter().any(|k| catalog.get(k).is_some_and(|o| me.conflicts_with(o)))
         });
         if !clash {
             kept.push(id.clone());

@@ -49,6 +49,19 @@ pub const CONTROL_H: f32 = 34.0;
 /// Segoe UI Semibold, else Bold: the face of headings and labels.
 pub const SEMIBOLD_FILES: [&str; 2] = ["seguisb.ttf", "segoeuib.ttf"];
 
+/// Loads and caches the semibold UI font bytes once so theme setup and glyph outline metrics share one read.
+pub fn semibold_font_bytes() -> Option<std::sync::Arc<[u8]>> {
+    static BYTES: std::sync::OnceLock<Option<std::sync::Arc<[u8]>>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            SEMIBOLD_FILES
+                .iter()
+                .find_map(|name| std::fs::read(format!(r"C:\Windows\Fonts\{name}")).ok())
+                .map(std::sync::Arc::from)
+        })
+        .clone()
+}
+
 /// Icon fonts: Segoe Fluent Icons (Windows 11), Segoe MDL2 Assets (Windows 10).
 const ICON_FONTS: [(&str, &str); 2] = [("fluent", "SegoeIcons.ttf"), ("mdl2", "segmdl2.ttf")];
 
@@ -104,10 +117,10 @@ fn install_fonts(ctx: &egui::Context) {
     }
 
     let mut bold_list = base.clone();
-    if let Some(bytes) = SEMIBOLD_FILES.iter().find_map(|n| read(n)) {
+    if let Some(bytes) = semibold_font_bytes() {
         fonts
             .font_data
-            .insert("segoe-bold".into(), egui::FontData::from_owned(bytes));
+            .insert("segoe-bold".into(), egui::FontData::from_owned(bytes.to_vec()));
         bold_list.insert(0, "segoe-bold".into());
     } else if regular.first().map(String::as_str) == Some("segoe") {
         bold_list.insert(0, "segoe".into());

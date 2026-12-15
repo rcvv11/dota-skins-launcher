@@ -54,12 +54,12 @@ fn load(
     step: &dyn Fn(&'static str),
 ) -> Result<ModelData, String> {
     let game_dir = pak.parent().ok_or_else(|| "missing game directory".to_string())?;
-    let data = if fx_items.is_empty() && hero_hint.is_none() { None } else { Some(crate::gamedata::load(game_dir)?) };
-    let assets = prepare_assets(models, fx_items, data.map(|d| &d.index));
+    let gd = if fx_items.is_empty() && hero_hint.is_none() { None } else { Some(crate::gamedata::load(game_dir)?) };
+    let assets = prepare_assets(models, fx_items, gd.as_deref().map(|d| &d.index));
     let models = assets.models.as_slice();
     let mut fx_items = assets.items.clone();
     let mut wardrobe = hero_hint.and_then(|(name,persona)| {
-        let npc = data?.npcs.get(&crate::schema::norm(name))?;
+        let npc = gd.as_deref()?.npcs.get(&crate::schema::norm(name))?;
         match crate::s2wardrobe::load(pak,npc,persona,models) {
             Ok(preset) => Some(preset),
             Err(error) => { eprintln!("Wardrobe preset: {error}"); None }
@@ -73,8 +73,7 @@ fn load(
         })
         .map(|(_, modifier)| modifier.clone())
         .collect();
-    // Apply socketed Kinetic Gem activity modifiers (e.g. odachi, fear, impatient_maiden, dagger_twirl)
-    if let Some(gd) = data {
+    if let Some(gd) = gd.as_deref() {
         for it in &fx_items {
             for &kid in &it.kinetics {
                 if let Some(kgem) = gd.kinetic_gems.iter().find(|k| k.id == kid) {
@@ -96,7 +95,7 @@ fn load(
     // and default weapon effects (e.g. Terrorblade's default glowing blades) whenever those
     // slots have no custom item equipped, retaining any cross-item particle swaps & hero gem.
     if hero {
-        if let Some((table, npc, persona)) = data.and_then(|d| {
+        if let Some((table, npc, persona)) = gd.as_deref().and_then(|d| {
             let (name, persona) = hero_hint?;
             Some((&d.index, d.npcs.get(&crate::schema::norm(name))?, persona))
         }) {
@@ -138,11 +137,10 @@ fn load(
         scene.set_entity_scale(preset.entity_scale);
         scene.set_hero_rotation(preset.hero_angles_s2);
     }
-    // Apply active prismatic gem tint to `F_COLOR_WARP` hero materials (e.g. Terrorblade Arcana body/horns).
-    if let Some(table) = data.map(|d| &d.index) {
+    // Apply active prismatic gem tint to `F_COLOR_WARP` hero materials.
+    if let Some(gd) = gd.as_deref() {
         if let Some(gem_name) = fx_items.iter().find_map(|i| i.gem.as_deref()) {
-            let palette = crate::gems::palette(table);
-            if let Some(gc) = palette.iter().find(|c| c.name.eq_ignore_ascii_case(gem_name.trim())) {
+            if let Some(gc) = gd.gem_palette.iter().find(|c| c.name.eq_ignore_ascii_case(gem_name.trim())) {
                 let rgb = [gc.rgb[0] as f32 / 255.0, gc.rgb[1] as f32 / 255.0, gc.rgb[2] as f32 / 255.0];
                 for part in &mut scene.parts {
                     if part.mat.color_warp {
@@ -199,13 +197,14 @@ fn load(
     scene.rig.radius = data.radius;
 
     if !fx_items.is_empty() {
-        let game_dir = pak.parent().unwrap_or(pak);
         let hero_npc = hero_hint.and_then(|(name, _)| {
-            crate::gamedata::load(game_dir)
-                .ok()
+            gd.as_deref()
                 .and_then(|d| d.npcs.get(&crate::schema::norm(name)).map(String::as_str))
         });
-        let effects = preview_fx::resolve_effects(game_dir, &fx_items, hero_npc);
+        let effects = match gd.as_deref() {
+            Some(d) => preview_fx::resolve_effects(d, &fx_items, hero_npc),
+            None => Vec::new(),
+        };
         if !effects.is_empty() {
             for mp in preview_fx::resolve_model_particles(pak, &fx_models, &effects) {
                 let parts = scene.animator.build_particle_model(
@@ -250,7 +249,7 @@ fn model_key(path: &str) -> String {
 
 /// Keep geometry, material styles and particle attachment keys on the same
 /// actual model path, including a style's separate model and arcana refits.
-fn prepare_assets(models: &[String], items: &[PreviewFxItem], table: Option<&crate::visuals::Table<'_>>) -> PreviewAssets {
+fn prepare_assets(models: &[String], items: &[PreviewFxItem], table: Option<&crate::visuals::Table>) -> PreviewAssets {
     let material_groups: Vec<_>=items.iter().map(|item| {
         let iref=crate::visuals::ItemRef {name:item.name.clone(),index:item.index,style:item.style};
         table.and_then(|table|table.visual_skin(&iref))
@@ -2536,17 +2535,22 @@ impl Gpu {
             gl.active_texture(glow::TEXTURE0);
             gl.uniform_2_i32(fl.base_mix.as_ref(), b.base_mix.channels, b.base_mix.blend);
             gl.uniform_1_i32(fl.base_enabled.as_ref(), i32::from(b.base_enabled));
-            gl.uniform_1_i32(fl.gradient_count.as_ref(), b.gradient.as_ref().map(|g| g.stops.len() as i32).unwrap_or(0));
+            gl.uniform_1_i32(fl.gradient_count.as_ref(), b.gradient.as_ref().map(|g| g.stops.len().min(16) as i32).unwrap_or(0));
             if let Some(gradient) = &b.gradient {
                 gl.uniform_1_i32(fl.gradient_order.as_ref(), gradient.order as i32);
                 gl.uniform_2_i32(fl.gradient_mix.as_ref(), gradient.mix.channels, gradient.mix.blend);
                 gl.uniform_1_i32(fl.gradient_first.as_ref(), i32::from(gradient.first));
                 gl.uniform_1_i32(fl.gradient_lookup.as_ref(), i32::from(gradient.lookup));
                 gl.uniform_2_f32(fl.gradient_axis.as_ref(), gradient.rotation.cos(), gradient.rotation.sin());
-                let positions: Vec<_> = gradient.stops.iter().map(|s| s.0).collect();
-                let colors: Vec<_> = gradient.stops.iter().flat_map(|s| s.1).collect();
-                gl.uniform_1_f32_slice(fl.gradient_pos.as_ref(), &positions);
-                gl.uniform_4_f32_slice(fl.gradient_color.as_ref(), &colors);
+                let count = gradient.stops.len().min(16);
+                let mut positions = [0.0f32; 16];
+                let mut colors = [0.0f32; 64];
+                for (i, &(pos, col)) in gradient.stops.iter().take(count).enumerate() {
+                    positions[i] = pos;
+                    colors[i * 4..i * 4 + 4].copy_from_slice(&col);
+                }
+                gl.uniform_1_f32_slice(fl.gradient_pos.as_ref(), &positions[..count]);
+                gl.uniform_4_f32_slice(fl.gradient_color.as_ref(), &colors[..count * 4]);
             }
             gl.uniform_1_i32(fl.rope_tile.as_ref(), i32::from(b.rope_rect.is_some()));
             if let Some([u0, v0, u1, v1]) = b.rope_rect {

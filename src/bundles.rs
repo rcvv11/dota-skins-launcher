@@ -33,7 +33,7 @@ pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
     std::thread::spawn(move || {
         let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) else { return };
         let Ok(table) = crate::gamedata::raw_table(&dir) else { return };
-        let _ = BUNDLES.set(parse(table));
+        let _ = BUNDLES.set(parse(&table));
         ctx.request_repaint();
     });
 }

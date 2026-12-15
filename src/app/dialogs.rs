@@ -3,7 +3,7 @@ use super::*;
 impl LauncherApp {
     pub(super) fn files_dialog(&mut self, ctx: &egui::Context) {
         let Some(id) = self.files_window.clone() else { return };
-        let Some(skin) = self.catalog.skins.iter().find(|s| s.id == id) else {
+        let Some(skin) = self.catalog.get(&id) else {
             self.files_window = None;
             return;
         };
@@ -49,6 +49,8 @@ impl LauncherApp {
             .find(|(_, m)| m.trim() == donor.trim())
             .map(|(n, _)| n.clone());
         let mut picked_donor: Option<String> = None;
+        let mut donor_commit = false;
+        let mut donor_reset = false;
 
         // files dropped onto the window while this dialog is open belong to this item
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -137,7 +139,7 @@ impl LauncherApp {
                     }
                     ui.horizontal(|ui| {
                         let width = ui.available_width() - 80.0;
-                        theme::input(
+                        let resp = theme::input(
                             ui,
                             &mut donor,
                             crate::tr!("или путь вручную: models/items/…/надетый.vmdl", "or a path by hand: models/items/…/equipped.vmdl"),
@@ -145,8 +147,12 @@ impl LauncherApp {
                             None,
                             false,
                         );
+                        if resp.lost_focus() {
+                            donor_commit = true;
+                        }
                         if theme::button(ui, None, crate::tr!("Сброс", "Reset"), egui::Vec2::ZERO, Kind::Ghost).clicked() {
                             donor.clear();
+                            donor_reset = true;
                         }
                     });
                     if !donor.trim().is_empty() && !crate::extract::is_model_path(&donor) {
@@ -209,17 +215,21 @@ impl LauncherApp {
         }
         if let Some(m) = picked_donor {
             donor = m;
+            donor_commit = true;
         }
         if needs_target {
+            let trimmed = donor.trim();
             let current = self.config.override_targets.get(&id).cloned().unwrap_or_default();
-            if donor.trim() != current {
-                if donor.trim().is_empty() {
+            if trimmed != current {
+                if trimmed.is_empty() {
                     self.config.override_targets.remove(&id);
                 } else {
                     self.config
                         .override_targets
-                        .insert(id.clone(), donor.trim().to_string());
+                        .insert(id.clone(), trimmed.to_string());
                 }
+            }
+            if donor_commit || donor_reset || !open {
                 let _ = config::save_config(&self.config);
             }
         }
@@ -230,15 +240,16 @@ impl LauncherApp {
 
     pub(super) fn open_gems_dialog(&mut self, target_id: String, preferred: Option<GemTab>) {
         let cached_gd = crate::gamedata::cached();
-        let gem_items = cached_gd.map(|gd| gd.index.gem_items());
-        let skin = self.catalog.skins.iter().find(|s| s.id == target_id);
+        let gem_items = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
+        let skin = self.catalog.get(&target_id);
         let hero_name = skin
             .map(|s| s.hero.as_str())
             .or_else(|| crate::gems::parse_hero_key(&target_id).map(|(h, _)| h))
             .unwrap_or("");
         let supports_prismatic =
-            skin.is_some_and(|s| crate::gems::supports_gem(s, gem_items.as_deref()));
+            skin.is_some_and(|s| crate::gems::supports_gem(s, gem_items));
         let has_kinetics = cached_gd
+            .as_deref()
             .and_then(|gd| {
                 let npc = gd.npcs.get(&crate::schema::norm(hero_name))?.to_ascii_lowercase();
                 Some(gd.kinetic_gems.iter().any(|k| k.npc == npc))
@@ -291,7 +302,7 @@ impl LauncherApp {
         let Some(target_id) = self.gem_window.clone() else { return };
         let gem_tex = self.ensure_gem_textures(ctx);
 
-        let skin_opt = self.catalog.skins.iter().find(|s| s.id == target_id).cloned();
+        let skin_opt = self.catalog.get(&target_id).cloned();
         let parsed_hero_key = crate::gems::parse_hero_key(&target_id).map(|(h, s)| (h.to_string(), s.map(str::to_string)));
         let hero_name = if let Some(ref skin) = skin_opt {
             skin.hero.clone()
@@ -306,18 +317,21 @@ impl LauncherApp {
         if cached_gd.is_none() && !self.config.dota_path.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        let gem_items = cached_gd.map(|gd| gd.index.gem_items());
-        let palette = cached_gd
-            .map(|gd| crate::gems::palette(&gd.index))
-            .unwrap_or_default();
+        let gem_items = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
+        let palette: &[crate::gems::GemColor] = cached_gd
+            .as_deref()
+            .map(|gd| gd.gem_palette.as_slice())
+            .unwrap_or(&[]);
         let hero_npc = cached_gd
+            .as_deref()
             .and_then(|gd| gd.npcs.get(&crate::schema::norm(&hero_name)))
             .map(|s| s.to_ascii_lowercase());
-        let hero_kinetics: Vec<&crate::gems::KineticGem> = match (cached_gd, hero_npc.as_deref()) {
+        let hero_kinetics: Vec<&crate::gems::KineticGem> = match (cached_gd.as_deref(), hero_npc.as_deref()) {
             (Some(gd), Some(npc)) => gd.kinetic_gems.iter().filter(|k| k.npc == npc).collect(),
             _ => Vec::new(),
         };
         let all_ethereals: &[crate::gems::EtherealGem] = cached_gd
+            .as_deref()
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
 
@@ -328,10 +342,10 @@ impl LauncherApp {
 
         let prismatic_item_id: Option<String> = skin_opt
             .as_ref()
-            .filter(|s| crate::gems::supports_gem(s, gem_items.as_deref()))
+            .filter(|s| crate::gems::supports_gem(s, gem_items))
             .map(|s| s.id.clone());
         let cur_prismatic: Option<String> = prismatic_item_id.as_ref().and_then(|pid| {
-            let pskin = self.catalog.skins.iter().find(|s| s.id == *pid);
+            let pskin = self.catalog.get(pid);
             profile
                 .gems
                 .get(pid)
@@ -564,7 +578,7 @@ impl LauncherApp {
                                         {
                                             pick_ethereal_color = Some(None);
                                         }
-                                        for c in &palette {
+                                        for c in palette {
                                             let is_cur = cur_col.is_some_and(|n| n.eq_ignore_ascii_case(&c.name));
                                             if color_swatch_dot(ui, c.rgb, is_cur, &c.label).clicked() {
                                                 pick_ethereal_color = Some(Some(c.name.clone()));
