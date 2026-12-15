@@ -29,8 +29,6 @@ pub const FX_VERTEX_FLOATS: usize = 14;
 const S2_SCALE: f32 = 0.0254;
 const MAX_TOTAL_PARTICLES: usize = 16384;
 const MAX_EMITTER_PARTICLES: usize = 4096;
-/// Matches the 35° vertical FOV of the 3D preview camera (`tan(17.5°)`).
-const PREVIEW_TAN_HALF_FOV: f32 = 0.315_298_8;
 /// Matches Source 2 `g_flToneMapScalarLinear` in `spritecard_pc_50_ps`.
 const S2_TONEMAP_SCALAR: f32 = 0.85;
 
@@ -660,6 +658,7 @@ impl FxScene {
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         cam_fwd: [f32; 3],
+        tan_half_fov: f32,
     ) -> Vec<FxBatch> {
         // Keep authored renderer passes separate. Merging unrelated alpha systems by
         // texture loses their draw order and made the same outfit change between runs.
@@ -710,6 +709,7 @@ impl FxScene {
                             apply_screen_size_controls(
                                 pos,
                                 cam_pos,
+                                tan_half_fov,
                                 r,
                                 emitter.max_radius,
                                 &mut rad,
@@ -824,6 +824,7 @@ impl FxScene {
                             apply_screen_size_controls(
                                 base_pos,
                                 cam_pos,
+                                tan_half_fov,
                                 r,
                                 emitter.max_radius,
                                 &mut rad,
@@ -936,6 +937,7 @@ impl FxScene {
                             apply_screen_size_controls(
                                 pos,
                                 cam_pos,
+                                tan_half_fov,
                                 r,
                                 emitter.max_radius,
                                 &mut rad,
@@ -1131,6 +1133,7 @@ fn apply_camera_bias(pos: [f32; 3], cam_fwd: [f32; 3], bias: f32) -> [f32; 3] {
 fn apply_screen_size_controls(
     pos: [f32; 3],
     cam_pos: [f32; 3],
+    tan_half_fov: f32,
     r: &RendererDef,
     max_radius: f32,
     rad: &mut f32,
@@ -1138,7 +1141,7 @@ fn apply_screen_size_controls(
     col_fade: &mut f32,
 ) {
     let dist = len3(sub(cam_pos, pos)).max(0.05);
-    let screen_scale = dist * PREVIEW_TAN_HALF_FOV;
+    let screen_scale = dist * tan_half_fov.max(0.05);
     if r.start_fade_size < r.end_fade_size && r.end_fade_size < 100.0 {
         let start_r = screen_scale * r.start_fade_size;
         let end_r = screen_scale * r.end_fade_size;
@@ -1295,5 +1298,98 @@ fn push_trail_quad(
         dst.0.extend_from_slice(&[p[0], p[1], p[2], u, v, col[0], col[1], col[2], col[3], nu, nv, uv.blend, lu, lv]);
     }
     dst.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_bone_matches_suffix_deterministically() {
+        let mut bones = HashMap::new();
+        let mut m1 = IDENTITY;
+        m1[12] = 1.0;
+        let mut m2 = IDENTITY;
+        m2[12] = 2.0;
+        bones.insert("z_head".into(), m2);
+        bones.insert("a_head".into(), m1);
+        bones.insert("nothead".into(), m2);
+        let found = lookup_bone(&bones, "head").unwrap();
+        assert_eq!(found[12], 1.0);
+        assert!(lookup_bone(&bones, "missing").is_none());
+    }
+
+    #[test]
+    fn pre_emission_uses_entity_scale() {
+        let kv = Kv3::parse(
+            r#"{
+                m_PreEmissionOperators = [
+                    { _class = "C_OP_SetControlPointFromObjectScale" m_nCPOutput = 5 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut bank = CpBank::default();
+        apply_pre_emission(&kv, &mut bank, 1.35);
+        let cp = bank.cps.get(&5).unwrap();
+        assert!((cp.raw[0] - 1.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn create_within_box_swizzles_source2_axes_and_ramp_clamps_after_end() {
+        let kv = Kv3::parse(
+            r#"{
+                m_nMaxParticles = 4
+                m_flConstantLifespan = 2.0
+                m_flConstantRadius = 10.0
+                m_Emitters = [
+                    { _class = "C_OP_InstantaneousEmitter" m_nParticlesToEmit = 1 }
+                ]
+                m_Initializers = [
+                    { _class = "C_INIT_CreateWithinBox" m_vecMin = [100.0, 200.0, 300.0] m_vecMax = [100.0, 200.0, 300.0] }
+                ]
+                m_Operators = [
+                    { _class = "C_OP_RampScalarLinearSimple" m_nField = 3 m_Rate = 20.0 m_flStartTime = 0.0 m_flEndTime = 0.5 }
+                ]
+                m_Renderers = [
+                    { _class = "C_OP_RenderSprites" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let eff = EffectSpec {
+            particle: "particles/test.vpcf".into(),
+            item_model: None,
+            cp_overrides: Vec::new(),
+            gem_rgb: None,
+            anchor_slot: None,
+        };
+        let rig = ModelRig::default();
+        let mut textures = vec![FxTextureData {
+            rgba: vec![255; 4],
+            size: [1, 1],
+            sheet: None,
+            sequences: Vec::new(),
+            repeat_v: false,
+            max_mip_level: None,
+        }];
+        let mut tex_map = HashMap::new();
+        let mut st = build_emitter(&kv, &CpBank::default(), &eff, &rig, None, &mut None, &mut textures, &mut tex_map).unwrap();
+
+        let mut rng = 1u64;
+        st.step(0.1, 0.1, &[], 64, &mut rng);
+        assert_eq!(st.particles.len(), 1);
+        // S2 (100, 200, 300) inches -> glTF (200, 300, 100) * 0.0254 meters.
+        let p = &st.particles[0];
+        assert!((p.pos[0] - 200.0 * S2_SCALE).abs() < 1e-4);
+        assert!((p.pos[1] - 300.0 * S2_SCALE).abs() < 1e-4);
+        assert!((p.pos[2] - 100.0 * S2_SCALE).abs() < 1e-4);
+
+        // Advance past end_t (frac = 0.5 -> age = 1.0s) to age = 1.5s (frac = 0.75):
+        // radius must stay clamped at ramped value (10 + 20 * 1.0) * S2_SCALE, NOT snap back to 10 * S2_SCALE.
+        st.step(1.4, 1.5, &[], 64, &mut rng);
+        let expected_r = (10.0 + 20.0 * 1.0) * S2_SCALE;
+        assert!((st.particles[0].radius - expected_r).abs() < 1e-4, "radius={} expected={}", st.particles[0].radius, expected_r);
+    }
 }
 

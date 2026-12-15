@@ -260,16 +260,17 @@ impl EmitterState {
             }
             for rs in &self.ramp_scalars {
                 let t_cur = if rs.proportional { frac } else { p.age };
-                if t_cur >= rs.start_t && t_cur <= rs.end_t {
+                if t_cur >= rs.start_t {
                     let h = (p.seed * 37.719 + rs.field as f32).sin().fract().abs();
                     let rate = rs.rate_min + (rs.rate_max - rs.rate_min) * h;
                     match rs.field {
                         3 => {
-                            let elapsed_t = (t_cur - rs.start_t).max(0.0) * if rs.proportional { p.lifetime } else { 1.0 };
+                            let elapsed_t = (t_cur.min(rs.end_t) - rs.start_t).max(0.0)
+                                * if rs.proportional { p.lifetime } else { 1.0 };
                             r = (r + rate * elapsed_t).max(0.0005);
                         }
-                        4 => p.roll += rate * dt,
-                        5 => p.roll_speed += rate * dt,
+                        4 if t_cur <= rs.end_t => p.roll += rate * dt,
+                        5 if t_cur <= rs.end_t => p.roll_speed += rate * dt,
                         _ => {}
                     }
                 }
@@ -280,7 +281,7 @@ impl EmitterState {
                     if ls.field == 3 {
                         r = r + (ls.output - r) * u;
                     } else if ls.field == 4 {
-                        p.roll = p.roll + (ls.output - p.roll) * u;
+                        p.roll = p.base_roll + (ls.output - p.base_roll) * u;
                     }
                 }
             }
@@ -307,7 +308,7 @@ impl EmitterState {
                     match sn.field {
                         3 => {
                             if sn.additive {
-                                r += val * dt;
+                                r += val;
                             } else {
                                 r = val;
                             }
@@ -321,7 +322,7 @@ impl EmitterState {
                         }
                         7 => {
                             if sn.additive {
-                                noise_alpha = Some(noise_alpha.unwrap_or(p.base_alpha) + val * dt);
+                                noise_alpha = Some(noise_alpha.unwrap_or(p.base_alpha) + val);
                             } else {
                                 noise_alpha = Some(val);
                             }
@@ -372,10 +373,11 @@ impl EmitterState {
             }
             for rs in &self.ramp_scalars {
                 let t_cur = if rs.proportional { frac } else { p.age };
-                if t_cur >= rs.start_t && t_cur <= rs.end_t && (rs.field == 7 || rs.field == 16) {
+                if t_cur >= rs.start_t && (rs.field == 7 || rs.field == 16) {
                     let h = (p.seed * 37.719 + rs.field as f32).sin().fract().abs();
                     let rate = rs.rate_min + (rs.rate_max - rs.rate_min) * h;
-                    let elapsed_t = (t_cur - rs.start_t).max(0.0) * if rs.proportional { p.lifetime } else { 1.0 };
+                    let elapsed_t = (t_cur.min(rs.end_t) - rs.start_t).max(0.0)
+                        * if rs.proportional { p.lifetime } else { 1.0 };
                     if rs.field == 7 {
                         a = (a + rate * elapsed_t).clamp(0.0, 1.0);
                     } else {
@@ -849,6 +851,24 @@ impl EmitterState {
         let sequence = if self.sequence_range.1 > self.sequence_range.0 {
             self.sequence_range.0 + (rand01(rng) * (self.sequence_range.1.saturating_sub(self.sequence_range.0).saturating_add(1)) as f32).floor() as i32
         } else { self.sequence_range.0 };
+        if self.rigid_lock_pos && !matches!(self.spawn_shape, SpawnShape::Snapshot { skinned: false, .. }) {
+            if let Some(cp) = self.rigid_attach_cp {
+                let mat = self.cps.mat(cp);
+                let d = [pos[0] - mat[12], pos[1] - mat[13], pos[2] - mat[14]];
+                let c0 = [mat[0], mat[1], mat[2]];
+                let c1 = [mat[4], mat[5], mat[6]];
+                let c2 = [mat[8], mat[9], mat[10]];
+                let l0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).max(1e-8);
+                let l1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).max(1e-8);
+                let l2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).max(1e-8);
+                local_offset = [
+                    (d[0] * c0[0] + d[1] * c0[1] + d[2] * c0[2]) / l0,
+                    (d[0] * c1[0] + d[1] * c1[1] + d[2] * c1[2]) / l1,
+                    (d[0] * c2[0] + d[1] * c2[1] + d[2] * c2[2]) / l2,
+                ];
+            }
+        }
+
         Some(Particle {
             snapshot_index,
             sequence,
@@ -867,6 +887,7 @@ impl EmitterState {
             base_alpha,
             osc_alpha: base_alpha,
             alpha: base_alpha,
+            base_roll: roll,
             roll,
             roll_speed,
             trail_len,

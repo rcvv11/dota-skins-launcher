@@ -245,6 +245,20 @@ pub fn is_model_path(path: &str) -> bool {
     (p.ends_with(".vmdl_c") || p.ends_with(".vmdl")) && p.contains('/')
 }
 
+fn cache_filename(dst: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dst.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let base = dst.rsplit(['/', '\\']).next().unwrap_or("file");
+    let safe: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    format!("{h:016x}_{safe}")
+}
+
 /// Reads every requested file from the game VPK into the cache folder and
 /// returns `(files, skipped)`. `files` are ready to append to `Install::files`.
 /// A missing model is reported, a broken VPK is an error.
@@ -276,7 +290,7 @@ pub fn extract(
     for (r, src_key) in deduped {
         match blobs.get(&src_key) {
             Some(bytes) => {
-                let name = r.dst.replace(['/', '\\'], "_");
+                let name = cache_filename(&r.dst);
                 let path = cache_dir.join(&name);
                 std::fs::write(&path, bytes)
                     .map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))?;

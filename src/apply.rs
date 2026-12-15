@@ -104,6 +104,11 @@ pub fn install(plan: &Install) -> Result<usize, String> {
     clear_mod(&plan.mod_dir)?;
     std::fs::create_dir_all(&plan.mod_dir)
         .map_err(|e| crate::trf!("не удалось создать папку оверрайдов: {e}", "could not create the overrides folder: {e}"))?;
+    // Create the launcher ownership marker before writing payload files so a mid-write
+    // error still leaves `clear_mod` able to clean up this folder on the next run.
+    let manifest_path = plan.mod_dir.join(MANIFEST);
+    std::fs::write(&manifest_path, "")
+        .map_err(|e| crate::trf!("не удалось записать манифест: {e}", "could not write the manifest: {e}"))?;
 
     if plan.pack_vpk {
         if !unique.is_empty() {
@@ -125,7 +130,7 @@ pub fn install(plan: &Install) -> Result<usize, String> {
         }
     }
 
-    std::fs::write(plan.mod_dir.join(MANIFEST), plan.ids.join("\n"))
+    crate::config::atomic_write(&manifest_path, plan.ids.join("\n").as_bytes())
         .map_err(|e| crate::trf!("не удалось записать манифест: {e}", "could not write the manifest: {e}"))?;
     Ok(unique.len())
 }

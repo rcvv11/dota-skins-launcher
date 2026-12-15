@@ -34,6 +34,7 @@ static bool g_updateHooked = false;
 
 static const int kTauntSlot = 2;                // GESTURE_SLOT_OVERRIDE
 static const int kNativeTauntSlot = 7;          // GESTURE_SLOT_TAUNT
+static SRWLOCK g_tauntPlayLock = SRWLOCK_INIT;
 static void* volatile g_tauntState = nullptr;
 static uint8_t g_tauntSnap[0x70];
 static int g_tauntSeq = -1;
@@ -68,6 +69,7 @@ static void HookedAddGesture(void* state, int slot, int activity, bool flag, int
 
 // CAnimationLayer: seq +0x38, prevCycle +0x3C, cycle +0x40, weight +0x44, order +0x58, rate +0x70, done +0x78.
 static void ApplyTaunt(void* state) {
+    UniqueLock lock(g_tauntPlayLock);
     if (!g_tauntState || state != g_tauntState) return;
     double elapsed = (GetTickCount64() - g_tauntStart) / 1000.0;
     float cycle = (float)(elapsed * g_tauntCycleRate);
@@ -607,7 +609,8 @@ using SetHudSkinFn = void (*)(void* hud, const char* skin, bool a, int b, bool c
 static SetHudSkinFn g_OrigSetHudSkin = nullptr;
 static void** g_hudPtr = nullptr;     // the HUD object
 static int g_hudSkinField = -1;       // its current skin's name (a CUtlString)
-static void* g_hudShown = nullptr;    // main thread: the HUD the preset's skin went on,
+static SRWLOCK g_hudLock = SRWLOCK_INIT;
+static void* g_hudShown = nullptr;    // the HUD the preset's skin went on,
 static std::string g_hudShownSkin;    // that skin,
 static std::string g_hudAfter;        // and the HUD's own name for it right after
 
@@ -629,9 +632,13 @@ static void HookedSetHudSkin(void* hud, const char* skin, bool a, int b, bool c)
     }
     if (!skin || _stricmp(skin, mine.c_str()) != 0) Log("[*] HUD skin: %s instead of %s", mine.c_str(), skin && skin[0] ? skin : "the default");
     g_OrigSetHudSkin(hud, mine.c_str(), a, b, c);
-    g_hudShown = hud;
-    g_hudShownSkin = mine;
-    g_hudAfter = HudCurrentSkin(hud);
+    std::string after = HudCurrentSkin(hud);
+    {
+        UniqueLock lock(g_hudLock);
+        g_hudShown = hud;
+        g_hudShownSkin = mine;
+        g_hudAfter = std::move(after);
+    }
 }
 
 void HudSkinTick() {
@@ -644,17 +651,24 @@ void HudSkinTick() {
         mine = g_hudSkin;
     }
     std::string cur = HudCurrentSkin(hud);
-    if (hud == g_hudShown && mine == g_hudShownSkin && cur == g_hudAfter) return;
-    if (mine.empty() && g_hudShownSkin.empty()) {  // nothing of ours: the game's own skin stays
-        g_hudShown = hud;
-        g_hudAfter = cur;
-        return;
+    {
+        UniqueLock lock(g_hudLock);
+        if (hud == g_hudShown && mine == g_hudShownSkin && cur == g_hudAfter) return;
+        if (mine.empty() && g_hudShownSkin.empty()) {  // nothing of ours: the game's own skin stays
+            g_hudShown = hud;
+            g_hudAfter = cur;
+            return;
+        }
     }
     Log("[*] HUD skin: %s", mine.empty() ? "the default again" : mine.c_str());
     g_OrigSetHudSkin(hud, mine.c_str(), false, 0, false);  // "" has no images: the default skin
-    g_hudShown = hud;
-    g_hudShownSkin = mine;
-    g_hudAfter = HudCurrentSkin(hud);
+    std::string after = HudCurrentSkin(hud);
+    {
+        UniqueLock lock(g_hudLock);
+        g_hudShown = hud;
+        g_hudShownSkin = mine;
+        g_hudAfter = std::move(after);
+    }
 }
 
 void ResolveTerrainAndHud(const Section& text) {
@@ -710,7 +724,8 @@ void ResolveTerrainAndHud(const Section& text) {
 // --- Map shaders (map / portrait / post_effect) ---
 using SetShaderFn = void (*)(const char* name);
 static SetShaderFn g_OrigSetShader[kShaderKinds] = {};
-static std::string g_shaderShown[kShaderKinds];  // main thread: what we set last
+static SRWLOCK g_shaderLock = SRWLOCK_INIT;
+static std::string g_shaderShown[kShaderKinds];  // what we set last
 static bool g_shaderOurs[kShaderKinds] = {};     // a material of the preset's is on
 
 static const char* const kShaderNames[kShaderKinds] = {"map", "portrait", "post effect"};
@@ -723,6 +738,7 @@ static void SetShaderHooked(int kind, const char* name) {
     }
     if (mine.empty()) {
         g_OrigSetShader[kind](name);
+        UniqueLock lock(g_shaderLock);
         g_shaderOurs[kind] = false;
         g_shaderShown[kind].clear();
         return;
@@ -730,6 +746,7 @@ static void SetShaderHooked(int kind, const char* name) {
     if (!name || _stricmp(name, mine.c_str()) != 0)
         Log("[*] Map effect: %s shader %s", kShaderNames[kind], mine.c_str());
     g_OrigSetShader[kind](mine.c_str());
+    UniqueLock lock(g_shaderLock);
     g_shaderOurs[kind] = true;
     g_shaderShown[kind] = mine;
 }
@@ -746,10 +763,14 @@ void ShaderTick() {
             SharedLock lock(g_glowsLock);
             mine = g_shaders[k];
         }
-        if (mine == g_shaderShown[k] && (!mine.empty() || !g_shaderOurs[k])) continue;
-        if (mine.empty() && !g_shaderOurs[k]) continue;
+        {
+            SharedLock lock(g_shaderLock);
+            if (mine == g_shaderShown[k] && (!mine.empty() || !g_shaderOurs[k])) continue;
+            if (mine.empty() && !g_shaderOurs[k]) continue;
+        }
         Log("[*] Map effect: %s shader %s", kShaderNames[k], mine.empty() ? "back to none" : mine.c_str());
         g_OrigSetShader[k](mine.c_str());
+        UniqueLock lock(g_shaderLock);
         g_shaderOurs[k] = !mine.empty();
         g_shaderShown[k] = mine;
     }
@@ -1560,16 +1581,20 @@ void StartTaunt() {
         Log("[-] Taunt: the game did not take sequence %d", seq);
         return;
     }
-    memcpy(g_tauntSnap, layer + 0x30, sizeof(g_tauntSnap));
-    g_tauntSeq = seq;
-    g_tauntCycleRate = *(float*)(layer + 0x70);
-    if (!(g_tauntCycleRate > 0.01f && g_tauntCycleRate < 10.0f)) g_tauntCycleRate = 0.25f;
-    g_tauntPrevCycle = 0.0f;
-    g_tauntStart = GetTickCount64();
-    g_tauntRestores = 0;
-    g_tauntState = state;
+    float cycleRate = *(float*)(layer + 0x70);
+    if (!(cycleRate > 0.01f && cycleRate < 10.0f)) cycleRate = 0.25f;
+    {
+        UniqueLock lock(g_tauntPlayLock);
+        memcpy(g_tauntSnap, layer + 0x30, sizeof(g_tauntSnap));
+        g_tauntSeq = seq;
+        g_tauntCycleRate = cycleRate;
+        g_tauntPrevCycle = 0.0f;
+        g_tauntStart = GetTickCount64();
+        g_tauntRestores = 0;
+        g_tauntState = state;
+    }
     Log("[*] Taunt: %s on %s (%s %s, sequence %d, %.1f s)", parsed.seqs.c_str(), heroUnit.c_str(),
-        parsed.activity.c_str(), parsed.modifier.c_str(), seq, 1.0f / g_tauntCycleRate);
+        parsed.activity.c_str(), parsed.modifier.c_str(), seq, 1.0f / cycleRate);
 }
 
 // --- Taunt hotkey reader (dotakeys_personal.lst HeroTaunt, fallback F8) ---

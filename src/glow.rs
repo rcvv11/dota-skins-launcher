@@ -18,11 +18,17 @@ type Parts = HashMap<(String, String), Vec<String>>;
 /// The glow caches, read from their files once and kept in memory. Their locks are
 /// held only to look up and to merge: the metadata reads happen outside them, so a pick
 /// does not wait for the background warm-up's runs.
-static DRIVERS: Mutex<Option<HashMap<String, Vec<Driver>>>> = Mutex::new(None);
-static PARTS: Mutex<Option<Parts>> = Mutex::new(None);
+static DRIVERS: Mutex<Option<(String, HashMap<String, Vec<Driver>>)>> = Mutex::new(None);
+static PARTS: Mutex<Option<(String, Parts)>> = Mutex::new(None);
 
 fn cache_file(name: &str) -> PathBuf {
     crate::config::app_dir().join("cache").join(name)
+}
+
+fn pak_stamp(pak: &Path) -> String {
+    std::fs::metadata(pak)
+        .map(|m| format!("#stamp\tnative-v1|{}|{:?}", m.len(), m.modified().ok()))
+        .unwrap_or_else(|_| "#stamp\tnone".into())
 }
 
 // "2": control point 0 and world-origin offsets are read too (older entries lack them)
@@ -31,44 +37,58 @@ fn cache_file(name: &str) -> PathBuf {
 const DRIVERS_FILE: &str = "glow_drivers_native1.txt";
 const PARTS_FILE: &str = "glow_parts_native1.txt";
 
-fn with_drivers<R>(f: impl FnOnce(&mut HashMap<String, Vec<Driver>>) -> R) -> R {
+fn with_drivers<R>(pak: &Path, f: impl FnOnce(&mut HashMap<String, Vec<Driver>>) -> R) -> R {
+    let stamp = pak_stamp(pak);
     let mut guard = DRIVERS.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| {
-        std::fs::read_to_string(cache_file(DRIVERS_FILE))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| {
-                let (p, d) = l.split_once('\t')?;
-                Some((p.to_string(), parse_line(d)))
-            })
-            .collect()
-    });
-    f(cache)
+    let needs_reload = guard.as_ref().is_none_or(|(s, _)| *s != stamp);
+    if needs_reload {
+        let text = std::fs::read_to_string(cache_file(DRIVERS_FILE)).unwrap_or_default();
+        let mut lines = text.lines();
+        let map = if lines.next() == Some(stamp.as_str()) {
+            lines
+                .filter_map(|l| {
+                    let (p, d) = l.split_once('\t')?;
+                    Some((p.to_string(), parse_line(d)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        *guard = Some((stamp, map));
+    }
+    f(&mut guard.as_mut().unwrap().1)
 }
 
-fn with_parts<R>(f: impl FnOnce(&mut Parts) -> R) -> R {
+fn with_parts<R>(pak: &Path, f: impl FnOnce(&mut Parts) -> R) -> R {
+    let stamp = pak_stamp(pak);
     let mut guard = PARTS.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| {
-        // model \t particle \t part,part,…
-        std::fs::read_to_string(cache_file(PARTS_FILE))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| {
-                let mut f = l.splitn(3, '\t');
-                let (model, particle, parts) = (f.next()?, f.next()?, f.next()?);
-                let parts = parts.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
-                Some(((model.to_string(), particle.to_string()), parts))
-            })
-            .collect()
-    });
-    f(cache)
+    let needs_reload = guard.as_ref().is_none_or(|(s, _)| *s != stamp);
+    if needs_reload {
+        let text = std::fs::read_to_string(cache_file(PARTS_FILE)).unwrap_or_default();
+        let mut lines = text.lines();
+        let map = if lines.next() == Some(stamp.as_str()) {
+            // model \t particle \t part,part,…
+            lines
+                .filter_map(|l| {
+                    let mut f = l.splitn(3, '\t');
+                    let (model, particle, parts) = (f.next()?, f.next()?, f.next()?);
+                    let parts = parts.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
+                    Some(((model.to_string(), particle.to_string()), parts))
+                })
+                .collect()
+        } else {
+            Parts::new()
+        };
+        *guard = Some((stamp, map));
+    }
+    f(&mut guard.as_mut().unwrap().1)
 }
 
 /// Drivers of each particle, from the cache (`cache/glow_drivers2.txt`) or read
 /// natively from VPK and added to it: a pick should not wait for resource reads
 /// on every glow again.
 pub fn drivers_cached(pak: &Path, particles: &[&str]) -> HashMap<String, Vec<Driver>> {
-    let mut missing: Vec<&str> = with_drivers(|cache| particles.iter().copied().filter(|p| !cache.contains_key(*p)).collect());
+    let mut missing: Vec<&str> = with_drivers(pak, |cache| particles.iter().copied().filter(|p| !cache.contains_key(*p)).collect());
     missing.sort();
     missing.dedup();
     // batch missing particle definitions: all missing particles in one call (in chunks:
@@ -79,16 +99,16 @@ pub fn drivers_cached(pak: &Path, particles: &[&str]) -> HashMap<String, Vec<Dri
             found.extend(f);
         }
     }
-    with_drivers(|cache| {
+    let stamp = pak_stamp(pak);
+    with_drivers(pak, |cache| {
         if !found.is_empty() {
             cache.extend(found);
-            let mut text = String::new();
+            let mut text = format!("{stamp}\n");
             for (p, d) in cache.iter() {
                 text.push_str(&format!("{p}\t{}\n", drivers_text(d)));
             }
             let path = cache_file(DRIVERS_FILE);
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(&path, text);
+            let _ = crate::config::atomic_write(&path, text.as_bytes());
         }
         particles.iter().filter_map(|p| cache.get(*p).map(|d| (p.to_string(), d.clone()))).collect()
     })
@@ -123,20 +143,20 @@ fn kv3_many<S: AsRef<str>>(pak: &Path, files: &[S]) -> Option<HashMap<String, Kv
 /// Resolves (with `cache/glow_parts.txt`) which child particles can safely attach to `hero_model`.
 pub fn parts_cached(pak: &Path, glows: &[(&str, &str)]) -> Parts {
     let wanted: Vec<(String, String)> = glows.iter().map(|(p, m)| (m.to_string(), p.to_string())).collect();
-    let mut missing: Vec<(String, String)> = with_parts(|cache| wanted.iter().filter(|k| !cache.contains_key(*k)).cloned().collect());
+    let mut missing: Vec<(String, String)> = with_parts(pak, |cache| wanted.iter().filter(|k| !cache.contains_key(*k)).cloned().collect());
     missing.sort();
     missing.dedup();
     let found = if missing.is_empty() { Parts::new() } else { split_glows(pak, &missing) };
-    with_parts(|cache| {
+    let stamp = pak_stamp(pak);
+    with_parts(pak, |cache| {
         if !found.is_empty() {
             cache.extend(found);
-            let mut text = String::new();
+            let mut text = format!("{stamp}\n");
             for ((model, particle), parts) in cache.iter() {
                 text.push_str(&format!("{model}\t{particle}\t{}\n", parts.join(",")));
             }
             let path = cache_file(PARTS_FILE);
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(&path, text);
+            let _ = crate::config::atomic_write(&path, text.as_bytes());
         }
         wanted.into_iter().filter_map(|k| cache.get(&k).cloned().map(|v| (k, v))).collect()
     })
@@ -145,7 +165,7 @@ pub fn parts_cached(pak: &Path, glows: &[(&str, &str)]) -> Parts {
 /// Returns cached glow parts immediately and computes missing entries in the background.
 pub fn parts_now(pak: &Path, glows: &[(&str, &str)]) -> Parts {
     let wanted: Vec<(String, String)> = glows.iter().map(|(p, m)| (m.to_string(), p.to_string())).collect();
-    let (known, missing): (Parts, Vec<(String, String)>) = with_parts(|cache| {
+    let (known, missing): (Parts, Vec<(String, String)>) = with_parts(pak, |cache| {
         let mut known = Parts::new();
         let mut missing = Vec::new();
         for k in wanted {

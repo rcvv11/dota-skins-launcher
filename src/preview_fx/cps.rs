@@ -309,9 +309,15 @@ pub(super) fn resolve_attachment(
             }
         }
     }
-    // Search all loaded models' attachments (hero body first if known, then any matching item).
-    for (mkey, amap) in attachments {
-        if let Some(a) = amap.get(att_name) {
+    // Search all loaded models' attachments deterministically: hero body first, then items sorted by key.
+    let mut keys: Vec<&String> = attachments.keys().collect();
+    keys.sort_by(|a, b| {
+        let a_is_item = rig.item_bones.contains_key(*a);
+        let b_is_item = rig.item_bones.contains_key(*b);
+        a_is_item.cmp(&b_is_item).then_with(|| a.cmp(b))
+    });
+    for mkey in keys {
+        if let Some(a) = attachments.get(mkey).and_then(|amap| amap.get(att_name)) {
             let bones = rig.item_bones.get(mkey).unwrap_or(&rig.hero_bones);
             return Some(attachment_matrix(a, bones, &rig.hero_bones));
         }
@@ -356,10 +362,17 @@ pub(super) fn lookup_bone(bones: &HashMap<String, Mat4>, name: &str) -> Option<M
     if let Some(&m) = bones.get(clean) {
         return Some(m);
     }
-    bones
-        .iter()
-        .find(|(k, _)| k.ends_with(&format!("_{clean}")) || k.as_str() == clean)
-        .map(|(_, &m)| m)
+    let mut best: Option<(&str, Mat4)> = None;
+    for (k, &m) in bones {
+        let matched = k.as_str() == clean
+            || (k.len() > clean.len()
+                && k.ends_with(clean)
+                && k.as_bytes()[k.len() - clean.len() - 1] == b'_');
+        if matched && best.is_none_or(|(bk, _)| k.as_str() < bk) {
+            best = Some((k.as_str(), m));
+        }
+    }
+    best.map(|(_, m)| m)
 }
 
 pub(super) fn attachment_matrix(a: &AttachmentDef, primary_bones: &HashMap<String, Mat4>, hero_bones: &HashMap<String, Mat4>) -> Mat4 {
@@ -373,10 +386,11 @@ pub(super) fn attachment_matrix(a: &AttachmentDef, primary_bones: &HashMap<Strin
     mul(&bone_mat, &local)
 }
 
-pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank) {
+pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank, entity_scale: f32) {
     let Some(ops) = kv.get("m_PreEmissionOperators").and_then(Kv3::as_arr) else {
         return;
     };
+    let obj_scale = if entity_scale > 0.0 && entity_scale.is_finite() { entity_scale } else { 1.0 };
     for op in ops {
         if op.get("m_bDisableOperator").and_then(Kv3::as_bool) == Some(true) {
             continue;
@@ -393,7 +407,7 @@ pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank) {
                     cp,
                     CpValue {
                         mat: S2_TO_GLTF_ROT,
-                        raw: [1.0, 1.0, 1.0],
+                        raw: [obj_scale, obj_scale, obj_scale],
                         spatial: false,
                     },
                 );

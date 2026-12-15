@@ -180,22 +180,45 @@ pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
         }
         *loaded = dota_exe.clone();
     }
-    std::thread::Builder::new()
+    let exe_key = dota_exe.clone();
+    let spawned = std::thread::Builder::new()
         .name("ability-fx-index".into())
         .spawn(move || {
-            let Some(game_dir) = crate::vpk::game_dir_from_exe(&dota_exe) else { return };
-            let Ok(data) = crate::gamedata::load(&game_dir) else { return };
-            let built = build_index(data, &game_dir);
+            let reset_loaded = || {
+                let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+                if *loaded == exe_key {
+                    loaded.clear();
+                }
+            };
+            let Some(game_dir) = crate::vpk::game_dir_from_exe(&exe_key) else {
+                reset_loaded();
+                return;
+            };
+            let Ok(data) = crate::gamedata::load(&game_dir) else {
+                reset_loaded();
+                return;
+            };
+            let pak = crate::vpk::IconPak::open(&game_dir).ok();
+            let built = build_index(data, &game_dir, pak.as_ref());
             *COSMETIC_ICONS.lock().unwrap_or_else(|e|e.into_inner())=Some(CosmeticIcons{
-                data,pak:crate::vpk::IconPak::open(&game_dir).ok(),cache:None,
+                data,pak,cache:None,
             });
             *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
             ctx.request_repaint();
-        })
-        .ok();
+        });
+    if spawned.is_err() {
+        let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if *loaded == dota_exe {
+            loaded.clear();
+        }
+    }
 }
 
-fn build_index(data: &crate::gamedata::GameData, game_dir: &std::path::Path) -> HashMap<String, Vec<SlotInfo>> {
+fn build_index(
+    data: &crate::gamedata::GameData,
+    game_dir: &std::path::Path,
+    icons: Option<&crate::vpk::IconPak>,
+) -> HashMap<String, Vec<SlotInfo>> {
     let mut en_tokens: HashMap<String, Vec<String>> = HashMap::new();
     let mut ru_tokens: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(Some(bytes)) = crate::vpk::read_file(game_dir, "resource/localization/abilities_english.txt") {
@@ -212,7 +235,7 @@ fn build_index(data: &crate::gamedata::GameData, game_dir: &std::path::Path) -> 
     let mut abilities=build_hero_abilities(&scripts,&data.npcs,&en_tokens,&ru_tokens);
     // Some innate/helper abilities deliberately have no separate HUD texture.
     // Only show spells that have an authored icon, not empty placeholder tiles.
-    if let Ok(icons)=crate::vpk::IconPak::open(game_dir) {
+    if let Some(icons)=icons {
         for list in abilities.values_mut() { list.retain(|ability|icons.contains_icon(&ability.icon)); }
     }
     *HERO_ABILITIES.lock().unwrap_or_else(|e|e.into_inner())=Some(abilities);

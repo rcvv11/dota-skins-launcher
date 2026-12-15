@@ -93,16 +93,19 @@ pub fn parse(text: &[u8]) -> HashMap<String, Vec<String>> {
                     styles.clear();
                 }
                 if path.len() == 6 && path[1] == "items" && path[3] == "visuals" && path[4] == "styles" {
-                    if let Ok(n) = path[5].trim().parse() {
-                        styles.entry(n).or_default();
+                    if let Ok(n) = path[5].trim().parse::<u32>() {
+                        if n < 64 {
+                            styles.entry(n).or_default();
+                        }
                     }
                 }
             }
             b"}" => {
                 if path.len() == 3 && path[1] == "items" && styles.len() > 1 && !name.is_empty() {
-                    let last = *styles.keys().last().unwrap();
-                    let list = (0..=last).map(|i| styles.get(&i).cloned().unwrap_or_default()).collect();
-                    out.insert(name.to_lowercase(), list);
+                    if let Some(&last) = styles.keys().last() {
+                        let list = (0..=last.min(63)).map(|i| styles.get(&i).cloned().unwrap_or_default()).collect();
+                        out.insert(name.to_lowercase(), list);
+                    }
                 }
                 path.pop();
                 key = None;
@@ -115,8 +118,10 @@ pub fn parse(text: &[u8]) -> HashMap<String, Vec<String>> {
                     } else if path.len() == 6 && path[1] == "items" && path[3] == "visuals" && path[4] == "styles"
                         && k.eq_ignore_ascii_case(b"name")
                     {
-                        if let Ok(n) = path[5].trim().parse() {
-                            styles.insert(n, s(t));
+                        if let Ok(n) = path[5].trim().parse::<u32>() {
+                            if n < 64 {
+                                styles.insert(n, s(t));
+                            }
                         }
                     }
                 }
@@ -154,5 +159,17 @@ pub fn set(styles: &mut BTreeMap<String, u32>, item: &str, style: u32, worn: &[S
         } else {
             styles.insert(n, style);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_style_index_does_not_oom() {
+        let raw = br#""items_game" { "items" { "1" { "name" "Test" "visuals" { "styles" { "0" { "name" "A" } "999999999" { "name" "B" } "1" { "name" "C" } } } } } }"#;
+        let parsed = parse(raw);
+        assert_eq!(parsed.get("test").map(Vec::as_slice), Some(&["A".to_string(), "C".to_string()][..]));
     }
 }

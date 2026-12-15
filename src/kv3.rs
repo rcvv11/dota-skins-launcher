@@ -6,6 +6,8 @@ pub enum Kv3 {
     Arr(Vec<Kv3>),
     Str(String),
     Num(f64),
+    Int(i64),
+    UInt(u64),
     Bool(bool),
     Blob(Vec<u8>),
     Null,
@@ -35,6 +37,8 @@ impl Kv3 {
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             Kv3::Num(n) => Some(*n as f32),
+            Kv3::Int(n) => Some(*n as f32),
+            Kv3::UInt(n) => Some(*n as f32),
             _ => None,
         }
     }
@@ -42,6 +46,17 @@ impl Kv3 {
     pub fn as_i32(&self) -> Option<i32> {
         match self {
             Kv3::Num(n) => Some(*n as i32),
+            Kv3::Int(n) => Some(*n as i32),
+            Kv3::UInt(n) => Some(*n as i32),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Kv3::UInt(n) => Some(*n),
+            Kv3::Int(n) => Some(*n as u64),
+            Kv3::Num(n) if n.is_finite() && *n >= 0.0 => Some(*n as u64),
             _ => None,
         }
     }

@@ -344,7 +344,7 @@ impl<'a> Table<'a> {
                 let mut slot_index: Option<u32> = None;
                 let mut exceptions: Vec<u32> = Vec::new();
                 for (k, mo, mc) in children(text, (vis_o, vis_c)) {
-                    if !k.eq_ignore_ascii_case("asset_modifier") {
+                    if !k.to_ascii_lowercase().starts_with("asset_modifier") {
                         continue;
                     }
                     let mb = &text[mo..=mc];
@@ -433,10 +433,14 @@ impl<'a> Table<'a> {
         if let Some(i) = item.index {
             return self.items.get(&i.to_string()).copied();
         }
-        self.items.values().copied().find(|&(open, close)| {
-            scalar(&self.text[open..=close], b"name")
-                .is_some_and(|n| n.eq_ignore_ascii_case(item.name.trim()))
-        })
+        self.items
+            .values()
+            .copied()
+            .filter(|&(open, close)| {
+                scalar(&self.text[open..=close], b"name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case(item.name.trim()))
+            })
+            .min_by_key(|&(open, _)| open)
     }
 
     /// Whether the item's visuals say `"skip_model_combine" "1"`.
@@ -1078,9 +1082,11 @@ pub fn all_unit_models(game_dir: &std::path::Path) -> Result<HashMap<String, Str
         p == "scripts/npc/npc_units.txt"
             || p.strip_prefix("scripts/npc/heroes/").is_some_and(|f| f.ends_with(".txt"))
     })?;
+    let mut keys: Vec<&String> = scripts.keys().collect();
+    keys.sort();
     let mut out = HashMap::new();
-    for bytes in scripts.values() {
-        for (unit, model) in unit_models(&String::from_utf8_lossy(bytes)) {
+    for k in keys {
+        for (unit, model) in unit_models(&String::from_utf8_lossy(&scripts[k])) {
             out.entry(unit).or_insert(model);
         }
     }

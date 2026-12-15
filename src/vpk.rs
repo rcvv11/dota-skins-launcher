@@ -13,6 +13,8 @@ const SIGNATURE: u32 = 0x55AA_1234;
 const DIR_ARCHIVE: u16 = 0x7FFF;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const ICON_PREFIX: &str = "panorama/images/";
+const MAX_VPK_TREE: usize = 256 * 1024 * 1024;
+const MAX_VPK_ENTRY: usize = 256 * 1024 * 1024;
 
 struct Entry {
     archive: u16,
@@ -203,7 +205,11 @@ impl IconPak {
                 std::collections::hash_map::Entry::Vacant(v) => v.insert(File::open(path).ok()?),
             };
             file.seek(SeekFrom::Start(start)).ok()?;
-            let mut buf = vec![0u8; length as usize];
+            let len = length as usize;
+            if len > MAX_VPK_ENTRY {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
             file.read_exact(&mut buf).ok()?;
             blob.extend_from_slice(&buf);
         }
@@ -229,10 +235,14 @@ pub fn read_matching(
 ) -> Result<HashMap<String, Vec<u8>>, String> {
     let dir_path = game_dir.join("pak01_dir.vpk");
     let mut file = File::open(&dir_path).map_err(|e| format!("{}: {e}", dir_path.display()))?;
-    let mut head = [0u8; 28];
+    let mut head = [0u8; 12];
     file.read_exact(&mut head)
         .map_err(|e| format!("{}: {e}", dir_path.display()))?;
     let hdr = parse_vpk_header(&head, &dir_path)?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hdr.tree_size > MAX_VPK_TREE || (hdr.header_size as u64).saturating_add(hdr.tree_size as u64) > file_len {
+        return Err(format!("{}: invalid VPK tree size ({})", dir_path.display(), hdr.tree_size));
+    }
     let data_offset = (hdr.header_size + hdr.tree_size) as u64;
 
     let mut tree = vec![0u8; hdr.tree_size];
@@ -249,7 +259,11 @@ pub fn read_matching(
         }
         let mut bytes = e.preload.to_vec();
         if e.length > 0 {
-            let mut buf = vec![0u8; e.length as usize];
+            let len = e.length as usize;
+            if len > MAX_VPK_ENTRY {
+                return Err(format!("{}: entry {full} exceeds size limit ({len})", dir_path.display()));
+            }
+            let mut buf = vec![0u8; len];
             if e.archive == DIR_ARCHIVE {
                 file.seek(SeekFrom::Start(data_offset + e.offset as u64))
                     .map_err(|err| err.to_string())?;
@@ -335,6 +349,9 @@ pub fn read_all(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
                         v.insert(File::open(&ap).map_err(|err| format!("{}: {err}", ap.display()))?)
                     }
                 };
+                if length > MAX_VPK_ENTRY {
+                    return Err(format!("{}: entry {safe_str} exceeds size limit ({length})", ap.display()));
+                }
                 file.seek(SeekFrom::Start(e.offset as u64)).map_err(|err| err.to_string())?;
                 let mut buf = vec![0u8; length];
                 file.read_exact(&mut buf).map_err(|err| err.to_string())?;
@@ -368,22 +385,24 @@ const FMT_PNG_DXT5: u8 = 18;
 /// Reads a compiled `.vtex_c`: embedded PNG/JPEG, or raw DXT1/DXT5/RGBA8888 pixels
 /// (largest mip). Returns None for formats we do not decode (BC7, HDR, ...).
 fn decode_vtex(blob: &[u8]) -> Option<IconImage> {
-    let u16_at = |p: usize| blob.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |p: usize| blob.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u16_at = |p: usize| blob.get(p..p.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |p: usize| blob.get(p..p.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
 
     // Resource header: file size, header version, version, block offset, block count.
     let data_start = u32_at(0)? as usize;
-    let block_table = 8 + u32_at(8)? as usize;
+    let block_table = 8usize.checked_add(u32_at(8)? as usize)?;
     let block_count = u32_at(12)? as usize;
     let data_block = (0..block_count.min(32)).find_map(|i| {
-        let entry = block_table + i * 12;
-        (blob.get(entry..entry + 4)? == b"DATA").then(|| entry + 4 + u32_at(entry + 4).unwrap_or(0) as usize)
+        let entry = block_table.checked_add(i * 12)?;
+        (blob.get(entry..entry.checked_add(4)?)? == b"DATA")
+            .then(|| entry.checked_add(4)?.checked_add(u32_at(entry + 4)? as usize))
+            .flatten()
     })?;
 
-    let width = u16_at(data_block + 20)? as usize;
-    let height = u16_at(data_block + 22)? as usize;
-    let format = *blob.get(data_block + 26)?;
-    let mips = (*blob.get(data_block + 27)?).max(1) as usize;
+    let width = u16_at(data_block.checked_add(20)?)? as usize;
+    let height = u16_at(data_block.checked_add(22)?)? as usize;
+    let format = *blob.get(data_block.checked_add(26)?)?;
+    let mips = (*blob.get(data_block.checked_add(27)?)?).clamp(1, 16) as usize;
 
     match format {
         FMT_PNG_RGBA8888 | FMT_PNG_DXT5 => extract_png(blob).map(IconImage::Encoded),
@@ -488,7 +507,10 @@ fn rgb565(c: u16) -> [u8; 3] {
 
 /// Decodes DXT1 (BC1) or DXT5 (BC3) blocks into RGBA8.
 pub(crate) fn decode_bc(data: &[u8], width: usize, height: usize, dxt5: bool) -> Vec<u8> {
-    let mut out = vec![0u8; width * height * 4];
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
     let block_size = if dxt5 { 16 } else { 8 };
     let bw = width.div_ceil(4);
     for (bi, block) in data.chunks_exact(block_size).enumerate() {
@@ -558,10 +580,23 @@ pub(crate) fn decode_bc(data: &[u8], width: usize, height: usize, dxt5: bool) ->
     out
 }
 
-/// Cuts the embedded PNG (signature .. IEND chunk) out of a resource blob.
+/// Cuts the embedded PNG (signature .. IEND chunk) out of a resource blob by walking PNG chunks.
 fn extract_png(blob: &[u8]) -> Option<Vec<u8>> {
     let start = find(blob, PNG_MAGIC)?;
     let tail = &blob[start..];
+    let mut pos = PNG_MAGIC.len();
+    while pos + 12 <= tail.len() {
+        let len = u32::from_be_bytes([tail[pos], tail[pos + 1], tail[pos + 2], tail[pos + 3]]) as usize;
+        let kind = &tail[pos + 4..pos + 8];
+        let next = pos.checked_add(12)?.checked_add(len)?;
+        if next > tail.len() {
+            break;
+        }
+        pos = next;
+        if kind == b"IEND" {
+            return Some(tail[..pos].to_vec());
+        }
+    }
     let end = find(tail, b"IEND").map(|i| i + 8).unwrap_or(tail.len());
     Some(tail[..end.min(tail.len())].to_vec())
 }
@@ -681,5 +716,29 @@ mod tests {
         write_vpk(&evil, &[("../../evil.dll".into(), b"MZ".to_vec())]).unwrap();
         assert!(read_all(&evil).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_bc_and_png_chunk_walker_handle_edge_cases() {
+        // Zero-dimension BC texture returns empty instead of dividing/panicking.
+        assert!(decode_bc(&[0u8; 16], 0, 4, true).is_empty());
+        assert!(decode_bc(&[0u8; 16], 4, 0, false).is_empty());
+
+        // PNG containing literal "IEND" inside IDAT payload must extract full PNG up to real IEND chunk.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let idat_payload = b"xxIENDyyyy";
+        png.extend_from_slice(&(idat_payload.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(idat_payload);
+        png.extend_from_slice(&[0u8; 4]); // CRC placeholder
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+        let mut wrapper = b"prefix".to_vec();
+        wrapper.extend_from_slice(&png);
+        wrapper.extend_from_slice(b"trailing");
+        assert_eq!(extract_png(&wrapper), Some(png));
     }
 }

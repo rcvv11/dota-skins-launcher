@@ -16,6 +16,8 @@ use crate::kv3::Kv3;
 
 const VPK_SIGNATURE: u32 = 0x55AA_1234;
 const DIR_ARCHIVE: u16 = 0x7FFF;
+const MAX_ZSTD_OUT: usize = 128 * 1024 * 1024;
+const MAX_KV3_ARRAY_LEN: usize = 4 * 1024 * 1024;
 
 /// Reads parsed KV3 metadata blocks (`DATA`/`MDAT`/`ASEQ`) directly from `pak` in memory.
 pub fn metadata_kv3<S: AsRef<str>>(pak: &Path, files: &[S], tag: &[u8; 4]) -> Result<HashMap<String, Kv3>, String> {
@@ -124,7 +126,7 @@ pub struct PakIndex {
 impl PakIndex {
     pub fn open(dir_path: &Path) -> Result<Self, String> {
         let mut file = File::open(dir_path).map_err(|e| format!("{}: {e}", dir_path.display()))?;
-        let mut head = [0u8; 28];
+        let mut head = [0u8; 12];
         file.read_exact(&mut head)
             .map_err(|e| format!("{}: {e}", dir_path.display()))?;
         if rd_u32(&head, 0) != Some(VPK_SIGNATURE) {
@@ -330,10 +332,14 @@ impl<'a> ResourceBlocks<'a> {
 /// Standard Zstd frame decompressor supporting single- and multi-frame streams
 /// (used by KV3 v2–v5 `ANIM` and large data blocks).
 pub fn zstd_decompress(mut src: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_out.min(4 * 1024 * 1024));
+    let cap = max_out.min(MAX_ZSTD_OUT);
+    let hard_limit = cap.saturating_add(4 * 1024 * 1024).min(MAX_ZSTD_OUT);
+    let mut out = Vec::with_capacity(cap.min(4 * 1024 * 1024));
     let mut fd = ruzstd::FrameDecoder::new();
     let mut buf = [0u8; 16384];
+    let mut saw_frame = false;
     while src.len() >= 4 && src[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        saw_frame = true;
         fd.reset(&mut src).ok()?;
         while !fd.is_finished() || fd.can_collect() > 0 {
             if !fd.is_finished() {
@@ -346,13 +352,13 @@ pub fn zstd_decompress(mut src: &[u8], max_out: usize) -> Option<Vec<u8>> {
                     break;
                 }
                 out.extend_from_slice(&buf[..n]);
-                if out.len() > max_out.saturating_add(4 * 1024 * 1024) {
+                if out.len() > hard_limit {
                     return None;
                 }
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    saw_frame.then_some(out)
 }
 
 // ---------------------------------------------------------------- Decompressors (LZ4 & Valve Block)
@@ -426,9 +432,11 @@ fn lz4_decompress_append(src: &[u8], out: &mut Vec<u8>, add_len: usize) -> bool 
                 }
             }
         }
+        if mlen > target_len.saturating_sub(out.len()) {
+            return false;
+        }
         let start = out.len() - off;
-        let copy_len = mlen.min(target_len - out.len());
-        for k in 0..copy_len {
+        for k in 0..mlen {
             let b = out[start + k];
             out.push(b);
         }
@@ -558,12 +566,12 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         3 => {
             let v = rd_i64(buf, *pos)?;
             *pos += 8;
-            Some(Kv3::Num(v as f64))
+            Some(Kv3::Int(v))
         }
         4 => {
             let v = rd_u64(buf, *pos)?;
             *pos += 8;
-            Some(Kv3::Num(v as f64))
+            Some(Kv3::UInt(v))
         }
         5 => {
             let v = rd_f64(buf, *pos)?;
@@ -590,6 +598,9 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         }
         8 => {
             let len = rd_u32(buf, *pos)? as usize;
+            if len > MAX_KV3_ARRAY_LEN {
+                return None;
+            }
             *pos += 4;
             let mut arr = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
@@ -599,6 +610,9 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         }
         9 => {
             let len = rd_u32(buf, *pos)? as usize;
+            if len > MAX_KV3_ARRAY_LEN {
+                return None;
+            }
             *pos += 4;
             let mut entries = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
@@ -616,12 +630,18 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         }
         10 => {
             let len = rd_u32(buf, *pos)? as usize;
+            if len > MAX_KV3_ARRAY_LEN {
+                return None;
+            }
             *pos += 4;
             let raw_et = *buf.get(*pos)?;
             *pos += 1;
             let et = raw_et & 0x7F;
             if (raw_et & 0x80) != 0 {
                 *pos += 1;
+            }
+            if et == 1 && len > 65536 {
+                return None;
             }
             let mut arr = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
@@ -750,11 +770,11 @@ impl<'a> Kv3Reader<'a> {
             }
             3 => {
                 let v = if use_aux { self.aux.as_mut()?.i64()? } else { self.main.i64()? };
-                Some(Kv3::Num(v as f64))
+                Some(Kv3::Int(v))
             }
             4 => {
                 let v = if use_aux { self.aux.as_mut()?.u64()? } else { self.main.u64()? };
-                Some(Kv3::Num(v as f64))
+                Some(Kv3::UInt(v))
             }
             5 => {
                 let v = if use_aux { self.aux.as_mut()?.f64()? } else { self.main.f64()? };
@@ -780,6 +800,9 @@ impl<'a> Kv3Reader<'a> {
             }
             8 => {
                 let len = self.main.u32()? as usize;
+                if len > MAX_KV3_ARRAY_LEN {
+                    return None;
+                }
                 let mut arr = Vec::with_capacity(len.min(4096));
                 for _ in 0..len {
                     arr.push(self.read_value(depth + 1)?);
@@ -794,6 +817,9 @@ impl<'a> Kv3Reader<'a> {
                 } else {
                     self.main.u32()? as usize
                 };
+                if len > MAX_KV3_ARRAY_LEN {
+                    return None;
+                }
                 let mut entries = Vec::with_capacity(len.min(4096));
                 for _ in 0..len {
                     let key = self.read_string(false)?;
@@ -804,7 +830,14 @@ impl<'a> Kv3Reader<'a> {
             }
             10 => {
                 let len = self.main.u32()? as usize;
+                if len > MAX_KV3_ARRAY_LEN {
+                    return None;
+                }
                 let et = self.next_type()?;
+                let zero_byte_et = matches!(et, 1 | 13..=18 | 26 | 27);
+                if zero_byte_et && len > 65536 {
+                    return None;
+                }
                 let mut arr = Vec::with_capacity(len.min(4096));
                 for _ in 0..len {
                     arr.push(self.read_typed(et, use_aux, depth + 1)?);
@@ -1920,49 +1953,49 @@ fn align_up(v: usize, a: usize) -> usize {
 
 #[inline]
 fn rd_u16(b: &[u8], p: usize) -> Option<u16> {
-    let s = b.get(p..p + 2)?;
+    let s = b.get(p..p.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn rd_i16(b: &[u8], p: usize) -> Option<i16> {
-    let s = b.get(p..p + 2)?;
+    let s = b.get(p..p.checked_add(2)?)?;
     Some(i16::from_le_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn rd_u32(b: &[u8], p: usize) -> Option<u32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_i32(b: &[u8], p: usize) -> Option<i32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_f32(b: &[u8], p: usize) -> Option<f32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_u64(b: &[u8], p: usize) -> Option<u64> {
-    let s = b.get(p..p + 8)?;
+    let s = b.get(p..p.checked_add(8)?)?;
     Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
 #[inline]
 fn rd_i64(b: &[u8], p: usize) -> Option<i64> {
-    let s = b.get(p..p + 8)?;
+    let s = b.get(p..p.checked_add(8)?)?;
     Some(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
 #[inline]
 fn rd_f64(b: &[u8], p: usize) -> Option<f64> {
-    let s = b.get(p..p + 8)?;
+    let s = b.get(p..p.checked_add(8)?)?;
     Some(f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
@@ -1980,7 +2013,8 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::lz4_decompress;
+    use super::{lz4_decompress, zstd_decompress};
+    use crate::kv3::Kv3;
 
     #[test]
     fn lz4_rejects_oversized_and_truncated_inputs() {
@@ -1989,5 +2023,23 @@ mod tests {
         assert!(lz4_decompress(&[0xF0, 0xFF, 0x10, b'a', b'b'], 4).is_none());
         // Valid simple literal block ("hello").
         assert_eq!(lz4_decompress(&[0x50, b'h', b'e', b'l', b'l', b'o'], 5), Some(b"hello".to_vec()));
+        // Match length overflowing target_len must be rejected (token 0x15 -> 1 literal 'a', match len 5+4=9 > remaining 2).
+        assert!(lz4_decompress(&[0x15, b'a', 0x01, 0x00], 3).is_none());
+    }
+
+    #[test]
+    fn zstd_rejects_oversized_and_accepts_empty_frame() {
+        // Rejects declared output above MAX_ZSTD_OUT.
+        assert!(zstd_decompress(&[], 256 * 1024 * 1024).is_none());
+        // Valid empty Zstd frame (magic + FHD single-segment 0 + raw empty final block).
+        let empty_frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00];
+        assert_eq!(zstd_decompress(&empty_frame, 0), Some(Vec::new()));
+    }
+
+    #[test]
+    fn kv3_preserves_64bit_masks() {
+        let mask: u64 = (1u64 << 63) | (1u64 << 37) | 1u64;
+        assert_eq!(Kv3::UInt(mask).as_u64(), Some(mask));
+        assert_eq!(Kv3::Int(0x1_0000_0001i64).as_u64(), Some(0x1_0000_0001u64));
     }
 }

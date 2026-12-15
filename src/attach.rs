@@ -29,7 +29,7 @@ pub fn game_path(file: &Path, item_model: Option<&str>) -> Option<String> {
         .components()
         .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_lowercase()))
         .collect();
-    if let Some(i) = parts.iter().position(|p| GAME_ROOTS.contains(&p.as_str())) {
+    if let Some(i) = parts.iter().rposition(|p| GAME_ROOTS.contains(&p.as_str())) {
         return Some(parts[i..].join("/"));
     }
     if ext == "vmdl_c" {
@@ -50,9 +50,7 @@ pub fn attach(item_id: &str, item_model: Option<&str>, paths: &[PathBuf]) -> Out
     for path in paths {
         if path.is_dir() {
             for file in walk(path) {
-                let rel = file.strip_prefix(path).unwrap_or(&file).to_path_buf();
-                // inside a picked folder, "models/..." relative paths count too
-                let target = game_path(&file, item_model).or_else(|| game_path(&rel, None));
+                let target = game_path(&file, item_model);
                 add_one(&file, target, &dest_root, &mut out);
             }
         } else {
@@ -70,6 +68,17 @@ fn add_one(src: &Path, target: Option<String>, dest_root: &Path, out: &mut Outco
         return;
     };
     let is_vpk = target.is_empty();
+    let target = if is_vpk {
+        target
+    } else {
+        match crate::apply::sanitize_rel_path(&target) {
+            Ok(safe) => safe.to_string_lossy().replace('\\', "/"),
+            Err(e) => {
+                out.errors.push(format!("{name}: {e}"));
+                return;
+            }
+        }
+    };
     let dest = if is_vpk {
         dest_root.join("vpk").join(&name)
     } else {
@@ -87,7 +96,9 @@ fn add_one(src: &Path, target: Option<String>, dest_root: &Path, out: &mut Outco
     }
     // a split VPK keeps its data in numbered archives next to *_dir.vpk
     if is_vpk {
-        if let Some(stem) = name.strip_suffix("_dir.vpk") {
+        let lower = name.to_ascii_lowercase();
+        if let Some(stem_len) = lower.strip_suffix("_dir.vpk").map(str::len) {
+            let stem = &name[..stem_len];
             for i in 0..1000u16 {
                 let part = src.with_file_name(format!("{stem}_{i:03}.vpk"));
                 if !part.is_file() {
@@ -111,10 +122,14 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
         for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = e.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else {
+            } else if ft.is_file() {
                 out.push(p);
             }
         }
@@ -123,15 +138,43 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn is_inside_custom(path: &Path) -> bool {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let base = config::app_dir().join("custom");
+    if let (Ok(canon_base), Ok(canon_path)) = (std::fs::canonicalize(&base), std::fs::canonicalize(path)) {
+        return canon_path.starts_with(&canon_base);
+    }
+    path.starts_with(&base)
+}
+
 /// Deletes the stored copy of an attached file (only inside our custom folder).
 pub fn remove_copy(file: &FileMap) {
     let p = PathBuf::from(&file.from);
-    if p.starts_with(config::app_dir().join("custom")) {
+    if is_inside_custom(&p) {
         let _ = std::fs::remove_file(&p);
     }
 }
 
 /// Whether a mapping is one of the user's attachments (not from catalog.json).
 pub fn is_custom(file: &FileMap) -> bool {
-    PathBuf::from(&file.from).starts_with(config::app_dir().join("custom"))
+    is_inside_custom(Path::new(&file.from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_path_uses_innermost_root_and_rejects_traversal() {
+        let p = Path::new("C:/Users/models/Desktop/materials/items/axe.vmat_c");
+        assert_eq!(game_path(p, None).as_deref(), Some("materials/items/axe.vmat_c"));
+
+        let evil = FileMap {
+            from: config::app_dir().join("custom").join("..").join("config.json").to_string_lossy().into_owned(),
+            to: "models/a.vmdl_c".into(),
+        };
+        assert!(!is_custom(&evil));
+    }
 }

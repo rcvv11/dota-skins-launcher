@@ -214,7 +214,7 @@ pub fn load_scene(
                     cps.snapshots.insert(snap_cp, s.clone());
                 }
             }
-            apply_pre_emission(root_kv, &mut cps);
+            apply_pre_emission(root_kv, &mut cps, rig.entity_scale);
             instantiate_system(
                 &root_key,
                 root_kv,

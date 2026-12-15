@@ -33,6 +33,12 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       return focusedText(root);
     } catch (e) { return false; }
   }
+  function DSLSanitizeField(s) {
+    return String(s || "").replace(/[\t\r\n|]/g, " ");
+  }
+  function DSLJoinFields(list) {
+    return (list || []).map(DSLSanitizeField).join("\t");
+  }
   // Persona / classic tab switch (hero page & strategy screen).
   DSLPersonaSwitch = function (sel, nameOf) {
     if (!sel || !sel.IsValid()) return;
@@ -44,7 +50,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     if (pb.GetAttributeString("dsl_persona", "") === "1") return;
     pb.SetAttributeString("dsl_persona", "1");
     var send = function (on) {
-      var name = nameOf();
+      var name = DSLSanitizeField(nameOf());
       $.Msg("DSL_LOG persona " + (on ? "on" : "off") + " for " + name);
       $.Msg("DSL_PICK 0|@persona\t" + name + "\t" + (on ? "on" : "off"));
     };
@@ -67,14 +73,14 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       var n = (it[0] || "").toLowerCase();
       if (n) DSLGems.icons[n] = it[1] || "";
     });
-    if (!DSLGems.session) DSLGems.session = {};
+    DSLGems.session = {};
   };
   if (typeof DSLEth === "undefined") DSLEth = { gems: [], picks: {}, session: {} };
   DSLSetEthereals = function (gems, picks) {
     DSLEth.gems = gems || [];
     DSLEth.picks = {};
     for (var k in picks || {}) DSLEth.picks[k.toLowerCase()] = picks[k];
-    if (!DSLEth.session) DSLEth.session = {};
+    DSLEth.session = {};
   };
   if (typeof DSLKin === "undefined") DSLKin = { gems: {}, picks: {}, session: {} };
   DSLSetKinetics = function (gems, picks) {
@@ -345,12 +351,20 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     var sel = DSLPopupButton(buttons, $.Localize("#DOTA_SelectGem_Action"), true, true);
     sel.SetPanelEvent("onactivate", onSelect);
   }
+  function DSLSortedColors() {
+    return DSLGems.colors.map(function (c) {
+      return { key: c[0], hex: c[1], name: DSLGemName(c[0]) };
+    }).sort(function (a, b) {
+      if (a.name === b.name) return 0;
+      return a.name.localeCompare ? a.name.localeCompare(b.name) : (a.name < b.name ? -1 : 1);
+    });
+  }
   DSLGemMenu = function (root, names) {
     var icon = "";
     for (var k = 0; k < names.length && !icon; k++) icon = DSLGems.icons[names[k].toLowerCase()] || "";
     var dlg = DSLOpenGemPopup(root, icon, true);
     var cur = DSLGemPickOf(names);
-    var colors = DSLGems.colors.slice().sort(function (a, b) { return DSLGemName(a[0]) < DSLGemName(b[0]) ? -1 : 1; });
+    var colors = DSLSortedColors();
     var nameOf = $.Localize("#Econ_Socket_Color_Name");
     var add = function (key, hex, title) {
       DSLAddGemChoice(
@@ -360,7 +374,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         key ? ", <font color='#8847ff'>Mythical</font>" : "",
         key === cur ? "1px solid #ffffff40" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@gem\t" + (key || "-") + "\t" + names.join("\t"));
+          $.Msg("DSL_PICK 0|@gem\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
           $.Msg("DSL_LOG gem " + (key || "-") + " for " + names.join(" / "));
           for (var n = 0; n < names.length; n++) DSLGems.session[names[n].toLowerCase()] = key;
           dlg.close();
@@ -369,8 +383,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     };
     add("", "", DSLTxt.gemOwn || "-");
     for (var i = 0; i < colors.length; i++) {
-      var cn = DSLGemName(colors[i][0]);
-      add(colors[i][0], colors[i][1], nameOf && nameOf.charAt(0) !== "#" ? nameOf.replace("%s1", cn) : cn);
+      var cn = colors[i].name;
+      add(colors[i].key, colors[i].hex, nameOf && nameOf.charAt(0) !== "#" ? nameOf.replace("%s1", cn) : cn);
     }
   };
   DSLEthMenu = function (root, names) {
@@ -386,7 +400,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         id ? ", <font color='#8650ac'>Unusual</font>" : "",
         id === curId ? "1px solid #88d4ff88" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@eth\t" + (id ? String(id) : "-") + "\t" + names.join("\t"));
+          $.Msg("DSL_PICK 0|@eth\t" + (id ? String(id) : "-") + "\t" + DSLJoinFields(names));
           $.Msg("DSL_LOG eth " + (id ? String(id) : "-") + " for " + names.join(" / "));
           var next = id ? [id, colorable ? curCol : ""] : [0, ""];
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = next;
@@ -406,7 +420,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     var cur = DSLEthPickOf(names);
     var curId = cur[0] || 0;
     var curCol = cur[1] || "";
-    var colors = DSLGems.colors.slice().sort(function (a, b) { return DSLGemName(a[0]) < DSLGemName(b[0]) ? -1 : 1; });
+    var colors = DSLSortedColors();
     var add = function (key, hex, label) {
       DSLAddGemChoice(
         dlg.list,
@@ -415,7 +429,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         null,
         key === curCol ? "1px solid #ffffff40" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@ethcol\t" + (key || "-") + "\t" + names.join("\t"));
+          $.Msg("DSL_PICK 0|@ethcol\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = [curId, key];
           if (typeof DSLClearGlows === "function") DSLClearGlows();
           dlg.close();
@@ -423,7 +437,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       );
     };
     add("", "", DSLTxt.ethColorDefault || "Default");
-    for (var i = 0; i < colors.length; i++) add(colors[i][0], colors[i][1], DSLGemName(colors[i][0]));
+    for (var i = 0; i < colors.length; i++) add(colors[i].key, colors[i].hex, colors[i].name);
   };
   DSLKinMenu = function (root, npc, names, replaceId) {
     var dlg = DSLOpenGemPopup(root, "", true);
@@ -451,7 +465,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             op = "+" + id;
             if (next.indexOf(id) < 0) next.push(id);
           }
-          $.Msg("DSL_PICK 0|@kin\t" + op + "\t" + npc + "\t" + names.join("\t"));
+          $.Msg("DSL_PICK 0|@kin\t" + op + "\t" + DSLSanitizeField(npc) + "\t" + DSLJoinFields(names));
           $.Msg("DSL_LOG kin " + op + " (" + npc + ") for " + names.join(" / "));
           DSLKin.session[npc] = next;
           dlg.close();
@@ -464,21 +478,72 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       add(gems[i][0], gems[i][1]);
     }
   };
-  function DSLWireSocketControls(gem, labelText) {
+  var DSL_NATIVE_SOCK_BTNS = ["ResetGem", "ExtractGemShort", "ExtractGem", "AddGem", "ReplaceGem"];
+  function DSLTrySetStyle(panel, prop, val) {
+    if (!panel || !panel.IsValid()) return;
+    try { panel.style[prop] = val; } catch (e) {}
+  }
+  function DSLResetEthLayout(gem, controls, btn) {
+    if (!controls || !controls.IsValid()) return;
+    if (controls.GetAttributeString("dsl_eth_layout", "") !== "1") return;
+    controls.SetAttributeString("dsl_eth_layout", "");
+    DSLTrySetStyle(controls, "flowChildren", null);
+    DSLTrySetStyle(controls, "height", null);
+    DSLTrySetStyle(controls, "align", null);
+    DSLTrySetStyle(gem, "height", null);
+    DSLTrySetStyle(btn, "align", null);
+  }
+  function DSLRestoreSocketControls(gem) {
     var controls = gem.FindChildrenWithClassTraverse("GemControls")[0];
-    if (!controls || !controls.IsValid()) return null;
-    ["ResetGem", "ExtractGemShort", "ExtractGem", "AddGem", "ReplaceGem"].forEach(function (id) {
+    if (!controls || !controls.IsValid()) return;
+    var ours = controls.FindChildTraverse("DSLGemButton");
+    if (ours && ours.visible) ours.visible = false;
+    var cbtn = controls.FindChildTraverse("DSLEthColorBtn");
+    if (cbtn && cbtn.visible) cbtn.visible = false;
+    DSLResetEthLayout(gem, controls, ours);
+    DSL_NATIVE_SOCK_BTNS.forEach(function (id) {
       var b = controls.FindChildTraverse(id);
-      if (b && b.visible) b.visible = false;
+      if (b && b.GetAttributeString("dsl_hidden", "") === "1") {
+        b.SetAttributeString("dsl_hidden", "");
+        b.visible = true;
+      }
     });
     var unavail = controls.FindChildrenWithClassTraverse("UnavailableButton");
-    for (var u = 0; u < unavail.length; u++) if (unavail[u].visible) unavail[u].visible = false;
+    for (var u = 0; u < unavail.length; u++) {
+      if (unavail[u].GetAttributeString("dsl_hidden", "") === "1") {
+        unavail[u].SetAttributeString("dsl_hidden", "");
+        unavail[u].visible = true;
+      }
+    }
+  }
+  function DSLWireSocketControls(gem, labelText, keepEthColor) {
+    var controls = gem.FindChildrenWithClassTraverse("GemControls")[0];
+    if (!controls || !controls.IsValid()) return null;
+    DSL_NATIVE_SOCK_BTNS.forEach(function (id) {
+      var b = controls.FindChildTraverse(id);
+      if (b && b.visible) {
+        b.SetAttributeString("dsl_hidden", "1");
+        b.visible = false;
+      }
+    });
+    var unavail = controls.FindChildrenWithClassTraverse("UnavailableButton");
+    for (var u = 0; u < unavail.length; u++) {
+      if (unavail[u].visible) {
+        unavail[u].SetAttributeString("dsl_hidden", "1");
+        unavail[u].visible = false;
+      }
+    }
     var ours = controls.FindChildTraverse("DSLGemButton");
     if (!ours) {
       ours = $.CreatePanel("Button", controls, "DSLGemButton");
       ["ButtonBevel", "ButtonPrimary", "Blue", "ModCharge"].forEach(function (c) { ours.AddClass(c); });
       var l = $.CreatePanel("Label", ours, "DSLGemButtonLabel");
       l.style.horizontalAlign = "center";
+    }
+    if (!keepEthColor) {
+      var cbtn = controls.FindChildTraverse("DSLEthColorBtn");
+      if (cbtn && cbtn.visible) cbtn.visible = false;
+      DSLResetEthLayout(gem, controls, ours);
     }
     var lbl = ours.FindChildTraverse("DSLGemButtonLabel");
     if (lbl && lbl.text !== labelText) lbl.text = labelText;
@@ -512,8 +577,11 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
           }
         } else if (box.GetAttributeString("dsl_gem_vis", "") === "1") {
           box.SetAttributeString("dsl_gem_vis", "");
-          box.style.visibility = null;
-          box.style.margin = null;
+          DSLTrySetStyle(box, "visibility", null);
+          DSLTrySetStyle(box, "marginTop", null);
+          DSLTrySetStyle(box, "marginRight", null);
+          DSLTrySetStyle(box, "marginBottom", null);
+          DSLTrySetStyle(box, "marginLeft", null);
         }
       }
     };
@@ -554,11 +622,14 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       var key = names.join("\t");
 
       if (isRare && DSLGemIsPrismatic(gem)) {
-        if (!DSLGems.colors.length) continue;
+        if (!DSLGems.colors.length) {
+          DSLRestoreSocketControls(gem);
+          continue;
+        }
         var pinfo = markPage(page, names);
         if (!isEmpty) pinfo.hasPrism = true;
         var sig = "prism|" + (isEmpty ? "0" : "1") + "|" + key;
-        var controls = DSLWireSocketControls(gem, isEmpty ? addText : repText);
+        var controls = DSLWireSocketControls(gem, isEmpty ? addText : repText, false);
         var btn = controls ? controls.FindChildTraverse("DSLGemButton") : null;
         if (btn && btn.GetAttributeString("dsl_sock_sig", "") !== sig) {
           btn.SetAttributeString("dsl_sock_sig", sig);
@@ -568,13 +639,16 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       }
 
       if (isRare) {
-        if (!DSLEth.gems.length) continue;
+        if (!DSLEth.gems.length) {
+          DSLRestoreSocketControls(gem);
+          continue;
+        }
         var einfoPage = markPage(page, names);
         if (!isEmpty) einfoPage.hasEth = true;
         var epick = DSLEthPickOf(names);
         var einfo = DSLEthInfo(epick[0]);
         var esig = "eth|" + (isEmpty ? "0" : "1") + "|" + epick[0] + "|" + epick[1] + "|" + key;
-        var eControls = DSLWireSocketControls(gem, isEmpty ? addText : repText);
+        var eControls = DSLWireSocketControls(gem, isEmpty ? addText : repText, true);
         var ebtn = eControls ? eControls.FindChildTraverse("DSLGemButton") : null;
         if (ebtn && ebtn.GetAttributeString("dsl_sock_sig", "") !== esig) {
           ebtn.SetAttributeString("dsl_sock_sig", esig);
@@ -583,11 +657,16 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         if (eControls) {
           var showCol = !!(!isEmpty && einfo && einfo[3] && DSLGems.colors.length);
           var cbtn = eControls.FindChildTraverse("DSLEthColorBtn");
-          eControls.style.flowChildren = showCol ? "down" : null;
-          eControls.style.height = showCol ? "fit-children" : null;
-          eControls.style.verticalAlign = showCol ? "center" : null;
-          gem.style.height = showCol ? "fit-children" : null;
-          if (ebtn) ebtn.style.horizontalAlign = showCol ? "right" : null;
+          if (showCol) {
+            eControls.SetAttributeString("dsl_eth_layout", "1");
+            eControls.style.flowChildren = "down";
+            eControls.style.height = "fit-children";
+            eControls.style.verticalAlign = "center";
+            gem.style.height = "fit-children";
+            if (ebtn) ebtn.style.horizontalAlign = "right";
+          } else {
+            DSLResetEthLayout(gem, eControls, ebtn);
+          }
           if (showCol && !cbtn) {
             cbtn = $.CreatePanel("Button", eControls, "DSLEthColorBtn");
             ["ButtonBevel", "ButtonPrimary", "DarkGrey", "ModCharge"].forEach(function (c) { cbtn.AddClass(c); });
@@ -605,14 +684,20 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             cdot.style.borderRadius = "2px";
             cdot.style.border = "1px solid #ffffff44";
             var cl = $.CreatePanel("Label", inner, "");
-            cl.text = /[\u0400-\u04FF]/.test(repText) ? "ЦВЕТ" : (DSLTxt.ethColor || "COLOR");
+            cl.text = DSLTxt.ethColor || "COLOR";
             cl.style.verticalAlign = "center";
             if (ebtn) eControls.MoveChildBefore(cbtn, ebtn);
           }
           if (cbtn) {
             if (cbtn.visible !== showCol) cbtn.visible = showCol;
             if (showCol) {
-              if (ebtn) eControls.MoveChildBefore(cbtn, ebtn);
+              if (ebtn) {
+                var needsMove = true;
+                for (var ci = 0; ci + 1 < eControls.GetChildCount(); ci++) {
+                  if (eControls.GetChild(ci) === cbtn && eControls.GetChild(ci + 1) === ebtn) { needsMove = false; break; }
+                }
+                if (needsMove) eControls.MoveChildBefore(cbtn, ebtn);
+              }
               if (cbtn.GetAttributeString("dsl_eth_item", "") !== key) {
                 cbtn.SetAttributeString("dsl_eth_item", key);
                 (function (n) { cbtn.SetPanelEvent("onactivate", function () { DSLEthColorMenu(root, n); }); })(names.slice());
@@ -640,7 +725,10 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
 
       var npc = DSLKinHeroNpc(page);
       var heroKins = npc ? (DSLKin.gems[npc] || []) : [];
-      if (!heroKins.length) continue;
+      if (!heroKins.length) {
+        DSLRestoreSocketControls(gem);
+        continue;
+      }
       markPage(page, names);
       var kinId = 0;
       if (!isEmpty) {
@@ -658,7 +746,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         }
       }
       var ksig = "kin|" + npc + "|" + kinId + "|" + (isEmpty ? "0" : "1") + "|" + key;
-      var kControls = DSLWireSocketControls(gem, isEmpty ? addText : (kinId > 0 ? extText : repText));
+      var kControls = DSLWireSocketControls(gem, isEmpty ? addText : (kinId > 0 ? extText : repText), false);
       var kbtn = kControls ? kControls.FindChildTraverse("DSLGemButton") : null;
       if (kbtn && kbtn.GetAttributeString("dsl_sock_sig", "") !== ksig) {
         kbtn.SetAttributeString("dsl_sock_sig", ksig);
@@ -666,7 +754,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
           (function (hnpc, n, rid) {
             kbtn.SetPanelEvent("onactivate", function () {
               var next = DSLKinPicksOf(hnpc).filter(function (x) { return x !== rid; });
-              $.Msg("DSL_PICK 0|@kin\t-" + rid + "\t" + hnpc + "\t" + n.join("\t"));
+              $.Msg("DSL_PICK 0|@kin\t-" + rid + "\t" + DSLSanitizeField(hnpc) + "\t" + DSLJoinFields(n));
               $.Msg("DSL_LOG kin -" + rid + " (" + hnpc + ") for " + n.join(" / "));
               DSLKin.session[hnpc] = next;
             });
@@ -712,13 +800,13 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
               (function (n, doEth, doPrism) {
                 extBtn.SetPanelEvent("onactivate", function () {
                   if (doEth) {
-                    $.Msg("DSL_PICK 0|@eth\t-\t" + n.join("\t"));
+                    $.Msg("DSL_PICK 0|@eth\t-\t" + DSLJoinFields(n));
                     $.Msg("DSL_LOG eth - for " + n.join(" / "));
                     for (var i = 0; i < n.length; i++) DSLEth.session[n[i].toLowerCase()] = [0, ""];
                     if (typeof DSLClearGlows === "function") DSLClearGlows();
                   }
                   if (doPrism) {
-                    $.Msg("DSL_PICK 0|@gem\t-\t" + n.join("\t"));
+                    $.Msg("DSL_PICK 0|@gem\t-\t" + DSLJoinFields(n));
                     $.Msg("DSL_LOG gem - for " + n.join(" / "));
                     for (var j = 0; j < n.length; j++) DSLGems.session[n[j].toLowerCase()] = "";
                   }

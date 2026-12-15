@@ -341,6 +341,7 @@ const LEGACY_KINETIC_HEROES: &[(u32, &str)] = &[
 
 /// Parses key->value localization tokens from a Dota localization file (`dota_english.txt` / `dota_russian.txt`).
 pub fn parse_loc_map(bytes: &[u8]) -> HashMap<String, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let mut out = HashMap::new();
     let mut key: Option<&[u8]> = None;
     let mut depth = 0usize;

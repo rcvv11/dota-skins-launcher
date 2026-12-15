@@ -1211,7 +1211,8 @@ void main() {
     // to OpenGL's increasing [-1,1] depth range. Keep unbiased XY/W and world
     // position so size, perspective interpolation and feathering do not move.
     vec4 depth_pos = u_mvp * vec4(a_pos + u_depth_offset, 1.0);
-    gl_Position.z = min(depth_pos.z/depth_pos.w*gl_Position.w,
+    float safe_dw = abs(depth_pos.w) > 1e-5 ? depth_pos.w : (depth_pos.w < 0.0 ? -1e-5 : 1e-5);
+    gl_Position.z = min(depth_pos.z/safe_dw*gl_Position.w,
         max(gl_Position.z,0.998*gl_Position.w));
 }
 "#;
@@ -1357,12 +1358,15 @@ void main() {
     float a = tex.a * v_col.a;
     if (u_has_scene_depth != 0 && abs(u_feather.y-u_feather.x)>0.000001) {
         float depth = texelFetch(u_scene_depth,ivec2(gl_FragCoord.xy),0).r;
-        float scene_z = u_depth_projection.y/(depth*2.0-1.0+u_depth_projection.x);
-        float particle_z = 1.0/gl_FragCoord.w;
-        // Native spritecard measures world-space separation along the pixel ray,
-        // rather than subtracting nonlinear window-space depth values.
-        float separation = abs(scene_z/particle_z-1.0)*length(v_world_pos-u_fx_eye);
-        a *= clamp((separation-u_feather.x)/(u_feather.y-u_feather.x),0.0,1.0);
+        float denom = depth*2.0-1.0+u_depth_projection.x;
+        if (abs(denom) > 1e-6 && gl_FragCoord.w > 1e-6) {
+            float scene_z = u_depth_projection.y/denom;
+            float particle_z = 1.0/gl_FragCoord.w;
+            // Native spritecard measures world-space separation along the pixel ray,
+            // rather than subtracting nonlinear window-space depth values.
+            float separation = abs(scene_z/particle_z-1.0)*length(v_world_pos-u_fx_eye);
+            a *= clamp((separation-u_feather.x)/(u_feather.y-u_feather.x),0.0,1.0);
+        }
     }
     if (a <= 0.0 && (u_blend_ctrl >= 0.0 || u_is_mod2x != 0)) discard;
     if (u_is_mod2x != 0) {
@@ -1726,7 +1730,7 @@ void main() {
     float spec_angle = clamp(dot(l, reflected), 0.0, 1.0);
     vec3 specular_light;
     if (u_has_specular_warp != 0) specular_light = texture(u_specular_warp, vec2(spec_angle, exponent_mask)).rgb * u_sun_color;
-    else specular_light = pow(max(spec_angle, 0.001), exponent_mask * u_spec_exp)
+    else specular_light = pow(max(spec_angle, 0.001), max(exponent_mask * u_spec_exp, 1e-4))
         * clamp(ndl, 0.0, 1.0) * u_sun_color;
     specular_light *= u_spec_scale;
     vec3 environment = vec3(0.0);
@@ -1748,7 +1752,7 @@ void main() {
     if (u_tint_affects_lighting != 0) result *= linear_tint;
 
     float alpha = color.a * u_opacity_scale;
-    if (u_alpha_angle_enabled != 0) alpha *= pow(abs(dot(n, normalize_or(u_camera_direction,-v))), u_alpha_angle_power);
+    if (u_alpha_angle_enabled != 0) alpha *= pow(max(abs(dot(n, normalize_or(u_camera_direction,-v))), 1e-4), max(u_alpha_angle_power, 1e-4));
     alpha *= mix(1.0, fresnel.b, u_fresnel_modulates_alpha);
     result *= mix(1.0, alpha, u_premultiplied_alpha);
     // Hero GBuffer self-illum bloom (hero_pc_50_ps/ps-009-927072a2.asm + bloom_dota_pc_50_ps):
@@ -3042,7 +3046,7 @@ fn spawn_load(
     let state = Arc::new(Mutex::new(Load::Working(crate::tr!("Чтение моделей из игры…", "Reading models from the game…"))));
     let worker_state = Arc::downgrade(&state);
     let ctx = ctx.clone();
-    std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name("model-preview".into())
         .spawn(move || {
             // Superseded pages/presets drop their state. Skip their queued
@@ -3064,8 +3068,12 @@ fn spawn_load(
                 }
                 ctx.request_repaint();
             }
-        })
-        .ok();
+        });
+    if let Err(e) = spawn {
+        if let Ok(mut s) = state.lock() {
+            *s = Load::Failed(format!("thread: {e}"));
+        }
+    }
     state
 }
 
@@ -3342,17 +3350,22 @@ impl Preview {
                     request_animation_frame(ui.ctx());
                 }
 
+                let aspect = if rect.height() > 1.0 && rect.width() > 1.0 {
+                    (rect.width() / rect.height()).clamp(0.1, 10.0)
+                } else {
+                    1.0
+                };
                 let (mut eye,mut target,fov,far,roll) = if let Some(preset) = &self.wardrobe {
                     let frame = preset.camera.gltf_frame();
                     let eye = std::array::from_fn(|i| frame.eye[i]*normalise[0]+normalise[12+i]);
-                    let distance = sub(eye,[0.0;3]).iter().map(|x| x*x).sum::<f32>().sqrt();
+                    let distance = sub(eye,[0.0;3]).iter().map(|x| x*x).sum::<f32>().sqrt().max(1e-6);
                     let target = std::array::from_fn(|i| eye[i]+frame.forward[i]*distance);
                     // Portrait renderer mode-0 FOV policy (client.dll 0x1830fe230 / 0x183d258d0):
                     // PortraitFOV is horizontal for aspect >= 1.0 and vertical for aspect < 1.0.
-                    let vfov = 2.0*((preset.camera.fov_degrees.to_radians()*0.5).tan()/rect.aspect_ratio().max(1.0)).atan();
-                    let eye = fit_wardrobe_eye(eye,frame.forward,frame.up,self.half,vfov,rect.aspect_ratio());
+                    let vfov = 2.0*((preset.camera.fov_degrees.to_radians()*0.5).tan()/aspect.max(1.0)).atan();
+                    let eye = fit_wardrobe_eye(eye,frame.forward,frame.up,self.half,vfov,aspect);
                     let offset = sub(eye,target);
-                    let distance = dot(offset,offset).sqrt();
+                    let distance = dot(offset,offset).sqrt().max(1e-6);
                     let yaw = offset[0].atan2(offset[2])+self.yaw;
                     let pitch = ((offset[1]/distance).clamp(-1.0,1.0).asin()+self.pitch).clamp(-1.45,1.45);
                     let scale = distance*self.distance/DEFAULT_DISTANCE;
@@ -3363,7 +3376,7 @@ impl Preview {
                     (eye,target,vfov,preset.camera.far_s2*0.0254*normalise[0],roll)
                 } else {
                     let direction = [self.pitch.cos()*self.yaw.sin(), self.pitch.sin(), self.pitch.cos()*self.yaw.cos()];
-                    let distance = wardrobe_distance(self.half,direction,rect.aspect_ratio())*self.distance/DEFAULT_DISTANCE;
+                    let distance = wardrobe_distance(self.half,direction,aspect)*self.distance/DEFAULT_DISTANCE;
                     (direction.map(|v| v*distance),[0.0;3],35f32.to_radians(),50.0,0.0)
                 };
                 let cam_fwd = normalize(sub(target, eye));
@@ -3409,7 +3422,8 @@ impl Preview {
                             (eye[1] - normalise[13]) * inv_s,
                             (eye[2] - normalise[14]) * inv_s,
                         ];
-                        (fx.build_batches(cam_pos, cam_right, cam_up, cam_fwd), fx.build_lights())
+                        let tan_half_fov = (fov * 0.5).tan().max(0.05);
+                        (fx.build_batches(cam_pos, cam_right, cam_up, cam_fwd, tan_half_fov), fx.build_lights())
                     } else {
                         (Vec::new(), Vec::new())
                     }

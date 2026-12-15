@@ -60,18 +60,27 @@ fn rel_folder(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// Normalizes a gameinfo line for comparison: collapses whitespace, lowercases.
+/// Normalizes a gameinfo line for comparison: strips `//` comments, collapses whitespace, lowercases.
 fn norm(line: &str) -> String {
-    line.split_whitespace()
+    line.split("//")
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
+fn line_matches_folder(line: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/').to_lowercase();
+    norm(line)
+        .strip_prefix("game ")
+        .is_some_and(|rest| rest.trim().trim_end_matches('/') == folder)
+}
+
 /// Whether `SearchPaths` already contains our entry (`Game <folder>` with or
 /// without the trailing slash).
 fn contains_entry(text: &str, folder: &str) -> bool {
-    let folder = folder.trim_end_matches('/').to_lowercase();
     let mut inside = false;
     for line in text.lines() {
         let n = norm(line);
@@ -84,10 +93,8 @@ fn contains_entry(text: &str, folder: &str) -> bool {
         if n == "}" {
             break;
         }
-        if let Some(rest) = n.strip_prefix("game ") {
-            if rest.trim().trim_end_matches('/') == folder {
-                return true;
-            }
+        if line_matches_folder(line, folder) {
+            return true;
         }
     }
     false
@@ -147,7 +154,7 @@ pub fn ensure(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
             .map_err(|e| crate::trf!("не удалось сделать резервную копию {}: {e}", "could not back up {}: {e}", backup.display()))?;
     }
     let updated = insert_entry(&text, &entry)?;
-    std::fs::write(&path, updated)
+    crate::config::atomic_write(&path, updated.as_bytes())
         .map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))?;
     Ok(crate::trf!("добавлена строка \"{entry}\" в {}", "added the line \"{entry}\" to {}", path.display()))
 }
@@ -161,8 +168,7 @@ pub fn remove(dota_exe: &str, mod_dir: &Path) -> Result<(), String> {
     if !contains_entry(&text, &folder) {
         return Ok(());
     }
-    let entry = format!("Game\t\t\t\t{folder}/");
-    let filtered: Vec<&str> = text.lines().filter(|l| norm(l) != norm(&entry)).collect();
+    let filtered: Vec<&str> = text.lines().filter(|l| !line_matches_folder(l, &folder)).collect();
     let out = join_like(&text, &filtered);
     // Put Valve's own bytes back when nothing but our line differs from the
     // backup taken before the first mount (it also keeps the original CRLF).
@@ -171,7 +177,8 @@ pub fn remove(dota_exe: &str, mod_dir: &Path) -> Result<(), String> {
         .ok()
         .filter(|b| String::from_utf8_lossy(b).lines().eq(out.lines()));
     let bytes = restored.unwrap_or_else(|| out.into_bytes());
-    std::fs::write(&path, bytes).map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))
+    crate::config::atomic_write(&path, &bytes)
+        .map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", path.display()))
 }
 
 /// Old builds wrote overrides to `<root>\dota_skins`, which the game never
@@ -204,7 +211,7 @@ pub fn migrate_legacy_dir(dota_exe: &str, new_mod_dir: &Path) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_entry, insert_entry};
+    use super::{contains_entry, insert_entry, line_matches_folder};
 
     #[test]
     fn nested_mod_dir_is_matched_and_not_duplicated() {
@@ -214,5 +221,9 @@ mod tests {
         let mounted = insert_entry(base, entry).unwrap();
         assert!(contains_entry(&mounted, "mods/dota_skins"));
         assert!(!contains_entry(&mounted, "dota_skins"));
+        // Comments and trailing slashes must be handled consistently.
+        assert!(!contains_entry("\"GameInfo\"\n{\n\tSearchPaths\n\t{\n\t\t// Game mods/dota_skins/\n\t\tGame dota\n\t}\n}\n", "mods/dota_skins"));
+        assert!(line_matches_folder("\tGame\tmods/dota_skins // comment", "mods/dota_skins"));
+        assert!(line_matches_folder("\tGame\tmods/dota_skins/", "mods/dota_skins"));
     }
 }

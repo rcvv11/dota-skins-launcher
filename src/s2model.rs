@@ -183,11 +183,27 @@ impl NativeScene {
     /// to hero and wearable geometry, bounds, skinning palettes, and rig anchors
     /// without rotating the world-space pedestal or portrait camera/lights.
     pub fn set_hero_rotation(&mut self, angles_s2: [f32; 3]) {
-        if angles_s2.iter().all(|a| !a.is_finite() || a.abs() < 1e-6) {
+        let r_s2 = if angles_s2.iter().all(|a| !a.is_finite() || a.abs() < 1e-6) {
+            IDENTITY
+        } else {
+            qangle_matrix_s2(angles_s2)
+        };
+        let prev = self.animator.hero_rot_s2;
+        // Orthogonal transpose = inverse of previous rotation, making repeated calls idempotent.
+        let prev_inv = [
+            prev[0], prev[4], prev[8], 0.0,
+            prev[1], prev[5], prev[9], 0.0,
+            prev[2], prev[6], prev[10], 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let delta_s2 = mul_mat4(&r_s2, &prev_inv);
+        if (delta_s2[0] - 1.0).abs() < 1e-6
+            && (delta_s2[5] - 1.0).abs() < 1e-6
+            && (delta_s2[10] - 1.0).abs() < 1e-6
+        {
             return;
         }
-        let r_s2 = qangle_matrix_s2(angles_s2);
-        let r_gltf = mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &r_s2), &GLTF_TO_S2_ROT);
+        let r_gltf = mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &delta_s2), &GLTF_TO_S2_ROT);
         self.animator.hero_rot_s2 = r_s2;
         self.min = [f32::MAX; 3];
         self.max = [f32::MIN; 3];
@@ -745,17 +761,17 @@ fn load_single_vmdl(
     let lod_masks: Vec<u64> = data_kv
         .get("m_refLODGroupMasks")
         .and_then(Kv3::as_arr)
-        .map(|a| a.iter().map(|v| v.as_f32().unwrap_or(1.0) as u64).collect())
+        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(1)).collect())
         .unwrap_or_default();
     let mesh_group_masks: Vec<u64> = data_kv
         .get("m_refMeshGroupMasks")
         .and_then(Kv3::as_arr)
-        .map(|a| a.iter().map(|v| v.as_f32().unwrap_or(0.0) as u64).collect())
+        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0)).collect())
         .unwrap_or_default();
     let default_mesh_group = data_kv
         .get("m_nDefaultMeshGroupMask")
-        .and_then(Kv3::as_f32)
-        .unwrap_or(0.0) as u64;
+        .and_then(Kv3::as_u64)
+        .unwrap_or(0);
 
     // 6. Decode all selected embedded meshes from CTRL.embedded_meshes.
     let embedded = ctrl_kv
@@ -1105,11 +1121,12 @@ fn apply_idle_pose(res: &ResourceBlocks<'_>, ctrl_kv: &Kv3, skel: &mut Skeleton,
                     // `m_nElementIndexArray` maps bone index -> local channel element index (or -1).
                     // Invert it into `elem_to_skel[local_elem] = Some(skel_bone_idx)`.
                     let idx_arr = ch.get("m_nElementIndexArray").and_then(Kv3::as_arr);
+                    const MAX_ANIM_ELEMS: usize = 65536;
                     let mut max_elem = 0usize;
                     if let Some(ia) = idx_arr {
                         for v in ia {
                             let e = v.as_i32().unwrap_or(-1);
-                            if e >= 0 {
+                            if e >= 0 && (e as usize) < MAX_ANIM_ELEMS {
                                 max_elem = max_elem.max(e as usize + 1);
                             }
                         }
@@ -1118,7 +1135,7 @@ fn apply_idle_pose(res: &ResourceBlocks<'_>, ctrl_kv: &Kv3, skel: &mut Skeleton,
                     if let Some(ia) = idx_arr {
                         for (bi, v) in ia.iter().enumerate() {
                             let e = v.as_i32().unwrap_or(-1);
-                            if e >= 0 {
+                            if e >= 0 && (e as usize) < elem_to_skel.len() {
                                 if let Some(&sk_idx) = agrp_bones.get(bi) {
                                     elem_to_skel[e as usize] = sk_idx;
                                 }
@@ -1555,7 +1572,7 @@ fn parse_mvtx_midx(res: &ResourceBlocks<'_>, em: &Kv3) -> Option<MeshBuffers> {
                 }
             }
 
-            let is_comp = comp || raw.len() != cnt.saturating_mul(stride);
+            let is_comp = comp || raw.len() < cnt.saturating_mul(stride);
             let Some(decoded) = decode_vertex_bytes(raw, cnt, stride, is_comp) else {
                 continue;
             };
@@ -1580,7 +1597,7 @@ fn parse_mvtx_midx(res: &ResourceBlocks<'_>, em: &Kv3) -> Option<MeshBuffers> {
                 .flatten()
                 .unwrap_or(&[]);
 
-            let is_comp = comp || raw.len() != cnt.saturating_mul(stride);
+            let is_comp = comp || raw.len() < cnt.saturating_mul(stride);
             let Some(decoded) = decode_index_bytes(raw, cnt, stride, is_comp) else {
                 continue;
             };
@@ -1816,24 +1833,27 @@ fn extract_mesh_drawcalls(
             let bi_attr = find_attr("BLENDINDICES", 0);
             let bw_attr = find_attr("BLENDWEIGHT", 0);
 
-            // Read raw indices and compact referenced vertex range [min_v ..= max_v].
-            let mut raw_indices = Vec::with_capacity(idx_cnt);
+            // Read raw triangle indices (clamped to index buffer length) and drop entire bad triangles.
+            let avail = ib.count.saturating_sub(start_idx).min(idx_cnt);
+            let tri_count = avail / 3;
+            let mut raw_indices = Vec::with_capacity(tri_count * 3);
             let mut min_v = usize::MAX;
             let mut max_v = 0usize;
-            for k in 0..idx_cnt {
-                let ii = start_idx + k;
-                if ii >= ib.count {
-                    break;
-                }
-                let vi = if ib.stride == 2 {
+            let read_idx = |ii: usize| -> usize {
+                let raw = if ib.stride == 2 {
                     rd_u16(&ib.data, ii * 2).unwrap_or(0) as usize
                 } else {
                     rd_u32(&ib.data, ii * 4).unwrap_or(0) as usize
-                } + base_vert;
-                if vi < pos_attr.0.count {
-                    min_v = min_v.min(vi);
-                    max_v = max_v.max(vi);
-                    raw_indices.push(vi);
+                };
+                raw.saturating_add(base_vert)
+            };
+            for t in 0..tri_count {
+                let base = start_idx + t * 3;
+                let (v0, v1, v2) = (read_idx(base), read_idx(base + 1), read_idx(base + 2));
+                if v0 < pos_attr.0.count && v1 < pos_attr.0.count && v2 < pos_attr.0.count {
+                    min_v = min_v.min(v0).min(v1).min(v2);
+                    max_v = max_v.max(v0).max(v1).max(v2);
+                    raw_indices.extend_from_slice(&[v0, v1, v2]);
                 }
             }
             if raw_indices.len() < 3 || min_v > max_v {
@@ -2186,7 +2206,8 @@ fn load_texture_cached(
     cache: &mut HashMap<String, Option<TexImage>>,
     is_normal: bool,
 ) -> Option<TexImage> {
-    if let Some(cached) = cache.get(tex_key) {
+    let cache_key = if is_normal { format!("n:{tex_key}") } else { tex_key.to_string() };
+    if let Some(cached) = cache.get(&cache_key) {
         return cached.clone();
     }
     let vtex_c = format!("{}_c", norm_res(tex_key));
@@ -2196,7 +2217,7 @@ fn load_texture_cached(
             unpack_dxt5nm_if_needed(rgba);
         }
     }
-    cache.insert(tex_key.to_string(), decoded.clone());
+    cache.insert(cache_key, decoded.clone());
     decoded
 }
 
@@ -2669,31 +2690,31 @@ fn mul_dir(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
 
 #[inline]
 fn rd_u16(b: &[u8], p: usize) -> Option<u16> {
-    let s = b.get(p..p + 2)?;
+    let s = b.get(p..p.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn rd_u32(b: &[u8], p: usize) -> Option<u32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_i32(b: &[u8], p: usize) -> Option<i32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_f32(b: &[u8], p: usize) -> Option<f32> {
-    let s = b.get(p..p + 4)?;
+    let s = b.get(p..p.checked_add(4)?)?;
     Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
 fn rd_u64(b: &[u8], p: usize) -> Option<u64> {
-    let s = b.get(p..p + 8)?;
+    let s = b.get(p..p.checked_add(8)?)?;
     Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 

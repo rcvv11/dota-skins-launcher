@@ -9,198 +9,173 @@ pub const RING_MARK: &str = "// Dota Skins Launcher: emblem ring";
 const RING_PREFIX: &str = "// Dota Skins Launcher:";
 /// The command that makes the ring visible.
 pub const RING_LINE: &str = "r_draw_selected_ring 1";
-
-/// `text` with our block in it when `on`, without it otherwise.
-pub fn with_ring(text: &str, on: bool) -> String {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut kept: Vec<&str> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if line.trim().starts_with(RING_PREFIX) {
-            // Drop the marker and the command under it, if it is ours.
-            if lines.clone().next().is_some_and(|l| l.trim() == RING_LINE) {
-                lines.next();
-            }
-            continue;
-        }
-        if line.trim() == RING_LINE {
-            // A line we did not write (or one whose marker was removed) is still
-            // the same switch; drop it so `on`/`off` are exact.
-            continue;
-        }
-        kept.push(line);
-    }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
-        kept.pop();
-    }
-    if on && !kept.iter().any(|l| l.trim() == RING_LINE) {
-        kept.push(RING_MARK);
-        kept.push(RING_LINE);
-    }
-    if kept.is_empty() {
-        String::new()
-    } else {
-        kept.join(eol) + eol
-    }
-}
-
-/// Writes the ring switch into `<Dota>/game/dota/cfg/autoexec.cfg` when `on`,
-/// takes it out otherwise. Returns `true` when the file changed.
-pub fn keep_ring(game_dir: &Path, on: bool) -> Result<bool, String> {
-    let file = game_dir.join("cfg").join("autoexec.cfg");
-    let text = match std::fs::read(&file) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        // Nothing to remove from a file that does not exist.
-        Err(_) if !on => return Ok(false),
-        Err(_) => String::new(),
-    };
-    let next = with_ring(&text, on);
-    if next == text {
-        return Ok(false);
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| crate::trf!("не удалось создать {}: {e}", "could not create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&file, next).map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", file.display()))?;
-    Ok(true)
-}
-
 /// Writes or removes `cl_weather <type>` in `autoexec.cfg`.
 pub const WEATHER_MARK: &str = "// Dota Skins Launcher - weather";
-
-/// `text` with our weather line set to `weather`, or without it for None.
-pub fn with_weather(text: &str, weather: Option<u32>) -> String {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut kept: Vec<String> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if line.trim() == WEATHER_MARK {
-            if lines.clone().next().is_some_and(|l| l.trim().starts_with("cl_weather")) {
-                lines.next();
-            }
-            continue;
-        }
-        kept.push(line.to_string());
-    }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
-        kept.pop();
-    }
-    if let Some(w) = weather {
-        kept.push(WEATHER_MARK.to_string());
-        kept.push(format!("cl_weather {w}"));
-    }
-    if kept.is_empty() { String::new() } else { kept.join(eol) + eol }
-}
-
-/// Writes or removes the weather line in `<Dota>/game/dota/cfg/autoexec.cfg`.
-pub fn keep_weather(game_dir: &Path, weather: Option<u32>) -> Result<bool, String> {
-    let file = game_dir.join("cfg").join("autoexec.cfg");
-    let text = match std::fs::read(&file) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) if weather.is_none() => return Ok(false),
-        Err(_) => String::new(),
-    };
-    let next = with_weather(&text, weather);
-    if next == text {
-        return Ok(false);
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("не удалось создать {}: {e}", "could not create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&file, next).map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", file.display()))?;
-    Ok(true)
-}
-
 /// Our river vial line: `dota_river_type <1..7>` turns on the chosen river look.
 pub const RIVER_MARK: &str = "// Dota Skins Launcher - river";
-
-pub fn with_river(text: &str, river: Option<u32>) -> String {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut kept: Vec<String> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if line.trim() == RIVER_MARK {
-            if lines.clone().next().is_some_and(|l| l.trim().starts_with("dota_river_type")) {
-                lines.next();
-            }
-            continue;
-        }
-        kept.push(line.to_string());
-    }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
-        kept.pop();
-    }
-    if let Some(r) = river {
-        kept.push(RIVER_MARK.to_string());
-        kept.push(format!("dota_river_type {r}"));
-    }
-    if kept.is_empty() { String::new() } else { kept.join(eol) + eol }
-}
-
-/// Writes or removes the river vial line in `<Dota>/game/dota/cfg/autoexec.cfg`.
-pub fn keep_river(game_dir: &Path, river: Option<u32>) -> Result<bool, String> {
-    let file = game_dir.join("cfg").join("autoexec.cfg");
-    let text = match std::fs::read(&file) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) if river.is_none() => return Ok(false),
-        Err(_) => String::new(),
-    };
-    let next = with_river(&text, river);
-    if next == text {
-        return Ok(false);
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("не удалось создать {}: {e}", "could not create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&file, next).map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", file.display()))?;
-    Ok(true)
-}
-
 /// Toggles `dota_combine_models 0` when the preset contains `skip_model_combine` items.
 pub const COMBINE_MARK: &str = "// Dota Skins Launcher - model combine";
 pub const COMBINE_LINE: &str = "dota_combine_models 0";
 
-/// `text` with our model-combine line when `on`, without it otherwise.
-pub fn with_combine(text: &str, on: bool) -> String {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut kept: Vec<String> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if line.trim() == COMBINE_MARK {
-            if lines.clone().next().is_some_and(|l| l.trim() == COMBINE_LINE) {
-                lines.next();
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn split_byte_lines(bytes: &[u8]) -> (Vec<&[u8]>, &'static [u8]) {
+    let eol: &'static [u8] = if bytes.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' { i - 1 } else { i };
+            lines.push(&bytes[start..end]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        let end = if bytes.ends_with(b"\r") { bytes.len() - 1 } else { bytes.len() };
+        lines.push(&bytes[start..end]);
+    }
+    (lines, eol)
+}
+
+fn join_byte_lines(lines: &[Vec<u8>], eol: &[u8]) -> Vec<u8> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line);
+        out.extend_from_slice(eol);
+    }
+    out
+}
+
+fn with_ring_bytes(bytes: &[u8], on: bool) -> Vec<u8> {
+    let (lines, eol) = split_byte_lines(bytes);
+    let mut kept: Vec<Vec<u8>> = Vec::with_capacity(lines.len() + 2);
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = trim_ascii(lines[idx]);
+        if trimmed.starts_with(RING_PREFIX.as_bytes()) {
+            if lines.get(idx + 1).is_some_and(|l| trim_ascii(l) == RING_LINE.as_bytes()) {
+                idx += 2;
+            } else {
+                idx += 1;
             }
             continue;
         }
-        kept.push(line.to_string());
+        kept.push(lines[idx].to_vec());
+        idx += 1;
     }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+    while kept.last().is_some_and(|l| trim_ascii(l).is_empty()) {
         kept.pop();
     }
-    if on {
-        kept.push(COMBINE_MARK.to_string());
-        kept.push(COMBINE_LINE.to_string());
+    if on && !kept.iter().any(|l| trim_ascii(l) == RING_LINE.as_bytes()) {
+        kept.push(RING_MARK.as_bytes().to_vec());
+        kept.push(RING_LINE.as_bytes().to_vec());
     }
-    if kept.is_empty() { String::new() } else { kept.join(eol) + eol }
+    join_byte_lines(&kept, eol)
 }
 
-pub fn keep_combine_off(game_dir: &Path, on: bool) -> Result<bool, String> {
+fn with_marked_bytes(bytes: &[u8], mark: &str, cmd_prefix: &str, exact_cmd: bool, new_cmd: Option<String>) -> Vec<u8> {
+    let (lines, eol) = split_byte_lines(bytes);
+    let mut kept: Vec<Vec<u8>> = Vec::with_capacity(lines.len() + 2);
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = trim_ascii(lines[idx]);
+        if trimmed == mark.as_bytes() {
+            let next_matches = lines.get(idx + 1).is_some_and(|l| {
+                let t = trim_ascii(l);
+                if exact_cmd { t == cmd_prefix.as_bytes() } else { t.starts_with(cmd_prefix.as_bytes()) }
+            });
+            idx += if next_matches { 2 } else { 1 };
+            continue;
+        }
+        kept.push(lines[idx].to_vec());
+        idx += 1;
+    }
+    while kept.last().is_some_and(|l| trim_ascii(l).is_empty()) {
+        kept.pop();
+    }
+    if let Some(cmd) = new_cmd {
+        kept.push(mark.as_bytes().to_vec());
+        kept.push(cmd.into_bytes());
+    }
+    join_byte_lines(&kept, eol)
+}
+
+fn update_autoexec(game_dir: &Path, skip_if_missing: bool, transform: impl FnOnce(&[u8]) -> Vec<u8>) -> Result<bool, String> {
     let file = game_dir.join("cfg").join("autoexec.cfg");
-    let text = match std::fs::read(&file) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) if !on => return Ok(false),
-        Err(_) => String::new(),
+    let raw = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(_) if skip_if_missing => return Ok(false),
+        Err(_) => Vec::new(),
     };
-    let next = with_combine(&text, on);
-    if next == text {
+    let next = transform(&raw);
+    if next == raw {
         return Ok(false);
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("не удалось создать {}: {e}", "could not create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&file, next).map_err(|e| crate::trf!("не удалось записать {}: {e}", "could not write {}: {e}", file.display()))?;
+    crate::config::atomic_write(&file, &next)?;
     Ok(true)
+}
+
+/// `text` with our block in it when `on`, without it otherwise.
+/// Preserves a user-authored `r_draw_selected_ring 1` that does not carry our marker.
+#[cfg(test)]
+pub fn with_ring(text: &str, on: bool) -> String {
+    String::from_utf8_lossy(&with_ring_bytes(text.as_bytes(), on)).into_owned()
+}
+
+/// `text` with our weather line set to `weather`, or without it for None.
+#[cfg(test)]
+pub fn with_weather(text: &str, weather: Option<u32>) -> String {
+    let cmd = weather.map(|w| format!("cl_weather {w}"));
+    String::from_utf8_lossy(&with_marked_bytes(text.as_bytes(), WEATHER_MARK, "cl_weather", false, cmd)).into_owned()
+}
+
+#[cfg(test)]
+pub fn with_river(text: &str, river: Option<u32>) -> String {
+    let cmd = river.map(|r| format!("dota_river_type {r}"));
+    String::from_utf8_lossy(&with_marked_bytes(text.as_bytes(), RIVER_MARK, "dota_river_type", false, cmd)).into_owned()
+}
+
+/// `text` with our model-combine line when `on`, without it otherwise.
+#[cfg(test)]
+pub fn with_combine(text: &str, on: bool) -> String {
+    let cmd = on.then(|| COMBINE_LINE.to_string());
+    String::from_utf8_lossy(&with_marked_bytes(text.as_bytes(), COMBINE_MARK, COMBINE_LINE, true, cmd)).into_owned()
+}
+
+/// Updates all four launcher-owned directives in `autoexec.cfg` in a single atomic read-modify-write.
+pub fn apply_all(
+    game_dir: &Path,
+    ring: bool,
+    weather: Option<u32>,
+    river: Option<u32>,
+    combine_off: bool,
+) -> Result<bool, String> {
+    let skip_if_missing = !ring && weather.is_none() && river.is_none() && !combine_off;
+    update_autoexec(game_dir, skip_if_missing, |raw| {
+        let b = with_ring_bytes(raw, ring);
+        let b = with_marked_bytes(&b, WEATHER_MARK, "cl_weather", false, weather.map(|w| format!("cl_weather {w}")));
+        let b = with_marked_bytes(&b, RIVER_MARK, "dota_river_type", false, river.map(|r| format!("dota_river_type {r}")));
+        with_marked_bytes(&b, COMBINE_MARK, COMBINE_LINE, true, combine_off.then(|| COMBINE_LINE.to_string()))
+    })
 }
 
 #[cfg(test)]
@@ -233,5 +208,21 @@ mod tests {
         let r = with_river("fps_max 144\n", Some(5));
         assert!(r.contains("dota_river_type 5"));
         assert_eq!(with_river(&r, None), "fps_max 144\n");
+    }
+
+    #[test]
+    fn preserves_user_ring_and_non_utf8_bytes() {
+        let user = "r_draw_selected_ring 1\nfps_max 144\n";
+        // Turning launcher ring off must not delete the user's unmarked line.
+        assert_eq!(with_ring(user, false), user);
+        // Turning launcher ring on must not duplicate it.
+        assert_eq!(with_ring(user, true), user);
+
+        // Non-UTF-8 bytes (e.g. CP1251 comment) survive byte-level edits verbatim.
+        let cp1251 = b"// \xCF\xF0\xE8\xE2\xE5\xF2\nfps_max 144\n";
+        let added = with_marked_bytes(cp1251, WEATHER_MARK, "cl_weather", false, Some("cl_weather 2".into()));
+        assert!(added.starts_with(b"// \xCF\xF0\xE8\xE2\xE5\xF2\n"));
+        let stripped = with_marked_bytes(&added, WEATHER_MARK, "cl_weather", false, None);
+        assert_eq!(stripped, cp1251);
     }
 }

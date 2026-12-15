@@ -248,6 +248,7 @@ pub(super) struct Particle {
     pub(super) base_alpha: f32,
     pub(super) osc_alpha: f32,
     pub(super) alpha: f32,
+    pub(super) base_roll: f32,
     pub(super) roll: f32,
     pub(super) roll_speed: f32,
     pub(super) trail_len: f32,
@@ -422,7 +423,7 @@ pub(super) fn instantiate_system(
         }
     }
     if depth > 0 {
-        apply_pre_emission(kv, &mut cps);
+        apply_pre_emission(kv, &mut cps, rig.entity_scale);
     }
 
     let my_idx = build_emitter(kv, &cps, eff, rig, parent_idx, &mut pak, textures, tex_map)
@@ -499,6 +500,9 @@ pub(super) fn build_emitter(
     let mut seq_max = seq;
     if let Some(inits) = kv.get("m_Initializers").and_then(Kv3::as_arr) {
         for init in inits {
+            if init.get("m_bDisableOperator").and_then(Kv3::as_bool) == Some(true) {
+                continue;
+            }
             if init.get("_class").and_then(Kv3::as_str) == Some("C_INIT_RandomSequence") {
                 if let Some(min_s) = init.get("m_nSequenceMin").and_then(Kv3::as_i32) {
                     seq = min_s;
@@ -664,7 +668,7 @@ pub(super) fn build_emitter(
                     // Source 2 TextureGroup_t defaults an omitted m_hTexture to its built-in soft radial glow
                     // (textures[0]), commonly paired with SPRITECARD_TEXTURE_CHANNEL_MIX_A to mask tiling noise.
                     let texture_idx = match input.get("m_hTexture").and_then(Kv3::as_str).filter(|s| !s.trim().is_empty()) {
-                        Some(path) => load_texture(pak,path,seq,textures,tex_map),
+                        Some(path) => load_texture(pak, &norm_res(path), seq, textures, tex_map),
                         None => 0,
                     };
                     TextureLayerDef {
@@ -1041,6 +1045,8 @@ pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Optio
         .and_then(|k| rig.item_bones.get(k))
         .unwrap_or(&rig.hero_bones);
     let primary_skin = item_key.and_then(|k| rig.item_skin_mats.get(k));
+    let mut item_skin_keys: Vec<&String> = rig.item_skin_mats.keys().collect();
+    item_skin_keys.sort();
     let lookup_skin_mat = |bname: &str| -> Option<Mat4> {
         if let Some(m) = primary_skin.and_then(|sm| lookup_bone(sm, bname)) {
             return Some(m);
@@ -1048,8 +1054,8 @@ pub(super) fn skin_snapshot(snap: &SnapshotData, rig: &ModelRig, item_key: Optio
         if let Some(m) = lookup_bone(&rig.hero_skin_mats, bname) {
             return Some(m);
         }
-        for sm in rig.item_skin_mats.values() {
-            if let Some(m) = lookup_bone(sm, bname) {
+        for k in &item_skin_keys {
+            if let Some(m) = rig.item_skin_mats.get(*k).and_then(|sm| lookup_bone(sm, bname)) {
                 return Some(m);
             }
         }
@@ -1268,10 +1274,12 @@ pub(super) fn parse_initializer(
             let cp = init.get("m_nControlPointNumber").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
             let min = init.get("m_vecMin").and_then(Kv3::as_vec3).unwrap_or([-10.0; 3]);
             let max = init.get("m_vecMax").and_then(Kv3::as_vec3).unwrap_or([10.0; 3]);
+            let a = s2_world_to_gltf(min);
+            let b = s2_world_to_gltf(max);
             st.spawn_shape = SpawnShape::Box {
                 cp,
-                min: [min[0] * S2_SCALE, min[1] * S2_SCALE, min[2] * S2_SCALE],
-                max: [max[0] * S2_SCALE, max[1] * S2_SCALE, max[2] * S2_SCALE],
+                min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
             };
         }
         "C_INIT_CreateOnModel" | "C_INIT_CreateOnModelAtHeight" => {
@@ -1725,9 +1733,9 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
                 .and_then(Kv3::as_f32)
                 .unwrap_or(0.25)
                 .clamp(0.05, 0.95);
-            // In Source 2: FadeOutSimple uses `m_flFadeOutTime` as fraction from end (default 0.25 -> starts at 0.75);
-            // FadeOut uses `m_flFadeOutTimeMin` as fraction from end.
-            let start = if class == "C_OP_FadeOut" && t > 0.5 { t } else { (1.0 - t).clamp(0.05, 0.95) };
+            // In Source 2 both FadeOutSimple (`m_flFadeOutTime`) and FadeOut (`m_flFadeOutTimeMin`)
+            // measure duration from the end of lifetime, so fade-out starts at `1.0 - t`.
+            let start = (1.0 - t).clamp(0.05, 0.95);
             st.fade_out_start = st.fade_out_start.min(start);
         }
         "C_OP_FadeAndKill" => {
@@ -2079,7 +2087,7 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
                 let freq = freq_min.max(freq_max).clamp(0.5, 8.0);
                 let amp = (rate * S2_SCALE).min(0.25);
                 st.osc_radii.push((amp, freq));
-            } else if field == 7 || field == 16 {
+            } else if field == 7 || (field == 16 && st.osc_alpha.is_none()) {
                 let osc_mult = op.get("m_flOscMult").and_then(Kv3::as_f32).unwrap_or(2.0);
                 let osc_add = op.get("m_flOscAdd").and_then(Kv3::as_f32).unwrap_or(0.5);
                 st.osc_alpha = Some(OscScalarOp {

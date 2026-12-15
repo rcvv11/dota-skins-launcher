@@ -115,16 +115,14 @@ fn pick(seqs: &Sequences, activity: &str, modifier: &str) -> Vec<String> {
         .collect()
 }
 
-/// Taunt sequences of `models`, remembered in `cache\taunt_sequences.txt`
-/// (reset when the game's pak changes).
-fn sequences_cached(pak: &Path, models: &[String]) -> HashMap<String, Sequences> {
-    let path = crate::config::app_dir().join("cache").join("taunt_sequences.txt");
-    let stamp = std::fs::metadata(pak).map(|m| format!("native-v1|{}|{:?}", m.len(), m.modified().ok())).unwrap_or_default();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_taunt_cache_file(path: &Path, stamp: &str) -> HashMap<String, Sequences> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut lines = text.lines();
     // model TAB sequence TAB activity,activity TAB index  (a model with no taunts: model TAB TAB)
     let mut cache: HashMap<String, Sequences> = HashMap::new();
-    if lines.next() == Some(stamp.as_str()) {
+    if lines.next() == Some(stamp) {
         for l in lines {
             let mut f = l.split('\t');
             let (Some(model), Some(seq), Some(acts)) = (f.next(), f.next(), f.next()) else { continue };
@@ -135,12 +133,26 @@ fn sequences_cached(pak: &Path, models: &[String]) -> HashMap<String, Sequences>
             }
         }
     }
+    cache
+}
+
+/// Taunt sequences of `models`, remembered in `cache\taunt_sequences.txt`
+/// (reset when the game's pak changes).
+fn sequences_cached(pak: &Path, models: &[String]) -> HashMap<String, Sequences> {
+    let path = crate::config::app_dir().join("cache").join("taunt_sequences.txt");
+    let stamp = std::fs::metadata(pak).map(|m| format!("native-v1|{}|{:?}", m.len(), m.modified().ok())).unwrap_or_default();
+    let mut cache = {
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_taunt_cache_file(&path, &stamp)
+    };
     let mut missing: Vec<String> =
         models.iter().map(|m| m.to_ascii_lowercase()).filter(|m| !cache.contains_key(m)).collect();
     missing.sort();
     missing.dedup();
     if !missing.is_empty() {
         let Some(found) = read_sequences(pak, &missing) else { return cache };
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cache = read_taunt_cache_file(&path, &stamp);
         for m in &missing {
             cache.insert(m.clone(), found.get(m).cloned().unwrap_or_default());
         }
@@ -153,8 +165,7 @@ fn sequences_cached(pak: &Path, models: &[String]) -> HashMap<String, Sequences>
                 out.push_str(&format!("{model}\t{name}\t{}\t{index}\n", acts.join(",")));
             }
         }
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(&path, out);
+        let _ = crate::config::atomic_write(&path, out.as_bytes());
     }
     cache
 }

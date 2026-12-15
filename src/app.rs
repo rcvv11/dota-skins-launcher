@@ -1200,10 +1200,7 @@ impl LauncherApp {
         }
         if let Some(game_dir) = vpk::game_dir_from_exe(&dota) {
             for r in [
-                crate::autoexec::keep_ring(&game_dir, false).map(|_| ()),
-                crate::autoexec::keep_weather(&game_dir, None).map(|_| ()),
-                crate::autoexec::keep_river(&game_dir, None).map(|_| ()),
-                crate::autoexec::keep_combine_off(&game_dir, false).map(|_| ()),
+                crate::autoexec::apply_all(&game_dir, false, None, None, false).map(|_| ()),
                 crate::gsi::remove_cfg(&game_dir),
             ] {
                 if let Err(e) = r {

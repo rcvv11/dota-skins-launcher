@@ -205,9 +205,8 @@ fn search_paths(gameinfo: &str) -> Result<String, String> {
 fn with_folder(block: &str) -> Result<String, String> {
     let mut out = Vec::new();
     let (mut game, mut modp) = (false, false);
-    for line in block.split("\r\n").flat_map(|l| l.split('\n')) {
-        let line = line.trim_end_matches('\r');
-        let words: Vec<&str> = line.split('/').next().unwrap_or("").split_whitespace().collect();
+    for line in block.lines() {
+        let words: Vec<&str> = line.split("//").next().unwrap_or("").split_whitespace().collect();
         let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
         if !game && words == ["Game", "dota"] {
             out.push(format!("{indent}Game\t\t\t\t{FOLDER}\t\t// {MARKER}"));
@@ -227,31 +226,37 @@ fn with_folder(block: &str) -> Result<String, String> {
 
 /// The branch file with the block at the end of its FileSystem section.
 fn insert_block(branch: &str, block: &str) -> Result<String, String> {
+    let eol = if branch.contains("\r\n") { "\r\n" } else { "\n" };
     let at = branch.find("FileSystem").ok_or(crate::tr!("gameinfo_branchspecific.gi: нет блока FileSystem", "gameinfo_branchspecific.gi: no FileSystem block"))?;
     let (_, close) = block_end(branch, at).ok_or(crate::tr!("gameinfo_branchspecific.gi: блок FileSystem не закрыт", "gameinfo_branchspecific.gi: FileSystem block is not closed"))?;
     let head = branch[..close].trim_end_matches([' ', '\t']);
     let body: Vec<String> = block
-        .split("\r\n")
+        .lines()
         .map(|l| if l.trim().is_empty() { String::new() } else { format!("\t\t{}", l.trim()) })
         .collect();
-    Ok(format!("{head}\t\t// {MARKER}\r\n{}\r\n\t{}", body.join("\r\n"), &branch[close..]))
+    Ok(format!("{head}\t\t// {MARKER}{eol}{}{eol}\t{}", body.join(eol), &branch[close..]))
 }
 
 /// The branch file without our block, as Steam shipped it: everything from our
 /// leading marker line to the end of our SearchPaths block comes out, and the
 /// FileSystem section gets back its "\r\n\t" before the closing brace.
 fn strip_branch(branch: &str) -> String {
-    let lead = format!("\t\t// {MARKER}\r\n");
-    let Some(start) = branch.find(&lead) else { return branch.to_string() };
+    let eol = if branch.contains("\r\n") { "\r\n" } else { "\n" };
+    let lead_crlf = format!("\t\t// {MARKER}\r\n");
+    let lead_lf = format!("\t\t// {MARKER}\n");
+    let Some(start) = branch.find(&lead_crlf).or_else(|| branch.find(&lead_lf)) else {
+        return branch.to_string();
+    };
     let Some(sp) = branch[start..].find("SearchPaths").map(|o| start + o) else { return branch.to_string() };
     let Some((_, close)) = block_end(branch, sp) else { return branch.to_string() };
     let rest = branch[close + 1..].trim_start_matches(['\r', '\n', ' ', '\t']);
-    format!("{}\r\n\t{rest}", branch[..start].trim_end_matches(['\r', '\n', ' ', '\t']))
+    format!("{}{eol}\t{rest}", branch[..start].trim_end_matches(['\r', '\n', ' ', '\t']))
 }
 
 /// The signature list without our lines (they come after the DIGEST line).
 fn strip_signatures(text: &str) -> String {
-    let lines: Vec<&str> = text.split("\r\n").collect();
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = text.lines().collect();
     let Some(digest) = lines.iter().position(|l| l.starts_with("DIGEST:")) else { return text.to_string() };
     let mut kept: Vec<&str> = lines
         .iter()
@@ -262,7 +267,7 @@ fn strip_signatures(text: &str) -> String {
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
     }
-    kept.join("\r\n") + "\r\n"
+    kept.join(eol) + eol
 }
 
 /// `...\gameinfo_branchspecific.gi~SHA1:<hex>;CRC:<hex>` (CRC little-endian).
@@ -315,4 +320,31 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_mount_and_strip_support_lf_crlf_and_comments() {
+        let search_paths = "SearchPaths\n{\n\tGame\t\t\t\tdota/sub // comment\n\tGame\t\t\t\tdota\n\tMod\t\t\t\tdota\n}";
+        let patched_block = with_folder(search_paths).unwrap();
+        assert!(patched_block.contains(FOLDER));
+        assert!(patched_block.contains("dota/sub // comment"));
+        // Only the exact `Game dota` line should trigger insertion, not `dota/sub`.
+        assert_eq!(patched_block.matches(&format!("Game\t\t\t\t{FOLDER}")).count(), 1);
+        assert_eq!(patched_block.matches(&format!("Mod\t\t\t\t{FOLDER}")).count(), 1);
+
+        let branch_lf = "\"GameInfo\"\n{\n\tFileSystem\n\t{\n\t\tSteamAppId\t570\n\t}\n}\n";
+        let mounted_lf = insert_block(branch_lf, &patched_block).unwrap();
+        assert!(mounted_lf.contains(MARKER));
+        assert!(!mounted_lf.contains("\r\n"));
+        assert_eq!(strip_branch(&mounted_lf), branch_lf);
+
+        let branch_crlf = branch_lf.replace('\n', "\r\n");
+        let mounted_crlf = insert_block(&branch_crlf, &patched_block).unwrap();
+        assert!(mounted_crlf.contains("\r\n"));
+        assert_eq!(strip_branch(&mounted_crlf), branch_crlf);
+    }
 }

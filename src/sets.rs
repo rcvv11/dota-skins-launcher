@@ -234,7 +234,7 @@ fn parse_items(text: &[u8]) -> Vec<ItemDef> {
 pub(crate) fn parse_tokens(text: &[u8], out: &mut HashMap<String, Vec<String>>) {
     let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
     let toks = tokenize(text);
-    let mut depth = 0;
+    let mut depth: usize = 0;
     let mut key: Option<&[u8]> = None;
     for t in toks {
         match t {
@@ -243,7 +243,7 @@ pub(crate) fn parse_tokens(text: &[u8], out: &mut HashMap<String, Vec<String>>) 
                 key = None;
             }
             b"}" => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 key = None;
             }
             _ => match key.take() {
@@ -258,5 +258,18 @@ pub(crate) fn parse_tokens(text: &[u8], out: &mut HashMap<String, Vec<String>>) 
                 Some(_) => {}
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tokens_survives_stray_close_braces_and_bom() {
+        let raw = b"\xEF\xBB\xBF} } \"lang\" { \"Tokens\" { \"k1\" \"Hello\" } } }";
+        let mut out = HashMap::new();
+        parse_tokens(raw, &mut out);
+        assert_eq!(out.get("k1").map(Vec::as_slice), Some(&["Hello".to_string()][..]));
     }
 }

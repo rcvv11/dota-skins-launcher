@@ -864,7 +864,13 @@ impl<'a> Lexer<'a> {
                 let start = self.pos;
                 while self.pos < self.bytes.len() {
                     match self.bytes[self.pos] {
-                        b'\\' => self.pos += 2,
+                        b'\\' => {
+                            if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1].is_ascii() {
+                                self.pos += 2;
+                            } else {
+                                self.pos += 1;
+                            }
+                        }
                         b'"' => break,
                         _ => self.pos += 1,
                     }
@@ -911,8 +917,8 @@ struct Draft {
     item_quality: Option<String>,
     /// visuals/asset_modifier blocks of type "model": (asset, replacement)
     model_swaps: Vec<(String, String)>,
-    /// asset_modifier block being read: (type, asset, modifier)
-    pending_modifier: (String, String, String),
+    /// asset_modifier block being read: (type, asset, modifier, style)
+    pending_modifier: (String, String, String, Option<u32>),
 }
 
 impl Draft {
@@ -921,13 +927,14 @@ impl Draft {
             "type" => self.pending_modifier.0 = value.to_string(),
             "asset" => self.pending_modifier.1 = value.to_string(),
             "modifier" => self.pending_modifier.2 = value.to_string(),
+            "style" => self.pending_modifier.3 = value.trim().parse::<u32>().ok(),
             _ => {}
         }
     }
 
     fn modifier_done(&mut self) {
-        let (kind, asset, modifier) = std::mem::take(&mut self.pending_modifier);
-        if !modifier.ends_with(".vmdl") {
+        let (kind, asset, modifier, style) = std::mem::take(&mut self.pending_modifier);
+        if style.is_some_and(|s| s != 0) || !modifier.ends_with(".vmdl") {
             return;
         }
         // "model": one model replaced by another (e.g. a refit of another slot);

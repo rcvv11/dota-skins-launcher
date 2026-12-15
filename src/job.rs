@@ -546,14 +546,8 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
 
     if let Some(game_dir) = vpk::game_dir_from_exe(&plan.dota_exe) {
         // The emblem effect replaces the selection ring, which is off by default.
-        if let Err(e) = crate::autoexec::keep_ring(&game_dir, plan.emblem.is_some()) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Кольцо эмблемы", "Emblem ring"), e));
-        }
-        if let Err(e) = crate::autoexec::keep_weather(&game_dir, weather) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Погода", "Weather"), e));
-        }
-        if let Err(e) = crate::autoexec::keep_river(&game_dir, river) {
-            skipped.push(crate::extract::Skip::new(crate::tr!("Эликсир реки", "River vial"), e));
+        if let Err(e) = crate::autoexec::apply_all(&game_dir, plan.emblem.is_some(), weather, river, false) {
+            skipped.push(crate::extract::Skip::new("autoexec.cfg", e));
         }
         let _ = gsi::install_cfg(&game_dir);
     }
@@ -703,20 +697,12 @@ fn run_in_memory(
     }
 
     if let Some(game_dir) = vpk::game_dir_from_exe(&plan.dota_exe) {
-        // the DLL shows the emblem on your hero: the selection ring stays the game's own
-        if let Err(e) = crate::autoexec::keep_ring(&game_dir, false) {
-            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Кольцо эмблемы", "Emblem ring"), e));
+        // the DLL shows the emblem on your hero: the selection ring stays the game's own;
+        // weather & river vial are toggled by type; old dota_combine_models lines are cleared.
+        let _ = no_combine;
+        if let Err(e) = crate::autoexec::apply_all(&game_dir, false, weather, river, false) {
+            mem_skipped.push(crate::extract::Skip::new("autoexec.cfg", e));
         }
-        // Weather & river vial: no file to swap, the game turns them on by their type.
-        if let Err(e) = crate::autoexec::keep_weather(&game_dir, weather) {
-            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Погода", "Weather"), e));
-        }
-        if let Err(e) = crate::autoexec::keep_river(&game_dir, river) {
-            mem_skipped.push(crate::extract::Skip::new(crate::tr!("Эликсир реки", "River vial"), e));
-        }
-        // dota_combine_models is not a console variable in the release game: the line
-        // did nothing. Kept only to take an old line out of autoexec.cfg.
-        let _ = (no_combine, crate::autoexec::keep_combine_off(&game_dir, false));
         let _ = gsi::install_cfg(&game_dir);
     }
 
