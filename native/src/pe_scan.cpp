@@ -11,7 +11,7 @@ const Section* g_clientRdata = nullptr;
 const Section* g_clientData = nullptr;
 ItemHostOffsets g_ih{};
 int g_unitNameOffset = -1;
-int g_heroIndex = -1;
+std::atomic<int> g_heroIndex{-1};
 SRWLOCK g_heroLock = SRWLOCK_INIT;
 std::string g_heroUnit;
 
@@ -70,7 +70,7 @@ uint8_t* FindRipRef(const Section& text, const uint8_t* target) {
     for (size_t i = 0; i + 7 <= text.size; i++) {
         uint8_t* p = text.start + i;
         if ((p[0] == 0x48 || p[0] == 0x4C) && (p[1] == 0x8D || p[1] == 0x8B) && (p[2] & 0xC7) == 0x05 &&
-            p + 7 + *reinterpret_cast<int32_t*>(p + 3) == target) {
+            p + 7 + ReadAt<int32_t>(p, 3) == target) {
             return p;
         }
     }
@@ -81,7 +81,7 @@ uint8_t* FindCallTo(const Section& text, const uint8_t* target) {
     if (!target) return nullptr;
     for (size_t i = 0; i + 5 <= text.size; i++) {
         uint8_t* p = text.start + i;
-        if (p[0] == 0xE8 && p + 5 + *reinterpret_cast<int32_t*>(p + 1) == target) return p;
+        if (p[0] == 0xE8 && p + 5 + ReadAt<int32_t>(p, 1) == target) return p;
     }
     return nullptr;
 }
@@ -112,7 +112,7 @@ uint8_t* CallAfter(uint8_t* from, size_t len, const uint8_t* pattern, size_t n) 
     if (!from || !pattern || len == 0 || n == 0) return nullptr;
     for (size_t i = 0; i < len; i++) {
         uint8_t* p = from + i;
-        if (memcmp(p, pattern, n) == 0) return p + n + 4 + *reinterpret_cast<int32_t*>(p + n);
+        if (memcmp(p, pattern, n) == 0) return p + n + 4 + ReadAt<int32_t>(p, n);
     }
     return nullptr;
 }
@@ -249,14 +249,14 @@ uint8_t* BindingImpl(const Section& text, const Section& rdata, const char* name
     for (size_t i = 0; s && i + 7 <= text.size; i++) {
         uint8_t* p = text.start + i;
         if (!((p[0] == 0x48 || p[0] == 0x4C) && p[1] == 0x8D && (p[2] & 0xC7) == 0x05 &&
-              p + 7 + *reinterpret_cast<int32_t*>(p + 3) == s)) {
+              p + 7 + ReadAt<int32_t>(p, 3) == s)) {
             continue;
         }
         if (i < 7) continue;
         uint8_t* floor = (i >= 0x28) ? (p - 0x28) : text.start;
         for (uint8_t* q = p - 7; q >= floor; q--) {
             if (q[0] != 0x48 || q[1] != 0x8D || q[2] != 0x05) continue;
-            uint8_t* impl = q + 7 + *reinterpret_cast<int32_t*>(q + 3);
+            uint8_t* impl = q + 7 + ReadAt<int32_t>(q, 3);
             if (impl >= text.start && impl < text.start + text.size) return impl;
             break;
         }
@@ -332,7 +332,7 @@ bool IsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>
     auto it = seen.find(vt);
     if (it != seen.end()) return it->second;
     bool is = false;
-    const uint8_t* col = IsReadableMem(vt - 8, 8) ? *reinterpret_cast<const uint8_t* const*>(vt - 8) : nullptr;
+    const uint8_t* col = IsReadableMem(vt - 8, 8) ? ReadAt<const uint8_t*>(vt - 8, 0) : nullptr;
     if (col && IsReadableMem(col, 0x18) && ReadAt<uint32_t>(col, 0) == 1) {
         const uint8_t* base = col - ReadAt<int32_t>(col, 0x14);
         const uint8_t* hier = base + ReadAt<int32_t>(col, 0x10);
@@ -342,7 +342,7 @@ bool IsA(const void* obj, const char* cls, std::unordered_map<const void*, bool>
             for (uint32_t i = 0; i < n && i < 64 && IsReadableMem(bases + i, 4); i++) {
                 const uint8_t* bcd = base + bases[i];
                 if (!IsReadableMem(bcd, 4)) break;
-                const char* name = reinterpret_cast<const char*>(base + *reinterpret_cast<const int32_t*>(bcd) + 0x10);
+                const char* name = reinterpret_cast<const char*>(base + ReadAt<int32_t>(bcd, 0) + 0x10);
                 if (IsReadableMem(name, 1) && strcmp(name, cls) == 0) {
                     is = true;
                     break;
@@ -369,7 +369,8 @@ std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut) {
         return {};
     }
     if (nodeOut) *nodeOut = node;
-    const char* name = ReadAt<const char*>(node, static_cast<size_t>(g_ih.modelState + g_ih.modelName));
+    const size_t nameOff = static_cast<size_t>(g_ih.modelState + g_ih.modelName);
+    const char* name = ReadAt<const char*>(node, nameOff);
     if (!PlausiblePtr(name) || !name[0]) return {};
     auto cached = modelCache.find(name);
     if (cached != modelCache.end() && strcmp(cached->second.first.c_str(), name) == 0) {

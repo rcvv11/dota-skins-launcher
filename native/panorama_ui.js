@@ -1,5 +1,10 @@
 if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemNote: "Only you see the gem: the item on your account does not change.", ethNone: "No ethereal gem", ethColor: "COLOR", ethColorDefault: "Default color", kinNone: "Remove gem", addGem: "ADD GEM", replaceGem: "REPLACE GEM", extractGem: "EXTRACT GEM" };
 (function () {
+  var dslIpc = (typeof DSL_IPC === "string") ? DSL_IPC : "";
+  if (typeof DSL_IPC !== "undefined") DSL_IPC = "";
+  function DSLSend(cmd) {
+    if (dslIpc) $.Msg(dslIpc + cmd);
+  }
   var ctx = $.GetContextPanel();
   if (!ctx) return;
   var root = ctx;
@@ -51,8 +56,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     pb.SetAttributeString("dsl_persona", "1");
     var send = function (on) {
       var name = DSLSanitizeField(nameOf());
-      $.Msg("DSL_LOG persona " + (on ? "on" : "off") + " for " + name);
-      $.Msg("DSL_PICK 0|@persona\t" + name + "\t" + (on ? "on" : "off"));
+      DSLSend("LOG persona " + (on ? "on" : "off") + " for " + name);
+      DSLSend("PICK 0|@persona\t" + name + "\t" + (on ? "on" : "off"));
     };
     pb.SetPanelEvent("onactivate", function () { send(true); });
     if (pc) pc.SetPanelEvent("onactivate", function () { send(true); });
@@ -374,8 +379,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         key ? ", <font color='#8847ff'>Mythical</font>" : "",
         key === cur ? "1px solid #ffffff40" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@gem\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
-          $.Msg("DSL_LOG gem " + (key || "-") + " for " + names.join(" / "));
+          DSLSend("PICK 0|@gem\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
+          DSLSend("LOG gem " + (key || "-") + " for " + names.join(" / "));
           for (var n = 0; n < names.length; n++) DSLGems.session[names[n].toLowerCase()] = key;
           dlg.close();
         }
@@ -400,8 +405,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         id ? ", <font color='#8650ac'>Unusual</font>" : "",
         id === curId ? "1px solid #88d4ff88" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@eth\t" + (id ? String(id) : "-") + "\t" + DSLJoinFields(names));
-          $.Msg("DSL_LOG eth " + (id ? String(id) : "-") + " for " + names.join(" / "));
+          DSLSend("PICK 0|@eth\t" + (id ? String(id) : "-") + "\t" + DSLJoinFields(names));
+          DSLSend("LOG eth " + (id ? String(id) : "-") + " for " + names.join(" / "));
           var next = id ? [id, colorable ? curCol : ""] : [0, ""];
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = next;
           if (typeof DSLClearGlows === "function") DSLClearGlows();
@@ -429,7 +434,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         null,
         key === curCol ? "1px solid #ffffff40" : "1px solid #ffffff06",
         function () {
-          $.Msg("DSL_PICK 0|@ethcol\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
+          DSLSend("PICK 0|@ethcol\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = [curId, key];
           if (typeof DSLClearGlows === "function") DSLClearGlows();
           dlg.close();
@@ -465,8 +470,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             op = "+" + id;
             if (next.indexOf(id) < 0) next.push(id);
           }
-          $.Msg("DSL_PICK 0|@kin\t" + op + "\t" + DSLSanitizeField(npc) + "\t" + DSLJoinFields(names));
-          $.Msg("DSL_LOG kin " + op + " (" + npc + ") for " + names.join(" / "));
+          DSLSend("PICK 0|@kin\t" + op + "\t" + DSLSanitizeField(npc) + "\t" + DSLJoinFields(names));
+          DSLSend("LOG kin " + op + " (" + npc + ") for " + names.join(" / "));
           DSLKin.session[npc] = next;
           dlg.close();
         }
@@ -754,8 +759,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
           (function (hnpc, n, rid) {
             kbtn.SetPanelEvent("onactivate", function () {
               var next = DSLKinPicksOf(hnpc).filter(function (x) { return x !== rid; });
-              $.Msg("DSL_PICK 0|@kin\t-" + rid + "\t" + DSLSanitizeField(hnpc) + "\t" + DSLJoinFields(n));
-              $.Msg("DSL_LOG kin -" + rid + " (" + hnpc + ") for " + n.join(" / "));
+              DSLSend("PICK 0|@kin\t-" + rid + "\t" + DSLSanitizeField(hnpc) + "\t" + DSLJoinFields(n));
+              DSLSend("LOG kin -" + rid + " (" + hnpc + ") for " + n.join(" / "));
               DSLKin.session[hnpc] = next;
             });
           })(npc, names.slice(), kinId);
@@ -800,14 +805,14 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
               (function (n, doEth, doPrism) {
                 extBtn.SetPanelEvent("onactivate", function () {
                   if (doEth) {
-                    $.Msg("DSL_PICK 0|@eth\t-\t" + DSLJoinFields(n));
-                    $.Msg("DSL_LOG eth - for " + n.join(" / "));
+                    DSLSend("PICK 0|@eth\t-\t" + DSLJoinFields(n));
+                    DSLSend("LOG eth - for " + n.join(" / "));
                     for (var i = 0; i < n.length; i++) DSLEth.session[n[i].toLowerCase()] = [0, ""];
                     if (typeof DSLClearGlows === "function") DSLClearGlows();
                   }
                   if (doPrism) {
-                    $.Msg("DSL_PICK 0|@gem\t-\t" + DSLJoinFields(n));
-                    $.Msg("DSL_LOG gem - for " + n.join(" / "));
+                    DSLSend("PICK 0|@gem\t-\t" + DSLJoinFields(n));
+                    DSLSend("LOG gem - for " + n.join(" / "));
                     for (var j = 0; j < n.length; j++) DSLGems.session[n[j].toLowerCase()] = "";
                   }
                 });
@@ -850,11 +855,11 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
       root.SetAttributeString("dsl_hb", "" + Date.now());
       var inMenu = tryGet(function () { return typeof Game !== "undefined" && Game.GetState() === 0; }, false);
-      if (inMenu !== lastMenu) { lastMenu = inMenu; $.Msg("DSL_MENU " + (inMenu ? 1 : 0)); }
+      if (inMenu !== lastMenu) { lastMenu = inMenu; DSLSend("MENU " + (inMenu ? 1 : 0)); }
       var preGame = false;
       if (!inMenu) {
         preGame = tryGet(function () { return Game.GameStateIsBefore(DOTA_GameState.DOTA_GAMERULES_STATE_PRE_GAME); }, true);
-        if (preGame !== lastPreGame) { lastPreGame = preGame; $.Msg("DSL_PREGAME " + (preGame ? 1 : 0)); }
+        if (preGame !== lastPreGame) { lastPreGame = preGame; DSLSend("PREGAME " + (preGame ? 1 : 0)); }
       } else {
         lastPreGame = null;
         lastHero = "";
@@ -880,9 +885,9 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
               if (Entities.IsRealHero(hs[hi]) && Entities.GetPlayerOwnerID(hs[hi]) === me2) hero = hs[hi];
           }
           var heroKey = hero > 0 ? hero + "|" + DSLHeroName(hero, me2) : "";
-          if (heroKey && heroKey !== lastHero) { lastHero = heroKey; $.Msg("DSL_HERO " + heroKey); }
+          if (heroKey && heroKey !== lastHero) { lastHero = heroKey; DSLSend("HERO " + heroKey); }
         } catch (err) { heroWhy += " error " + err; }
-        if (!lastHero && heroWhy !== lastHeroWhy) { lastHeroWhy = heroWhy; $.Msg("DSL_LOG no hero yet (" + loopKind + "): " + heroWhy); }
+        if (!lastHero && heroWhy !== lastHeroWhy) { lastHeroWhy = heroWhy; DSLSend("LOG no hero yet (" + loopKind + "): " + heroWhy); }
       }
       if (inMenu) {
         try {
@@ -901,9 +906,9 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
               DSLShowNativeGemBadges(page);
             })(hpg);
           }
-        } catch (err) { $.Msg("DSL_LOG persona error " + err); }
+        } catch (err) { DSLSend("LOG persona error " + err); }
         if (loopKind !== "dash" || Date.now() - dslDetailsTicked > 400) {
-          try { DSLGemTick(root); } catch (err) { $.Msg("DSL_LOG gem error " + err); }
+          try { DSLGemTick(root); } catch (err) { DSLSend("LOG gem error " + err); }
         }
       } else if (loopKind === "hud" && preGame) {
         try {
@@ -912,13 +917,13 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             var sn = strat.FindChildTraverse("SelectedHeroName");
             return sn ? sn.text : "";
           });
-        } catch (err) { $.Msg("DSL_LOG strategy persona error " + err); }
+        } catch (err) { DSLSend("LOG strategy persona error " + err); }
       }
-      if (!inActiveMatch || loopKind === "hud") $.Msg("DSL_GTICK " + loopKind);
+      if (!inActiveMatch || loopKind === "hud") DSLSend("GTICK " + loopKind);
       if (loopKind === "dash" && inMenu) DSLGlowTick(); else DSLForgetGlows();
       if (dashHidden) nextDelay = 2.0;
     } catch (e) {
-      $.Msg("DSL_LOG error " + e);
+      DSLSend("LOG error " + e);
     }
     $.Schedule(nextDelay, tick);
   }
@@ -932,7 +937,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         return;
       }
       if (lastMenu !== null) {
-        $.Msg("DSL_TICK " + loopKind + "|" + (DSLTextInputActive(root) ? "1" : "0"));
+        DSLSend("TICK " + loopKind + "|" + (DSLTextInputActive(root) ? "1" : "0"));
       }
       if (lastMenu === false) {
         var pickedHero = tryGet(function () {
@@ -940,7 +945,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         }, "");
         if (pickedHero && pickedHero !== lastPicked && pickedHero.indexOf("npc_dota_hero_") === 0) {
           lastPicked = pickedHero;
-          $.Msg("DSL_PICKED " + pickedHero);
+          DSLSend("PICKED " + pickedHero);
         }
       } else if (lastMenu) {
         lastPicked = "";
@@ -1049,7 +1054,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       glowList = pendingGlows;
       pendingGlows = null;
       glowHostLogged = {};
-      $.Msg("DSL_LOG glows: " + glowList.length);
+      DSLSend("LOG glows: " + glowList.length);
       return;
     }
     var alive = {};
@@ -1126,7 +1131,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             }
             glowFx[key] = { p: p, ent: on, handle: host ? host[1] : -1, gem: gemKey };
             var where = (host ? "item model" : "hero") + "|" + fxs[f];
-            if (!glowHostLogged[where]) { glowHostLogged[where] = true; $.Msg("DSL_LOG glow " + fxs[f] + " on the " + (host ? "item model" : "hero")); }
+            if (!glowHostLogged[where]) { glowHostLogged[where] = true; DSLSend("LOG glow " + fxs[f] + " on the " + (host ? "item model" : "hero")); }
           }
         }
       }
@@ -1135,8 +1140,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       if (!alive[k]) dropGlow(k);
     }
   };
-  $.Msg("DSL_LOOP " + loopKind);
-  $.Msg("DSL_LOG loop started in " + ctx.id + " (" + loopKind + ", root " + root.id + ")");
+  DSLSend("LOOP " + loopKind);
+  DSLSend("LOG loop started in " + ctx.id + " (" + loopKind + ", root " + root.id + ")");
   DSLRefresh = function (quick) {
     try {
       var reloadScenesIn = function (container) {
@@ -1180,12 +1185,12 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
           }
         }
         if (totalReloaded > 0) {
-          $.Msg("DSL_LOG refresh: item page previews reloaded: " + totalReloaded);
+          DSLSend("LOG refresh: item page previews reloaded: " + totalReloaded);
           $.Schedule(0.08, function () { if (lastMenu) DSLGlowTick(); });
           $.Schedule(0.28, function () { if (lastMenu) DSLGlowTick(); });
         }
       }
-    } catch (e) { $.Msg("DSL_LOG refresh: item page error " + e); }
+    } catch (e) { DSLSend("LOG refresh: item page error " + e); }
     var pages = root.FindChildrenWithClassTraverse("DashboardPage");
     for (var i = 0; i < pages.length; i++) {
       var hp = pages[i];

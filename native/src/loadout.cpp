@@ -342,7 +342,7 @@ static void* GlobalItemView(int def) {
 
 static LONG g_quickSent[2] = {-1, -1};
 void MaybeSendQuick(int kind, bool refresh) {
-    void* panel = g_loopPanels[kind];
+    void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if ((!refresh && g_quickSent[kind] == g_quickVersion) || !panel || !g_uiEngine || !g_OrigRunScript) return;
     std::string heroes = "{";
     bool rebuild = false;
@@ -365,10 +365,10 @@ void MaybeSendQuick(int kind, bool refresh) {
     static int runs = 0;
     std::string name = "dota_skins_quick_" + std::to_string(++runs) + ".js";
     g_quickSent[kind] = g_quickVersion;
-    bool before = t_inOurScript;
-    t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
-    t_inOurScript = before;
+    {
+        ScopedBoolGuard scriptGuard(t_inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+    }
 }
 
 static bool ReconcileQuick(const std::vector<WearItem>& loadout, const PersonaTable* table, ULONGLONG appliedAt = 0,
@@ -565,7 +565,7 @@ void PersonaTick(int kind) {
     static LONG built = 0;
     LONG v = g_personaVersion;
     if (!g_OrigGetItemInLoadout || v == built) return;
-    void* panel = g_loopPanels[kind];
+    void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if (!g_uiEngine || !panel || !g_OrigRunScript) return;
     built = v;
     if (!g_inMenu) PreloadPersonaModels();
@@ -695,9 +695,10 @@ void PersonaTick(int kind) {
         script += "if (typeof DSLClearGlows === 'function') DSLClearGlows();";
     if (lookChanged || globalChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame)))
         script += "$.DispatchEvent('DOTALoadoutChanged');";
-    t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
-    t_inOurScript = false;
+    {
+        ScopedBoolGuard scriptGuard(t_inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+    }
 }
 
 
@@ -770,12 +771,12 @@ void ResolvePersonaEvent(const Section& text) {
                                 "E8 ?? ?? ?? ?? 48 8B D8 48 85 C0 74 ?? 0F B7 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 66 89 4B 08");
     if (p) p += 22;
     if (p) {
-        g_UiEngineRef = (void**)(p + 7 + *(int32_t*)(p + 3));
-        g_UiAlloc = (UiAllocFn)(p + 36 + *(int32_t*)(p + 32));
-        g_PersonaSelectedId = (const uint16_t*)(p + 51 + *(int32_t*)(p + 47));
+        g_UiEngineRef = (void**)(p + 7 + ReadAt<int32_t>(p, 3));
+        g_UiAlloc = (UiAllocFn)(p + 36 + ReadAt<int32_t>(p, 32));
+        g_PersonaSelectedId = (const uint16_t*)(p + 51 + ReadAt<int32_t>(p, 47));
         // the event's own vtable: lea rax,<vtable>; mov [rbx],rax (after the panel handle)
         Section rest{p + 58, 0x80};
-        if (uint8_t* v = FindWild(rest, "48 8D 05 ?? ?? ?? ?? 48 89 03")) g_PersonaSelectedVt = v + 7 + *(int32_t*)(v + 3);
+        if (uint8_t* v = FindWild(rest, "48 8D 05 ?? ?? ?? ?? 48 89 03")) g_PersonaSelectedVt = v + 7 + ReadAt<int32_t>(v, 3);
     }
     bool ok = g_UiEngineRef && g_UiAlloc && g_PersonaSelectedId && g_PersonaSelectedVt;
     if (!ok) g_UiAlloc = nullptr;
@@ -790,9 +791,9 @@ void DispatchPersonaSelected(bool persona) {
     uint8_t* ev = (uint8_t*)g_UiAlloc(0x20);
     if (!ev) return;
     memset(ev, 0, 0x20);
-    *(void**)ev = g_PersonaSelectedVt;
-    *(uint16_t*)(ev + 8) = *g_PersonaSelectedId;
-    *(uint64_t*)(ev + 0xC) = 0xFFFFFFFF00000000ull;  // no panel
+    WriteAt<void*>(ev, 0, g_PersonaSelectedVt);
+    WriteAt<uint16_t>(ev, 8, *g_PersonaSelectedId);
+    WriteAt<uint64_t>(ev, 0xC, 0xFFFFFFFF00000000ull);  // no panel
     ev[0x18] = persona ? 1 : 0;
     using DispatchFn = void (*)(void* engine, void** event);
     void* evp = ev;
@@ -814,7 +815,7 @@ static void ResolveEquippedSetTargets(const Section& text, uint8_t* heroLoadoutD
         "45 89 38 41 8B E9 49 8B D8 FF 15 ?? ?? ?? ?? "
         "4C 89 7B 10 44 89 7B 18 44 89 7B 30 44 89 7B 48 "
         "E8 ?? ?? ?? ?? 8B D6 48 8B C8 E8 ?? ?? ?? ??");
-    if (getSet && heroLoadoutData && getSet + 0x60 + *(int32_t*)(getSet + 0x5C) == heroLoadoutData) {
+    if (getSet && heroLoadoutData && getSet + 0x60 + ReadAt<int32_t>(getSet, 0x5C) == heroLoadoutData) {
         size_t rem = (size_t)((text.start + text.size) - getSet);
         size_t scan = rem < 0x500 ? rem : 0x500;
         Section body{getSet, scan};
@@ -824,7 +825,7 @@ static void ResolveEquippedSetTargets(const Section& text, uint8_t* heroLoadoutD
         uint8_t* dtorCall = FindMasked(body, "49 8D 4F 50 E8 ?? ?? ?? ?? 48 8D 8C 24 90 00 00 00 E8 ?? ?? ?? ??");
         if (cacheScan && strideCheck && dtorCall) {
             outGetSet = getSet;
-            outDtor = dtorCall + 22 + *(int32_t*)(dtorCall + 18);
+            outDtor = dtorCall + 22 + ReadAt<int32_t>(dtorCall, 18);
         }
     }
     // CDOTAEconItem::SetItemView
@@ -856,8 +857,8 @@ void ResolvePersonas(const Section& text, const Section& rdata, const Section& d
         "40 53 48 83 EC 40 0F B6 84 24 80 00 00 00 48 8B D9 88 44 24 30 48 8B 44 24 78 48 89 44 24 28 "
         "8B 44 24 70 89 44 24 20 E8 ?? ?? ?? ?? 48 8B 8B D0 00 00 00");
     if (get) {
-        g_inventoryManager = get + 0x2B + *(int32_t*)(get + 0x27);
-        g_HeroLoadoutData = (HeroLoadoutDataFn)(get + 0x33 + *(int32_t*)(get + 0x2F));
+        g_inventoryManager = get + 0x2B + ReadAt<int32_t>(get, 0x27);
+        g_HeroLoadoutData = (HeroLoadoutDataFn)(get + 0x33 + ReadAt<int32_t>(get, 0x2F));
     }
     // the first 17 bytes (to sub rsp) have no RIP-relative instructions
     bool ok = get && g_ItemViewCtor && g_ItemViewInit &&
@@ -871,8 +872,8 @@ void ResolvePersonas(const Section& text, const Section& rdata, const Section& d
         "4C 89 4C 24 20 89 54 24 10 48 89 4C 24 08 55 53 41 54 "
         "48 8D 6C 24 E0 48 81 EC 20 01 00 00 83 39 00 4C 8B E1 41 8B D8 "
         "0F 8E ?? ?? ?? ?? E8 ?? ?? ?? ?? 41 8B 14 24 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??");
-    if (pop && (!g_inventoryManager || pop + 0x3D + *(int32_t*)(pop + 0x39) != g_inventoryManager ||
-                pop + 0x42 + *(int32_t*)(pop + 0x3E) != (uint8_t*)g_HeroLoadoutData))
+    if (pop && (!g_inventoryManager || pop + 0x3D + ReadAt<int32_t>(pop, 0x39) != g_inventoryManager ||
+                pop + 0x42 + ReadAt<int32_t>(pop, 0x3E) != (uint8_t*)g_HeroLoadoutData))
         pop = nullptr;
     bool popOk = pop && InstallHook(pop, (void*)&HookedPopulateHeroLoadout, (void**)&g_OrigPopulateHeroLoadout);
     if (!popOk) g_OrigPopulateHeroLoadout = nullptr;
@@ -880,8 +881,8 @@ void ResolvePersonas(const Section& text, const Section& rdata, const Section& d
         "4C 89 4C 24 20 89 54 24 10 48 89 4C 24 08 41 55 41 56 41 57 "
         "48 81 EC 90 00 00 00 83 39 00 4D 8B E9 45 8B F0 4C 8B F9 "
         "0F 8E ?? ?? ?? ?? 4C 89 64 24 70 E8 ?? ?? ?? ?? 41 8B 17 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??");
-    if (popViews && (!g_inventoryManager || popViews + 0x41 + *(int32_t*)(popViews + 0x3D) != g_inventoryManager ||
-                     popViews + 0x46 + *(int32_t*)(popViews + 0x42) != (uint8_t*)g_HeroLoadoutData))
+    if (popViews && (!g_inventoryManager || popViews + 0x41 + ReadAt<int32_t>(popViews, 0x3D) != g_inventoryManager ||
+                     popViews + 0x46 + ReadAt<int32_t>(popViews, 0x42) != (uint8_t*)g_HeroLoadoutData))
         popViews = nullptr;
     bool popViewsOk = popViews && g_ItemViewInit &&
                       InstallHook(popViews, (void*)&HookedPopulateHeroLoadoutWithViews, (void**)&g_OrigPopulateHeroLoadoutWithViews);
@@ -1064,7 +1065,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
         memcmp(onSearch, kSearchProlog, sizeof(kSearchProlog)) == 0) {
         for (uint8_t* p = callAb - 16; p < callAb; p++) {
             if (p[0] == 0x48 && p[1] == 0x8D && p[2] == 0x95) {
-                g_pickerVecItemsOff = *(int32_t*)(p + 3);
+                g_pickerVecItemsOff = ReadAt<int32_t>(p, 3);
                 break;
             }
         }
@@ -1072,7 +1073,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
             static const uint8_t kVisTest[7] = {0xF6, 0x81, 0x09, 0x01, 0x00, 0x00, 0x10};
             for (uint8_t* p = abRef; p < abRef + 0x400; p++) {
                 if (memcmp(p, kVisTest, sizeof(kVisTest)) == 0 && p[7] == 0x74 && p[9] == 0xE8) {
-                    uint8_t* fn = p + 9 + 5 + *(int32_t*)(p + 10);
+                    uint8_t* fn = p + 9 + 5 + ReadAt<int32_t>(p, 10);
                     if (inText(fn)) g_IsItemVisible = (IsItemVisibleFn)fn;
                     break;
                 }
@@ -1097,7 +1098,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
                 p[15] == 0x02 && p[16] == 0x00 && p[17] == 0x00 && p[18] == 0x00) {
                 for (uint8_t* q = p + 19; q < p + 64 && q + 5 <= nsRef; q++) {
                     if (q[0] == 0xE8) {
-                        uint8_t* tgt = q + 5 + *(int32_t*)(q + 1);
+                        uint8_t* tgt = q + 5 + ReadAt<int32_t>(q, 1);
                         if (inText(tgt + sizeof(kFullSetsProlog)) &&
                             memcmp(tgt, kFullSetsProlog, sizeof(kFullSetsProlog)) == 0)
                             getFullSets = tgt;
@@ -1121,7 +1122,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
     if (actRef && notPub && inText(actRef + 0x350)) {
         for (uint8_t* p = actRef; p < actRef + 0x350; p++) {
             if (p[0] != 0xE8) continue;
-            uint8_t* tgt = p + 5 + *(int32_t*)(p + 1);
+            uint8_t* tgt = p + 5 + ReadAt<int32_t>(p, 1);
             if (!inText(tgt) || !inText(tgt + 0x550)) continue;
             if (memcmp(tgt, kUpdOwnedProlog, sizeof(kUpdOwnedProlog)) != 0) continue;
             uint8_t* npRef = FindRipRef(Section{tgt, 0x550}, notPub);
@@ -1129,7 +1130,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
             // lea rdx,[NotPublic] (7) + lea rcx,[rip+disp32] (7) + call MakePanoramaSymbol (5)
             uint8_t* symCall = npRef + 14;
             if (npRef[7] == 0x48 && npRef[8] == 0x8D && npRef[9] == 0x0D && symCall[0] == 0xE8) {
-                uint8_t* makeSym = symCall + 5 + *(int32_t*)(symCall + 1);
+                uint8_t* makeSym = symCall + 5 + ReadAt<int32_t>(symCall, 1);
                 bool has500 = false;
                 for (uint8_t* v = tgt; v < tgt + 0x450; v++) {
                     if (memcmp(v, kSetHasClass500, sizeof(kSetHasClass500)) == 0) { has500 = true; break; }
@@ -1156,7 +1157,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
     if (lcRef && inText(lcRef + 32)) {
         for (uint8_t* p = lcRef; p < lcRef + 32; p++) {
             if (p[0] == 0x48 && p[1] == 0x8D && p[2] == 0x0D) {
-                lcEvtVar = p + 7 + *(int32_t*)(p + 3);
+                lcEvtVar = p + 7 + ReadAt<int32_t>(p, 3);
                 break;
             }
         }
@@ -1164,10 +1165,10 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
     if (lcEvtVar && updOwned && updOwned >= text.start + 0x30000) {
         for (uint8_t* p = updOwned - 0x30000; p + 7 < updOwned; p++) {
             if (p[0] == 0x0F && p[1] == 0xB7 && p[2] == 0x15 &&
-                p + 7 + *(int32_t*)(p + 3) == lcEvtVar) {
+                p + 7 + ReadAt<int32_t>(p, 3) == lcEvtVar) {
                 for (uint8_t* q = p - 1; q >= p - 28 && q >= text.start; q--) {
                     if (q[0] == 0x48 && q[1] == 0x8D && q[2] == 0x15) {
-                        uint8_t* tgt = q + 7 + *(int32_t*)(q + 3);
+                        uint8_t* tgt = q + 7 + ReadAt<int32_t>(q, 3);
                         if (inText(tgt + sizeof(kCardLoadoutProlog)) &&
                             memcmp(tgt, kCardLoadoutProlog, sizeof(kCardLoadoutProlog)) == 0)
                             cardLoadout = tgt;

@@ -2,17 +2,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace dsl {
 
 template <typename T>
 inline T ReadAt(const void* base, size_t offset) {
-    return *reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(base) + offset);
+    T val{};
+    std::memcpy(&val, reinterpret_cast<const uint8_t*>(base) + offset, sizeof(T));
+    return val;
 }
 
 template <typename T>
 inline void WriteAt(void* base, size_t offset, T value) {
-    *reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(base) + offset) = value;
+    std::memcpy(reinterpret_cast<uint8_t*>(base) + offset, &value, sizeof(T));
 }
 
 template <typename T = uint8_t>
@@ -122,6 +125,23 @@ inline size_t kDefItemSlot                = 0x1B8;  // const char* m_pszItemSlot
 inline size_t kDefTypeFlags               = 0x21C;  // uint8 (0x01 wearable, 0x02 taunt, 0x40 crate, 0x80 key)
 inline size_t kVisualsSkipCombine         = 0x3C;   // uint8 m_bSkipModelCombine
 }  // namespace inventory
+
+// CDOTAAnimState / CAnimationLayer
+namespace anim_layer {
+inline constexpr size_t kStateCount       = 0x00;   // int32 layer count
+inline constexpr size_t kStateArray       = 0x08;   // layer slot table pointer
+inline constexpr size_t kSlotStride       = 0x18;   // per-slot table entry stride
+inline constexpr size_t kSlotLayerPtr     = 0x08;   // CAnimationLayer* inside slot entry
+inline constexpr size_t kSnapOffset       = 0x30;   // start of snapshotted layer block
+inline constexpr size_t kSnapSize         = 0x70;   // size of snapshotted layer block
+inline constexpr size_t kSeq              = 0x38;   // int32 sequence index
+inline constexpr size_t kPrevCycle        = 0x3C;   // float previous cycle
+inline constexpr size_t kCycle            = 0x40;   // float current cycle
+inline constexpr size_t kWeight           = 0x44;   // float blend weight
+inline constexpr size_t kOrder            = 0x58;   // int32 layer order
+inline constexpr size_t kCycleRate        = 0x70;   // float cycle rate
+inline constexpr size_t kDone             = 0x78;   // uint8 finished flag
+}  // namespace anim_layer
 
 }  // namespace off
 }  // namespace dsl

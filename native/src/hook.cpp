@@ -16,8 +16,9 @@ constexpr size_t kAbsJmpLen = 14;  // FF 25 00 00 00 00 <8-byte addr>
 void WriteAbsJmp(uint8_t* at, void* dest) {
     at[0] = 0xFF;
     at[1] = 0x25;
-    *reinterpret_cast<uint32_t*>(at + 2) = 0;
-    *reinterpret_cast<void**>(at + 6) = dest;
+    uint32_t zero = 0;
+    memcpy(at + 2, &zero, sizeof(zero));
+    memcpy(at + 6, &dest, sizeof(dest));
 }
 
 // ModRM + optional SIB + displacement decoder.
@@ -201,6 +202,8 @@ public:
             CloseHandle(snap_);
         }
     }
+
+    bool ok() const { return snap_ != INVALID_HANDLE_VALUE; }
 
     ThreadFreezeGuard(const ThreadFreezeGuard&) = delete;
     ThreadFreezeGuard& operator=(const ThreadFreezeGuard&) = delete;
@@ -395,6 +398,7 @@ bool DecodeX64Insn(const uint8_t* code, X64Insn& out) {
         if (pos + 4 > kMaxInsn) return false;
         out.hasRel32 = true;
         out.dispOff = static_cast<uint8_t>(pos);
+        if (op == 0xE9) out.isTerminator = true;
         pos += 4;
     } else if (op == 0xF6 || op == 0xF7) {
         if (pos >= kMaxInsn) return false;
@@ -404,7 +408,12 @@ bool DecodeX64Insn(const uint8_t* code, X64Insn& out) {
             pos += (op == 0xF6) ? 1 : immSize;
         }
     } else if (op == 0xFE || op == 0xFF) {
+        if (pos >= kMaxInsn) return false;
+        uint8_t reg = (code[pos] >> 3) & 7;
         if (!ParseModRM(code, pos, kMaxInsn, out)) return false;
+        if (op == 0xFF && (reg == 4 || reg == 5)) {
+            out.isTerminator = true;
+        }
     } else if (op == 0xF5 || op == 0xF8 || op == 0xF9 || op == 0xFA || op == 0xFB || op == 0xFC || op == 0xFD) {
         // Flag ops
     } else {
@@ -418,13 +427,35 @@ bool DecodeX64Insn(const uint8_t* code, X64Insn& out) {
 
 uint8_t* FindPattern(HMODULE mod, const uint8_t* sig, size_t sigLen) {
     MODULEINFO mi{};
-    if (!mod || !GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi))) return nullptr;
+    if (!mod || !sig || sigLen == 0 || !GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi))) {
+        return nullptr;
+    }
     auto* base = static_cast<uint8_t*>(mi.lpBaseOfDll);
+    if (mi.SizeOfImage < sizeof(IMAGE_DOS_HEADER)) return nullptr;
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > mi.SizeOfImage) {
+        return nullptr;
+    }
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    const size_t secCount = nt->FileHeader.NumberOfSections;
+    if (reinterpret_cast<uint8_t*>(sec + secCount) > base + mi.SizeOfImage) return nullptr;
+
     uint8_t* found = nullptr;
-    for (size_t i = 0; i + sigLen <= mi.SizeOfImage; i++) {
-        if (memcmp(base + i, sig, sigLen) == 0) {
-            if (found) return nullptr;  // ambiguous pattern
-            found = base + i;
+    for (size_t s = 0; s < secCount; s++, sec++) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const size_t va = sec->VirtualAddress;
+        const size_t len = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (va >= mi.SizeOfImage) continue;
+        const size_t safeLen = std::min(len, mi.SizeOfImage - va);
+        uint8_t* start = base + va;
+        for (size_t i = 0; i + sigLen <= safeLen; i++) {
+            if (memcmp(start + i, sig, sigLen) == 0) {
+                if (found) return nullptr;  // ambiguous pattern
+                found = start + i;
+            }
         }
     }
     return found;
@@ -451,20 +482,40 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
                 target[stolen], target, stolen, wanted);
             return false;
         }
-        if (insn.hasShortBranch) {
-            int8_t rel = static_cast<int8_t>(target[stolen + insn.len - 1]);
-            intptr_t destOff = static_cast<intptr_t>(stolen + insn.len) + rel;
-            if (destOff < 0 || static_cast<size_t>(destOff) >= wanted) {
-                Log("[-] InstallHook: short branch leaves prologue at %p+%zu", target, stolen);
-                return false;
-            }
-        }
         if (insn.hasRipRel || insn.hasRel32) needNear = true;
         insns.push_back(insn);
         stolen += insn.len;
         if (stolen > 32) {
             Log("[-] InstallHook: prologue too large (%zu bytes) at %p", stolen, target);
             return false;
+        }
+    }
+
+    // Validate short branches and RIP/rel32 targets against the final stolen range [0, stolen).
+    {
+        size_t checkOff = 0;
+        const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(target);
+        for (const auto& insn : insns) {
+            if (insn.hasShortBranch) {
+                int8_t rel = static_cast<int8_t>(target[checkOff + insn.len - 1]);
+                intptr_t destOff = static_cast<intptr_t>(checkOff + insn.len) + rel;
+                if (destOff < 0 || static_cast<size_t>(destOff) > stolen) {
+                    Log("[-] InstallHook: short branch leaves prologue at %p+%zu", target, checkOff);
+                    return false;
+                }
+            }
+            if (insn.hasRel32 || insn.hasRipRel) {
+                int32_t disp = 0;
+                memcpy(&disp, target + checkOff + insn.dispOff, sizeof(disp));
+                const uintptr_t absDest = static_cast<uintptr_t>(
+                    reinterpret_cast<intptr_t>(target + checkOff + insn.len) + disp);
+                if (absDest >= targetAddr && absDest < targetAddr + stolen) {
+                    Log("[-] InstallHook: rel32/RIP target falls inside overwritten prologue at %p+%zu",
+                        target, checkOff);
+                    return false;
+                }
+            }
+            checkOff += insn.len;
         }
     }
 
@@ -512,15 +563,24 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
     uint8_t patch[32];
     memset(patch, 0x90, sizeof(patch));
     WriteAbsJmp(patch, hook);
-    *original = tramp;
 
+    bool patched = false;
     {
         ThreadFreezeGuard freeze(target, stolen, tramp);
-        memcpy(target, patch, stolen);
-        FlushInstructionCache(GetCurrentProcess(), target, stolen);
+        if (freeze.ok()) {
+            *original = tramp;
+            memcpy(target, patch, stolen);
+            FlushInstructionCache(GetCurrentProcess(), target, stolen);
+            patched = true;
+        }
     }
 
     VirtualProtect(target, stolen, oldProt, &oldProt);
+    if (!patched) {
+        Log("[-] InstallHook: CreateToolhelp32Snapshot failed, aborting patch at %p", target);
+        FreeTrampolinePage(tramp);
+        return false;
+    }
     return true;
 }
 

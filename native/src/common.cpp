@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
+#include <cstring>
+#include <random>
 
 namespace dsl {
 
@@ -184,6 +186,111 @@ std::string JsString(std::string_view s) {
     JsonWriter w;
     w.String(s);
     return w.Take();
+}
+
+namespace {
+
+bool IsPlausibleUserPtr(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= 0x10000ULL && a < 0x00007FFFFFFFFFFFULL;
+}
+
+const char* SkipLogPrefix(const char* p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '[') {
+        const char* q = p + 1;
+        size_t len = 0;
+        while (*q && *q != ']' && len < 32) {
+            unsigned char c = static_cast<unsigned char>(*q);
+            if (!(std::isalnum(c) || c == '_' || c == '-')) break;
+            q++;
+            len++;
+        }
+        if (len > 0 && *q == ']') {
+            q++;
+            while (*q == ' ' || *q == '\t') q++;
+            return q;
+        }
+    }
+    return p;
+}
+
+}  // namespace
+
+std::string GenerateIpcPrefix() {
+    uint8_t bytes[16] = {};
+    bool ok = false;
+    using BCryptGenRandomFn = LONG(WINAPI*)(void*, uint8_t*, ULONG, ULONG);
+    HMODULE bcrypt = GetModuleHandleA("bcrypt.dll");
+    bool loadedBcrypt = false;
+    if (!bcrypt) {
+        bcrypt = LoadLibraryExA("bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        loadedBcrypt = (bcrypt != nullptr);
+    }
+    if (bcrypt) {
+        auto fn = GetProc<BCryptGenRandomFn>(bcrypt, "BCryptGenRandom");
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
+        if (fn && fn(nullptr, bytes, static_cast<ULONG>(sizeof(bytes)), 0x00000002u) == 0) {
+            ok = true;
+        }
+        if (loadedBcrypt) FreeLibrary(bcrypt);
+    }
+    if (!ok) {
+        std::random_device rd;
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        uint64_t s1 = static_cast<uint64_t>(qpc.QuadPart) ^
+                      (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                      static_cast<uint64_t>(GetCurrentThreadId());
+        uint64_t s2 = static_cast<uint64_t>(GetTickCount64()) ^
+                      reinterpret_cast<uintptr_t>(&bytes);
+        auto splitmix = [](uint64_t& x) -> uint64_t {
+            uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        uint64_t a = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ splitmix(s1);
+        uint64_t b = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ splitmix(s2);
+        memcpy(bytes, &a, 8);
+        memcpy(bytes + 8, &b, 8);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(4 + sizeof(bytes) * 2 + 1);
+    out += "DSL_";
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    out.push_back('_');
+    return out;
+}
+
+const std::string& SessionIpcPrefix() {
+    static const std::string kPrefix = GenerateIpcPrefix();
+    return kPrefix;
+}
+
+bool ExtractIpcCommand(const char* msg, std::string_view prefix, std::string_view& outCmd) {
+    if (!IsPlausibleUserPtr(msg) || prefix.empty()) return false;
+    const char* p = SkipLogPrefix(msg);
+    if (strncmp(p, prefix.data(), prefix.size()) != 0) return false;
+    std::string_view cmd(p + prefix.size());
+    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n')) cmd.remove_suffix(1);
+    outCmd = cmd;
+    return true;
+}
+
+bool MatchIpcFmt(const char* fmt, const void* arg1, std::string_view prefix, std::string_view& outCmd) {
+    if (!IsPlausibleUserPtr(fmt) || prefix.empty()) return false;
+    if (ExtractIpcCommand(fmt, prefix, outCmd)) return true;
+    const char* p = SkipLogPrefix(fmt);
+    if (p[0] != '%' || p[1] != 's') return false;
+    p += 2;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '\0') return false;
+    return ExtractIpcCommand(static_cast<const char*>(arg1), prefix, outCmd);
 }
 
 HMODULE WaitForModule(const char* name, DWORD timeoutMs) {

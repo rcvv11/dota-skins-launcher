@@ -243,7 +243,7 @@ extern SRWLOCK g_rulesLock;
 extern std::atomic<LONG> g_inMenu;
 extern std::atomic<LONG> g_preGame;
 extern std::atomic<LONG> g_uiState;
-extern const volatile LONG* volatile g_clientUiState;
+extern std::atomic<const volatile LONG*> g_clientUiState;
 inline constexpr LONG kUiLoading = 1;
 inline constexpr LONG kUiInGame = 2;
 
@@ -329,7 +329,7 @@ extern RunScriptFn g_OrigRunScript;
 extern thread_local bool t_inOurScript;
 extern void* g_uiEngine;
 extern thread_local void* g_injectPanel;
-extern void* g_loopPanels[2];
+extern std::atomic<void*> g_loopPanels[2];
 extern const char* const kLoopNames[2];
 extern std::atomic<LONG> g_glowsSent[2];
 extern void** g_entityList;
@@ -337,7 +337,7 @@ extern const Section* g_clientRdata;
 extern const Section* g_clientData;
 extern ItemHostOffsets g_ih;
 extern int g_unitNameOffset;
-extern int g_heroIndex;
+extern std::atomic<int> g_heroIndex;
 extern SRWLOCK g_heroLock;
 extern std::string g_heroUnit;
 std::string GetHeroUnit();
@@ -422,7 +422,7 @@ extern SRWLOCK g_loadedAsLock;
 extern std::unordered_map<std::string, std::string> g_loadedAs;
 extern std::atomic<LONG> g_loadedAsVersion;
 extern std::atomic<LONG> g_substituted;
-extern DWORD g_mainThread;
+extern std::atomic<DWORD> g_mainThread;
 extern BlockingLoadFn g_BlockingLoad;
 extern SetResourceNameFn g_SetResourceName;
 extern FindOrRegisterFn g_OrigFindOrRegister;
@@ -586,30 +586,39 @@ void RunWorldTick(int kind);
 void ResolveParticles(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 void ResolveProjectiles(const Section& text, const Section& rdata);
 
-// --- gameplay.cpp ---
+// --- taunts.cpp ---
 void ResolveTaunts();
 void ResolveStances(const Section& text, const Section& rdata, const Section& data);
+void SetTextInputState(int kind, bool blocked);
+void StartTaunt();
+void MaybeTaunt();
+void ResetTauntsOnMenuChange();
+
+// --- ability_icons.cpp ---
 void ResolveAbilityIcons(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
 void ResolveUiState(const uint8_t* base, const Section& text, const Section& rdata, const Section& data);
+void MaybeRefreshAbilityIcons(int kind);
+void SetLocalNpc(const char* v);
+void SetLocalHero(const char* v);
+void ResetAbilityIconsOnMenuChange();
+
+// --- map_visuals.cpp ---
 void ResolveTerrainAndHud(const Section& text);
 void ResolveShaders(const Section& text);
-void ResolveMatGroups(const Section& text, const Section& rdata);
-void ResolveGems(const Section& text, const Section& rdata, const Section& data);
 void ResolveWeather(HMODULE cl, const Section& text, const Section& rdata);
 void HudSkinTick();
 void ShaderTick();
+void WeatherTick();
+void ResetMapVisualsOnMenuChange();
+
+// --- gameplay.cpp ---
+void ResolveMatGroups(const Section& text, const Section& rdata);
+void ResolveGems(const Section& text, const Section& rdata, const Section& data);
 void MatGroupTick(bool force = false);
 void GemTick();
 bool GemFor(const uint8_t* ent, uint32_t& color, std::string* keyOut = nullptr);
 void TrackGemEffect(void* npc, int32_t fx);
-void WeatherTick();
-void MaybeRefreshAbilityIcons(int kind);
-void SetLocalNpc(const char* v);
-void SetLocalHero(const char* v);
 void OnGameplayMenuChanged(bool inMenu);
-void SetTextInputState(int kind, bool blocked);
-void StartTaunt();
-void MaybeTaunt();
 
 // --- panorama.cpp ---
 void MaybeSendGlows(int kind);

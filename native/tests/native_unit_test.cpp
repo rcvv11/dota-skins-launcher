@@ -2,11 +2,13 @@
 #include "gc_proto.h"
 #include "state.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace dsl {
@@ -246,6 +248,109 @@ void TestCommonHelpers() {
     const char* sample = "models/test.vmdl";
     FakeBufStr heapValid{16, 32, sample};
     EXPECT(std::string(dsl::BufStr_Get(&heapValid)) == sample);
+
+    // ScopedBoolGuard restores nested state on scope exit.
+    bool flag = false;
+    {
+        dsl::ScopedBoolGuard outer(flag);
+        EXPECT(flag);
+        {
+            dsl::ScopedBoolGuard inner(flag);
+            EXPECT(flag);
+        }
+        EXPECT(flag);
+    }
+    EXPECT(!flag);
+
+    // Unaligned ReadAt / WriteAt via memcpy.
+    alignas(8) uint8_t rawBuf[16] = {};
+    const uint64_t val64 = 0x0123456789ABCDEFULL;
+    dsl::WriteAt<uint64_t>(rawBuf, 3, val64);
+    EXPECT(dsl::ReadAt<uint64_t>(rawBuf, 3) == val64);
+}
+
+void TestIpcTokenMatching() {
+    const std::string p1 = dsl::GenerateIpcPrefix();
+    const std::string p2 = dsl::GenerateIpcPrefix();
+    EXPECT(p1.size() == 37);  // "DSL_" + 32 hex + "_"
+    EXPECT(p1.compare(0, 4, "DSL_") == 0 && p1.back() == '_');
+    EXPECT(p1 != p2);
+    for (size_t i = 4; i < 36; i++) {
+        char c = p1[i];
+        EXPECT((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+
+    const std::string& tok = dsl::SessionIpcPrefix();
+    EXPECT(tok.size() == 37 && tok == dsl::SessionIpcPrefix());
+
+    std::string_view cmd;
+    // Valid direct commands (plain, leading space, logger tag, trailing CRLF).
+    const std::string validMenu = tok + "MENU 1";
+    EXPECT(dsl::ExtractIpcCommand(validMenu.c_str(), tok, cmd) && cmd == "MENU 1");
+    const std::string validTag = "[Panorama] " + tok + "TICK hud|0\r\n";
+    EXPECT(dsl::ExtractIpcCommand(validTag.c_str(), tok, cmd) && cmd == "TICK hud|0");
+    const std::string validPct = tok + "LOG 100% done";
+    EXPECT(dsl::MatchIpcFmt(validPct.c_str(), nullptr, tok, cmd) && cmd == "LOG 100% done");
+
+    // Valid single-%s format wrappers.
+    EXPECT(dsl::MatchIpcFmt("%s", validMenu.c_str(), tok, cmd) && cmd == "MENU 1");
+    EXPECT(dsl::MatchIpcFmt("%s\n", validTag.c_str(), tok, cmd) && cmd == "TICK hud|0");
+    EXPECT(dsl::MatchIpcFmt("[Panorama] %s\n", validMenu.c_str(), tok, cmd) && cmd == "MENU 1");
+
+    // Spoofed / unauthenticated commands MUST be rejected.
+    EXPECT(!dsl::ExtractIpcCommand("DSL_MENU 1", tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("DSL_MENU 1", nullptr, tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("%s\n", "DSL_MENU 1", tok, cmd));
+    const std::string wrongTok = p2 + "MENU 1";
+    EXPECT(!dsl::ExtractIpcCommand(wrongTok.c_str(), tok, cmd));
+
+    // Mid-string injection even WITH the real token MUST be rejected.
+    const std::string chatSpoof = "Player: " + tok + "MENU 1";
+    EXPECT(!dsl::ExtractIpcCommand(chatSpoof.c_str(), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("%s\n", chatSpoof.c_str(), tok, cmd));
+    const std::string tagChatSpoof = "[Chat] Player: " + tok + "MENU 1";
+    EXPECT(!dsl::ExtractIpcCommand(tagChatSpoof.c_str(), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("Chat from %s\n", validMenu.c_str(), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("%s %s\n", validMenu.c_str(), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("%d", reinterpret_cast<const void*>(42), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt("%s", reinterpret_cast<const void*>(0x123), tok, cmd));
+    EXPECT(!dsl::ExtractIpcCommand(nullptr, tok, cmd));
+}
+
+void TestSrwLockGuards() {
+    SRWLOCK lock = SRWLOCK_INIT;
+    static thread_local int t_depth = 0;
+
+    // Same-thread re-entry under UniqueLock + ScopedDepth must not deadlock on non-recursive SRWLOCK.
+    {
+        dsl::UniqueLock writer(lock);
+        dsl::ScopedDepth d(t_depth);
+        EXPECT(t_depth == 1);
+        dsl::CondSharedLock reentrantReader(lock, t_depth == 0);
+        dsl::CondUniqueLock reentrantWriter(lock, t_depth == 0);
+        EXPECT(t_depth == 1);
+    }
+    EXPECT(t_depth == 0);
+
+    // Cross-thread CondSharedLock genuinely blocks while writer holds UniqueLock.
+    std::atomic<bool> writerHolding{false};
+    std::atomic<bool> readerAcquired{false};
+    std::atomic<bool> writerReleased{false};
+    std::thread reader;
+    {
+        dsl::UniqueLock writer(lock);
+        writerHolding.store(true, std::memory_order_release);
+        reader = std::thread([&]() {
+            dsl::CondSharedLock r(lock, t_depth == 0);
+            EXPECT(writerReleased.load(std::memory_order_acquire));
+            readerAcquired.store(true, std::memory_order_release);
+        });
+        Sleep(15);
+        EXPECT(!readerAcquired.load(std::memory_order_acquire));
+        writerReleased.store(true, std::memory_order_release);
+    }
+    reader.join();
+    EXPECT(readerAcquired.load(std::memory_order_acquire));
 }
 
 void TestPeScanBounds() {
@@ -358,6 +463,8 @@ int main() {
     TestGcPacketFramingFirewall();
     TestEquipDecoders();
     TestCommonHelpers();
+    TestIpcTokenMatching();
+    TestSrwLockGuards();
     TestPeScanBounds();
     TestLoadConfig();
     if (g_failed) {

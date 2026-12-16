@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <sstream>
 
 namespace dsl {
@@ -20,7 +21,7 @@ SRWLOCK g_rulesLock = SRWLOCK_INIT;
 std::atomic<LONG> g_inMenu{1};
 std::atomic<LONG> g_preGame{1};
 std::atomic<LONG> g_uiState{-1};
-const volatile LONG* volatile g_clientUiState = nullptr;
+std::atomic<const volatile LONG*> g_clientUiState{nullptr};
 
 SRWLOCK g_quickLock = SRWLOCK_INIT;
 std::vector<QuickRequest> g_quickRequests;
@@ -195,8 +196,8 @@ int AttachType(std::string_view s) {
 }
 
 LONG CurrentUiState() {
-    if (g_clientUiState) {
-        LONG state = *g_clientUiState;
+    if (const volatile LONG* p = g_clientUiState.load(std::memory_order_acquire)) {
+        LONG state = *p;
         if (state >= 0 && state <= 3) return state;
     }
     return g_uiState;
@@ -521,19 +522,11 @@ void UpdatePersonaShown() {
     }
 }
 
-bool LoadConfig(const std::string& path) {
-    std::string content;
-    if (!ReadFileUtf8(path, content)) return false;
-    std::istringstream file(content);
+namespace {
 
-    Rules* fresh = new Rules();
+struct ParsedConfig {
+    std::unique_ptr<Rules> fresh{new Rules()};
     JsonWriter glowsJw, gemColorsJw, gemPicksJw, gemItemsJw, ethGemsJw, ethPicksJw;
-    glowsJw.BeginArray();
-    gemColorsJw.BeginArray();
-    gemPicksJw.BeginObject();
-    gemItemsJw.BeginArray();
-    ethGemsJw.BeginArray();
-    ethPicksJw.BeginObject();
 
     std::map<std::string, std::vector<std::pair<int, std::string>>> kinGems;
     std::map<std::string, std::vector<int>> kinPicks;
@@ -571,275 +564,365 @@ bool LoadConfig(const std::string& path) {
     std::map<std::pair<std::string, bool>, std::unordered_map<std::string, std::string>> abilityIcons;
     std::string lang = "ru";
 
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+    ParsedConfig() {
+        glowsJw.BeginArray();
+        gemColorsJw.BeginArray();
+        gemPicksJw.BeginObject();
+        gemItemsJw.BeginArray();
+        ethGemsJw.BeginArray();
+        ethPicksJw.BeginObject();
+    }
+};
 
-        std::string_view sv(line);
-        if (ConsumePrefix(sv, "lang|")) {
-            lang.assign(sv);
-        } else if (ConsumePrefix(sv, "applied|")) {
-            appliedAt = strtoull(std::string(sv).c_str(), nullptr, 10);
-        } else if (ConsumePrefix(sv, "slotmodel|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 3) {
-                std::string model = Normalize(f[1]);
-                if (model.size() > 5 && model.compare(model.size() - 5, 5, ".vmdl") == 0) {
-                    for (const auto& d : Split(f[2], ',')) {
-                        if (int def = atoi(d.c_str()); def > 0) {
-                            fresh->wearableModels[Normalize(f[0])].emplace(def, model);
-                        }
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "accountswap|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 3 && !f[0].empty()) AddRule(*fresh, f[1], f[2], f[0], kRuleAccount);
-        } else if (ConsumePrefix(sv, "globalitem|")) {
-            auto f = Split(sv, '|');
-            int def = f.size() >= 2 ? atoi(f[1].c_str()) : 0;
-            if (f.size() >= 2 && !f[0].empty() && def > 0) globalItems[Normalize(f[0])] = def;
-        } else if (ConsumePrefix(sv, "personadef|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 3 && atoi(f[1].c_str()) > 0 && atoi(f[2].c_str()) > 0) {
-                personaDefs[f[0]] = {
-                    atoi(f[1].c_str()),
-                    atoi(f[2].c_str()),
-                    f.size() > 3 ? Normalize(f[3]) : std::string(),
-                    f.size() > 4 ? atoi(f[4].c_str()) : 0
-                };
-            }
-        } else if (ConsumePrefix(sv, "persona|")) {
-            if (int hero = atoi(std::string(sv).c_str())) personaOn.insert(hero);
-        } else if (ConsumePrefix(sv, "loadout|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 5 && atoi(f[0].c_str()) > 0 && atoi(f[3].c_str()) > 0) {
-                loadoutItems.push_back({atoi(f[0].c_str()), f[1], f[2], atoi(f[3].c_str()),
-                                        atoi(f[4].c_str()), f.size() > 5 && f[5] == "1"});
-            }
-        } else if (ConsumePrefix(sv, "wear|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 5 && atoi(f[0].c_str()) > 0 && atoi(f[3].c_str()) > 0) {
-                wearItems.push_back({atoi(f[0].c_str()), f[1], f[2], atoi(f[3].c_str()),
-                                     atoi(f[4].c_str()), f.size() > 5 && f[5] == "1"});
-            }
-        } else if (ConsumePrefix(sv, "bodyslot|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 4 && atoi(f[0].c_str()) > 0 && atoi(f[2].c_str()) > 0) {
-                BodySlot b{atoi(f[0].c_str()), f[1], atoi(f[2].c_str()), {}};
-                for (const auto& d : Split(f[3], ',')) {
-                    if (int def = atoi(d.c_str())) b.bodies.insert(def);
-                }
-                if (!b.bodies.empty()) bodySlots.push_back(std::move(b));
-            }
-        } else if (ConsumePrefix(sv, "itemstyle|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && atoi(f[0].c_str()) > 0) itemStyles[atoi(f[0].c_str())] = atoi(f[1].c_str());
-        } else if (ConsumePrefix(sv, "nomerge|")) {
-            noMerge.insert(Normalize(std::string(sv)));
-        } else if (ConsumePrefix(sv, "actmod|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 4 && !f[0].empty() && !f[2].empty()) {
-                actMods.push_back({f[0], atoi(f[1].c_str()), f[2], f[3] == "1"});
-            }
-        } else if (ConsumePrefix(sv, "abilityicon|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 4 && !f[0].empty() && !f[1].empty() && !f[2].empty()) {
-                std::string npc = Normalize(f[0]);
-                std::string ability = Normalize(f[1]);
-                std::string mod = (f[2] == "-") ? std::string("-") : Normalize(f[2]);
-                abilityIcons[{npc, f[3] == "1"}][ability] = std::move(mod);
-            }
-        } else if (ConsumePrefix(sv, "slotdef|") || ConsumePrefix(sv, "picked|") || ConsumePrefix(sv, "restart|")) {
-            // Ignored legacy UI metadata.
-        } else if (ConsumePrefix(sv, "terrain|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2) {
-                terrainFrom = Normalize(f[0]);
-                terrainTo = Normalize(f[1]);
-            }
-        } else if (ConsumePrefix(sv, "gem|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty() && f[1].size() == 6) {
-                uint32_t rgb = static_cast<uint32_t>(strtoul(f[1].c_str(), nullptr, 16));
-                gems[Normalize(f[0])] = ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16) | 0xFF000000u;
-            }
-        } else if (ConsumePrefix(sv, "gemcolor|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty()) {
-                gemColorsJw.BeginArray();
-                gemColorsJw.String(f[0]);
-                gemColorsJw.String(f[1]);
-                gemColorsJw.EndArray();
-                if (f[1].size() == 6) {
-                    uint32_t rgb = static_cast<uint32_t>(strtoul(f[1].c_str(), nullptr, 16));
-                    prismPalette[Normalize(f[0])] = {
-                        static_cast<uint8_t>((rgb >> 16) & 0xFF),
-                        static_cast<uint8_t>((rgb >> 8) & 0xFF),
-                        static_cast<uint8_t>(rgb & 0xFF)
-                    };
-                }
-            }
-        } else if (ConsumePrefix(sv, "gemitem|")) {
-            auto f = Split(sv, '|');
-            if (!f.empty() && !f[0].empty()) {
-                gemItemsJw.BeginArray();
-                gemItemsJw.String(f[0]);
-                gemItemsJw.String(f.size() >= 2 ? f[1] : "");
-                gemItemsJw.EndArray();
-                if (f.size() >= 3 && !f[2].empty()) {
-                    if (uint32_t def = static_cast<uint32_t>(strtoul(f[2].c_str(), nullptr, 10))) {
-                        prismDefs.insert(def);
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "gempick|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty()) {
-                gemPicksJw.Key(f[0]);
-                gemPicksJw.String(f[1]);
-                if (f.size() >= 3 && !f[2].empty()) {
-                    if (uint32_t def = static_cast<uint32_t>(strtoul(f[2].c_str(), nullptr, 10))) {
-                        prismPickNames.emplace_back(def, Normalize(f[1]));
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "ethgem|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty() && !f[1].empty()) {
-                ethGemsJw.BeginArray();
-                ethGemsJw.Int(atoi(f[0].c_str()));
-                ethGemsJw.String(f[1]);
-                ethGemsJw.String(f.size() >= 3 ? f[2] : "");
-                ethGemsJw.Int(f.size() >= 4 && f[3] == "1" ? 1 : 0);
-                ethGemsJw.Int(f.size() >= 5 && f[4] == "1" ? 1 : 0);
-                ethGemsJw.EndArray();
-            }
-        } else if (ConsumePrefix(sv, "ethpick|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty()) {
-                int eff = atoi(f[1].c_str());
-                ethPicksJw.Key(f[0]);
-                ethPicksJw.BeginArray();
-                ethPicksJw.Int(eff);
-                ethPicksJw.String(f.size() >= 3 ? f[2] : "");
-                ethPicksJw.EndArray();
-                if (f.size() >= 4 && !f[3].empty() && eff > 0) {
-                    if (uint32_t def = static_cast<uint32_t>(strtoul(f[3].c_str(), nullptr, 10))) {
-                        ethPickByDef[def] = static_cast<uint32_t>(eff);
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "kingem|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 3 && !f[0].empty() && !f[1].empty() && !f[2].empty()) {
-                kinGems[Normalize(f[0])].emplace_back(atoi(f[1].c_str()), f[2]);
-                if (f.size() >= 4 && !f[3].empty()) {
-                    if (int hid = atoi(f[3].c_str()); hid > 0) kinHeroCounts[hid]++;
-                }
-            }
-        } else if (ConsumePrefix(sv, "kinpick|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty()) {
-                auto& dst = kinPicks[Normalize(f[0])];
-                int hid = (f.size() >= 3 && !f[2].empty()) ? atoi(f[2].c_str()) : 0;
-                for (const auto& s : Split(f[1], ',')) {
-                    if (!s.empty()) {
-                        int id = atoi(s.c_str());
-                        dst.push_back(id);
-                        if (hid > 0 && id >= 0) kinPickByHero[hid].push_back(static_cast<uint32_t>(id));
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "kinitem|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty()) {
-                if (uint32_t def = static_cast<uint32_t>(strtoul(f[0].c_str(), nullptr, 10))) {
-                    auto& dst = kinPickByDef[def];
-                    for (const auto& s : Split(f[1], ',')) {
-                        if (!s.empty()) dst.push_back(static_cast<uint32_t>(strtoul(s.c_str(), nullptr, 10)));
-                    }
-                }
-            }
-        } else if (ConsumePrefix(sv, "meshmask|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 4 && !f[0].empty()) {
-                MeshMask m{strtoull(f[1].c_str(), nullptr, 10),
-                           strtoull(f[2].c_str(), nullptr, 10),
-                           strtoull(f[3].c_str(), nullptr, 10)};
-                if (m.clear && m.set) meshMasks[Normalize(f[0])] = m;
-            }
-        } else if (ConsumePrefix(sv, "matgroup|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && !f[0].empty() && !f[1].empty()) matGroups[Normalize(f[0])] = f[1];
-        } else if (ConsumePrefix(sv, "shader|")) {
-            auto f = Split(sv, '|');
-            int kind = f.size() < 2 ? -1
-                     : f[0] == "map" ? kShaderMap
-                     : f[0] == "portrait" ? kShaderPortrait
-                     : f[0] == "post" ? kShaderPost : -1;
-            if (kind >= 0) {
-                shaders[kind] = Normalize(f[1]);
-                if (!shaders[kind].empty()) glowFiles.insert(shaders[kind]);
-            }
-        } else if (ConsumePrefix(sv, "hudskin|")) {
-            hudSkin = Normalize(std::string(sv));
-        } else if (ConsumePrefix(sv, "weather|")) {
-            weather = atoi(std::string(sv).c_str());
-        } else if (ConsumePrefix(sv, "river|")) {
-            river = atoi(std::string(sv).c_str());
-        } else if (ConsumePrefix(sv, "attack|")) {
-            attackFx = Normalize(std::string(sv));
-            if (!attackFx.empty()) glowFiles.insert(attackFx);
-        } else if (ConsumePrefix(sv, "tauntdef|")) {
-            size_t bar = sv.find('|');
-            if (bar != std::string_view::npos) {
-                int def = atoi(std::string(sv.substr(0, bar)).c_str());
-                if (def > 0) tauntDefs[def] = std::string(sv.substr(bar + 1));
-            }
-        } else if (ConsumePrefix(sv, "taunthero|")) {
-            auto f = Split(sv, '|');
-            if (f.size() >= 2 && atoi(f[1].c_str()) > 0) tauntHeroes[f[0]] = atoi(f[1].c_str());
-        } else if (ConsumePrefix(sv, "taunt|")) {
-            size_t bar = sv.find('|');
-            if (bar != std::string_view::npos) {
-                taunts[std::string(sv.substr(0, bar))] = std::string(sv.substr(bar + 1));
-            }
-        } else if (ConsumePrefix(sv, "glow|")) {
-            auto f = Split(line, '|');
-            if (f.size() >= 4) {
-                if (!(f.size() > 6 && f[6] == "2")) WriteGlowJs(glowsJw, f);
-                if (f.size() > 4 && !f[4].empty()) itemKeys.insert(Normalize(f[4]));
-                if (!f[2].empty()) glowFiles.insert(Normalize(f[2]));
-                glowDefs.push_back(GlowDefOf(f));
-                if (f.size() > 5) {
-                    for (const auto& part : Split(f[5], ',')) {
-                        if (!part.empty()) glowFiles.insert(Normalize(part));
-                    }
-                }
-            }
-        } else {
-            auto rule = Split(sv, '|');
-            if (rule.size() >= 2) {
-                RuleMode mode = rule.size() > 3 && rule[3] == "match" ? kRuleMatch
-                              : rule.size() > 3 && rule[3] == "menu"  ? kRuleMenu
-                              : kRuleAlways;
-                AddRule(*fresh, rule[0], rule[1], rule.size() > 2 ? rule[2] : std::string(), mode);
-            }
+using DirectiveFn = void (*)(ParsedConfig&, std::string_view, std::string_view);
+
+void ParseWearEntry(std::vector<WearItem>& out, std::string_view sv) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 5 && atoi(f[0].c_str()) > 0 && atoi(f[3].c_str()) > 0) {
+        out.push_back({atoi(f[0].c_str()), f[1], f[2], atoi(f[3].c_str()),
+                       atoi(f[4].c_str()), f.size() > 5 && f[5] == "1"});
+    }
+}
+
+void HandleLang(ParsedConfig& c, std::string_view sv, std::string_view) { c.lang.assign(sv); }
+void HandleApplied(ParsedConfig& c, std::string_view sv, std::string_view) { c.appliedAt = strtoull(std::string(sv).c_str(), nullptr, 10); }
+void HandleIgnored(ParsedConfig&, std::string_view, std::string_view) {}
+
+void HandleSlotModel(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 3) return;
+    std::string model = Normalize(f[1]);
+    if (model.size() <= 5 || model.compare(model.size() - 5, 5, ".vmdl") != 0) return;
+    for (const auto& d : Split(f[2], ',')) {
+        if (int def = atoi(d.c_str()); def > 0) c.fresh->wearableModels[Normalize(f[0])].emplace(def, model);
+    }
+}
+
+void HandleAccountSwap(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 3 && !f[0].empty()) AddRule(*c.fresh, f[1], f[2], f[0], kRuleAccount);
+}
+
+void HandleGlobalItem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    int def = f.size() >= 2 ? atoi(f[1].c_str()) : 0;
+    if (f.size() >= 2 && !f[0].empty() && def > 0) c.globalItems[Normalize(f[0])] = def;
+}
+
+void HandlePersonaDef(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 3 && atoi(f[1].c_str()) > 0 && atoi(f[2].c_str()) > 0) {
+        c.personaDefs[f[0]] = {
+            atoi(f[1].c_str()),
+            atoi(f[2].c_str()),
+            f.size() > 3 ? Normalize(f[3]) : std::string(),
+            f.size() > 4 ? atoi(f[4].c_str()) : 0
+        };
+    }
+}
+
+void HandlePersona(ParsedConfig& c, std::string_view sv, std::string_view) {
+    if (int hero = atoi(std::string(sv).c_str())) c.personaOn.insert(hero);
+}
+
+void HandleLoadout(ParsedConfig& c, std::string_view sv, std::string_view) { ParseWearEntry(c.loadoutItems, sv); }
+void HandleWear(ParsedConfig& c, std::string_view sv, std::string_view) { ParseWearEntry(c.wearItems, sv); }
+
+void HandleBodySlot(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 4 || atoi(f[0].c_str()) <= 0 || atoi(f[2].c_str()) <= 0) return;
+    BodySlot b{atoi(f[0].c_str()), f[1], atoi(f[2].c_str()), {}};
+    for (const auto& d : Split(f[3], ',')) {
+        if (int def = atoi(d.c_str())) b.bodies.insert(def);
+    }
+    if (!b.bodies.empty()) c.bodySlots.push_back(std::move(b));
+}
+
+void HandleItemStyle(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 2 && atoi(f[0].c_str()) > 0) c.itemStyles[atoi(f[0].c_str())] = atoi(f[1].c_str());
+}
+
+void HandleNoMerge(ParsedConfig& c, std::string_view sv, std::string_view) { c.noMerge.insert(Normalize(std::string(sv))); }
+
+void HandleActMod(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 4 && !f[0].empty() && !f[2].empty()) {
+        c.actMods.push_back({f[0], atoi(f[1].c_str()), f[2], f[3] == "1"});
+    }
+}
+
+void HandleAbilityIcon(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 4 && !f[0].empty() && !f[1].empty() && !f[2].empty()) {
+        std::string npc = Normalize(f[0]);
+        std::string ability = Normalize(f[1]);
+        std::string mod = (f[2] == "-") ? std::string("-") : Normalize(f[2]);
+        c.abilityIcons[{npc, f[3] == "1"}][ability] = std::move(mod);
+    }
+}
+
+void HandleTerrain(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 2) {
+        c.terrainFrom = Normalize(f[0]);
+        c.terrainTo = Normalize(f[1]);
+    }
+}
+
+void HandleGem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 2 && !f[0].empty() && f[1].size() == 6) {
+        uint32_t rgb = static_cast<uint32_t>(strtoul(f[1].c_str(), nullptr, 16));
+        c.gems[Normalize(f[0])] = ((rgb >> 16) & 0xFF) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16) | 0xFF000000u;
+    }
+}
+
+void HandleGemColor(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty()) return;
+    c.gemColorsJw.BeginArray();
+    c.gemColorsJw.String(f[0]);
+    c.gemColorsJw.String(f[1]);
+    c.gemColorsJw.EndArray();
+    if (f[1].size() == 6) {
+        uint32_t rgb = static_cast<uint32_t>(strtoul(f[1].c_str(), nullptr, 16));
+        c.prismPalette[Normalize(f[0])] = {
+            static_cast<uint8_t>((rgb >> 16) & 0xFF),
+            static_cast<uint8_t>((rgb >> 8) & 0xFF),
+            static_cast<uint8_t>(rgb & 0xFF)
+        };
+    }
+}
+
+void HandleGemItem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.empty() || f[0].empty()) return;
+    c.gemItemsJw.BeginArray();
+    c.gemItemsJw.String(f[0]);
+    c.gemItemsJw.String(f.size() >= 2 ? f[1] : "");
+    c.gemItemsJw.EndArray();
+    if (f.size() >= 3 && !f[2].empty()) {
+        if (uint32_t def = static_cast<uint32_t>(strtoul(f[2].c_str(), nullptr, 10))) c.prismDefs.insert(def);
+    }
+}
+
+void HandleGemPick(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty()) return;
+    c.gemPicksJw.Key(f[0]);
+    c.gemPicksJw.String(f[1]);
+    if (f.size() >= 3 && !f[2].empty()) {
+        if (uint32_t def = static_cast<uint32_t>(strtoul(f[2].c_str(), nullptr, 10))) {
+            c.prismPickNames.emplace_back(def, Normalize(f[1]));
         }
     }
+}
 
-    glowsJw.EndArray();
-    gemColorsJw.EndArray();
-    gemPicksJw.EndObject();
-    gemItemsJw.EndArray();
-    ethGemsJw.EndArray();
-    ethPicksJw.EndObject();
+void HandleEthGem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty() || f[1].empty()) return;
+    c.ethGemsJw.BeginArray();
+    c.ethGemsJw.Int(atoi(f[0].c_str()));
+    c.ethGemsJw.String(f[1]);
+    c.ethGemsJw.String(f.size() >= 3 ? f[2] : "");
+    c.ethGemsJw.Int(f.size() >= 4 && f[3] == "1" ? 1 : 0);
+    c.ethGemsJw.Int(f.size() >= 5 && f[4] == "1" ? 1 : 0);
+    c.ethGemsJw.EndArray();
+}
+
+void HandleEthPick(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty()) return;
+    int eff = atoi(f[1].c_str());
+    c.ethPicksJw.Key(f[0]);
+    c.ethPicksJw.BeginArray();
+    c.ethPicksJw.Int(eff);
+    c.ethPicksJw.String(f.size() >= 3 ? f[2] : "");
+    c.ethPicksJw.EndArray();
+    if (f.size() >= 4 && !f[3].empty() && eff > 0) {
+        if (uint32_t def = static_cast<uint32_t>(strtoul(f[3].c_str(), nullptr, 10))) {
+            c.ethPickByDef[def] = static_cast<uint32_t>(eff);
+        }
+    }
+}
+
+void HandleKinGem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 3 || f[0].empty() || f[1].empty() || f[2].empty()) return;
+    c.kinGems[Normalize(f[0])].emplace_back(atoi(f[1].c_str()), f[2]);
+    if (f.size() >= 4 && !f[3].empty()) {
+        if (int hid = atoi(f[3].c_str()); hid > 0) c.kinHeroCounts[hid]++;
+    }
+}
+
+void HandleKinPick(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty()) return;
+    auto& dst = c.kinPicks[Normalize(f[0])];
+    int hid = (f.size() >= 3 && !f[2].empty()) ? atoi(f[2].c_str()) : 0;
+    for (const auto& s : Split(f[1], ',')) {
+        if (s.empty()) continue;
+        int id = atoi(s.c_str());
+        dst.push_back(id);
+        if (hid > 0 && id >= 0) c.kinPickByHero[hid].push_back(static_cast<uint32_t>(id));
+    }
+}
+
+void HandleKinItem(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() < 2 || f[0].empty()) return;
+    if (uint32_t def = static_cast<uint32_t>(strtoul(f[0].c_str(), nullptr, 10))) {
+        auto& dst = c.kinPickByDef[def];
+        for (const auto& s : Split(f[1], ',')) {
+            if (!s.empty()) dst.push_back(static_cast<uint32_t>(strtoul(s.c_str(), nullptr, 10)));
+        }
+    }
+}
+
+void HandleMeshMask(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 4 && !f[0].empty()) {
+        MeshMask m{strtoull(f[1].c_str(), nullptr, 10),
+                   strtoull(f[2].c_str(), nullptr, 10),
+                   strtoull(f[3].c_str(), nullptr, 10)};
+        if (m.clear && m.set) c.meshMasks[Normalize(f[0])] = m;
+    }
+}
+
+void HandleMatGroup(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 2 && !f[0].empty() && !f[1].empty()) c.matGroups[Normalize(f[0])] = f[1];
+}
+
+void HandleShader(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    int kind = f.size() < 2 ? -1
+             : f[0] == "map" ? kShaderMap
+             : f[0] == "portrait" ? kShaderPortrait
+             : f[0] == "post" ? kShaderPost : -1;
+    if (kind >= 0) {
+        c.shaders[kind] = Normalize(f[1]);
+        if (!c.shaders[kind].empty()) c.glowFiles.insert(c.shaders[kind]);
+    }
+}
+
+void HandleHudSkin(ParsedConfig& c, std::string_view sv, std::string_view) { c.hudSkin = Normalize(std::string(sv)); }
+void HandleWeather(ParsedConfig& c, std::string_view sv, std::string_view) { c.weather = atoi(std::string(sv).c_str()); }
+void HandleRiver(ParsedConfig& c, std::string_view sv, std::string_view) { c.river = atoi(std::string(sv).c_str()); }
+
+void HandleAttack(ParsedConfig& c, std::string_view sv, std::string_view) {
+    c.attackFx = Normalize(std::string(sv));
+    if (!c.attackFx.empty()) c.glowFiles.insert(c.attackFx);
+}
+
+void HandleTauntDef(ParsedConfig& c, std::string_view sv, std::string_view) {
+    size_t bar = sv.find('|');
+    if (bar == std::string_view::npos) return;
+    int def = atoi(std::string(sv.substr(0, bar)).c_str());
+    if (def > 0) c.tauntDefs[def] = std::string(sv.substr(bar + 1));
+}
+
+void HandleTauntHero(ParsedConfig& c, std::string_view sv, std::string_view) {
+    auto f = Split(sv, '|');
+    if (f.size() >= 2 && atoi(f[1].c_str()) > 0) c.tauntHeroes[f[0]] = atoi(f[1].c_str());
+}
+
+void HandleTaunt(ParsedConfig& c, std::string_view sv, std::string_view) {
+    size_t bar = sv.find('|');
+    if (bar != std::string_view::npos) {
+        c.taunts[std::string(sv.substr(0, bar))] = std::string(sv.substr(bar + 1));
+    }
+}
+
+void HandleGlow(ParsedConfig& c, std::string_view, std::string_view fullLine) {
+    auto f = Split(fullLine, '|');
+    if (f.size() < 4) return;
+    if (!(f.size() > 6 && f[6] == "2")) WriteGlowJs(c.glowsJw, f);
+    if (f.size() > 4 && !f[4].empty()) c.itemKeys.insert(Normalize(f[4]));
+    if (!f[2].empty()) c.glowFiles.insert(Normalize(f[2]));
+    c.glowDefs.push_back(GlowDefOf(f));
+    if (f.size() > 5) {
+        for (const auto& part : Split(f[5], ',')) {
+            if (!part.empty()) c.glowFiles.insert(Normalize(part));
+        }
+    }
+}
+
+struct ConfigDirective {
+    const char* prefix;
+    DirectiveFn handler;
+};
+
+constexpr ConfigDirective kConfigDirectives[] = {
+    {"lang|",        &HandleLang},
+    {"applied|",     &HandleApplied},
+    {"slotmodel|",   &HandleSlotModel},
+    {"accountswap|", &HandleAccountSwap},
+    {"globalitem|",  &HandleGlobalItem},
+    {"personadef|",  &HandlePersonaDef},
+    {"persona|",     &HandlePersona},
+    {"loadout|",     &HandleLoadout},
+    {"wear|",        &HandleWear},
+    {"bodyslot|",    &HandleBodySlot},
+    {"itemstyle|",   &HandleItemStyle},
+    {"nomerge|",     &HandleNoMerge},
+    {"actmod|",      &HandleActMod},
+    {"abilityicon|", &HandleAbilityIcon},
+    {"slotdef|",     &HandleIgnored},
+    {"picked|",      &HandleIgnored},
+    {"restart|",     &HandleIgnored},
+    {"terrain|",     &HandleTerrain},
+    {"gem|",         &HandleGem},
+    {"gemcolor|",    &HandleGemColor},
+    {"gemitem|",     &HandleGemItem},
+    {"gempick|",     &HandleGemPick},
+    {"ethgem|",      &HandleEthGem},
+    {"ethpick|",     &HandleEthPick},
+    {"kingem|",      &HandleKinGem},
+    {"kinpick|",     &HandleKinPick},
+    {"kinitem|",     &HandleKinItem},
+    {"meshmask|",    &HandleMeshMask},
+    {"matgroup|",    &HandleMatGroup},
+    {"shader|",      &HandleShader},
+    {"hudskin|",     &HandleHudSkin},
+    {"weather|",     &HandleWeather},
+    {"river|",       &HandleRiver},
+    {"attack|",      &HandleAttack},
+    {"tauntdef|",    &HandleTauntDef},
+    {"taunthero|",   &HandleTauntHero},
+    {"taunt|",       &HandleTaunt},
+    {"glow|",        &HandleGlow},
+};
+
+void DispatchConfigLine(ParsedConfig& cfg, std::string_view line) {
+    for (const auto& d : kConfigDirectives) {
+        std::string_view sv = line;
+        if (ConsumePrefix(sv, d.prefix)) {
+            d.handler(cfg, sv, line);
+            return;
+        }
+    }
+    auto rule = Split(line, '|');
+    if (rule.size() >= 2) {
+        RuleMode mode = rule.size() > 3 && rule[3] == "match" ? kRuleMatch
+                      : rule.size() > 3 && rule[3] == "menu"  ? kRuleMenu
+                      : kRuleAlways;
+        AddRule(*cfg.fresh, rule[0], rule[1], rule.size() > 2 ? rule[2] : std::string(), mode);
+    }
+}
+
+void CommitParsedConfig(ParsedConfig& c, const std::string& path) {
+    c.glowsJw.EndArray();
+    c.gemColorsJw.EndArray();
+    c.gemPicksJw.EndObject();
+    c.gemItemsJw.EndArray();
+    c.ethGemsJw.EndArray();
+    c.ethPicksJw.EndObject();
 
     JsonWriter kinGemsJw;
     kinGemsJw.BeginObject();
-    for (const auto& e : kinGems) {
+    for (const auto& e : c.kinGems) {
         kinGemsJw.Key(e.first);
         kinGemsJw.BeginArray();
         for (const auto& g : e.second) {
@@ -854,7 +937,7 @@ bool LoadConfig(const std::string& path) {
 
     JsonWriter kinPicksJw;
     kinPicksJw.BeginObject();
-    for (const auto& e : kinPicks) {
+    for (const auto& e : c.kinPicks) {
         kinPicksJw.Key(e.first);
         kinPicksJw.BeginArray();
         for (int id : e.second) kinPicksJw.Int(id);
@@ -863,17 +946,18 @@ bool LoadConfig(const std::string& path) {
     kinPicksJw.EndObject();
 
     std::unordered_map<std::string, std::string> itemModels;
-    for (const auto& k : itemKeys) itemModels[k] = k;
-    for (auto* map : {&fresh->replacements, &fresh->matchReplacements}) {
+    for (const auto& k : c.itemKeys) itemModels[k] = k;
+    for (auto* map : {&c.fresh->replacements, &c.fresh->matchReplacements}) {
         for (const auto& r : *map) {
-            if (itemKeys.count(r.second)) itemModels.emplace(r.first, r.second);
+            if (c.itemKeys.count(r.second)) itemModels.emplace(r.first, r.second);
         }
     }
 
+    Rules* fresh = c.fresh.release();
     Rules* old = nullptr;
     {
         UniqueLock lock(g_rulesLock);
-        g_lang = (lang == "en") ? "en" : "ru";
+        g_lang = (c.lang == "en") ? "en" : "ru";
         old = g_rules;
         g_rules = fresh;
         g_rulesHasOtherExt.store(fresh->hasOtherExt ? 1 : 0, std::memory_order_release);
@@ -884,78 +968,78 @@ bool LoadConfig(const std::string& path) {
         bool abChanged = false;
         {
             UniqueLock lock(g_abilityIconsLock);
-            abChanged = (abilityIcons != g_abilityIcons);
-            g_abilityIcons.swap(abilityIcons);
+            abChanged = (c.abilityIcons != g_abilityIcons);
+            g_abilityIcons.swap(c.abilityIcons);
         }
         if (abChanged) g_abilityIconsVersion.fetch_add(1, std::memory_order_acq_rel);
     }
 
     {
         UniqueLock lock(g_glowsLock);
-        g_glowsJs = glowsJw.Take();
+        g_glowsJs = c.glowsJw.Take();
         g_itemModels.swap(itemModels);
-        g_glowDefs.swap(glowDefs);
-        g_attackFx = std::move(attackFx);
-        g_terrainFrom = std::move(terrainFrom);
-        g_terrainTo = std::move(terrainTo);
-        g_hudSkin = std::move(hudSkin);
-        for (int k = 0; k < kShaderKinds; k++) g_shaders[k] = std::move(shaders[k]);
-        g_matGroups.swap(matGroups);
-        g_meshMasks.swap(meshMasks);
-        if (g_gems != gems) {
-            g_gems.swap(gems);
+        g_glowDefs.swap(c.glowDefs);
+        g_attackFx = std::move(c.attackFx);
+        g_terrainFrom = std::move(c.terrainFrom);
+        g_terrainTo = std::move(c.terrainTo);
+        g_hudSkin = std::move(c.hudSkin);
+        for (int k = 0; k < kShaderKinds; k++) g_shaders[k] = std::move(c.shaders[k]);
+        g_matGroups.swap(c.matGroups);
+        g_meshMasks.swap(c.meshMasks);
+        if (g_gems != c.gems) {
+            g_gems.swap(c.gems);
             g_gemsVersion.fetch_add(1, std::memory_order_acq_rel);
         }
         std::unordered_map<uint32_t, PrismRgb> prismPickByDef;
-        for (const auto& kv : prismPickNames) {
-            auto pit = prismPalette.find(kv.second);
-            if (pit != prismPalette.end()) prismPickByDef[kv.first] = pit->second;
+        for (const auto& kv : c.prismPickNames) {
+            auto pit = c.prismPalette.find(kv.second);
+            if (pit != c.prismPalette.end()) prismPickByDef[kv.first] = pit->second;
         }
-        bool socketsChanged = prismDefs != g_prismDefs || prismPickByDef != g_prismPickByDef ||
-                              ethPickByDef != g_ethPickByDef || kinHeroCounts != g_kinHeroCounts ||
-                              kinPickByDef != g_kinPickByDef || kinPickByHero != g_kinPickByHero;
-        g_prismDefs.swap(prismDefs);
+        bool socketsChanged = c.prismDefs != g_prismDefs || prismPickByDef != g_prismPickByDef ||
+                              c.ethPickByDef != g_ethPickByDef || c.kinHeroCounts != g_kinHeroCounts ||
+                              c.kinPickByDef != g_kinPickByDef || c.kinPickByHero != g_kinPickByHero;
+        g_prismDefs.swap(c.prismDefs);
         g_prismPickByDef.swap(prismPickByDef);
-        g_ethPickByDef.swap(ethPickByDef);
-        g_kinHeroCounts.swap(kinHeroCounts);
-        g_kinPickByDef.swap(kinPickByDef);
-        g_kinPickByHero.swap(kinPickByHero);
+        g_ethPickByDef.swap(c.ethPickByDef);
+        g_kinHeroCounts.swap(c.kinHeroCounts);
+        g_kinPickByDef.swap(c.kinPickByDef);
+        g_kinPickByHero.swap(c.kinPickByHero);
         if (socketsChanged) g_socketConfigVersion.fetch_add(1, std::memory_order_acq_rel);
-        g_gemColorsJs = gemColorsJw.Take();
-        g_gemPicksJs = gemPicksJw.Take();
-        g_gemItemsJs = gemItemsJw.Take();
-        g_ethGemsJs = ethGemsJw.Take();
-        g_ethPicksJs = ethPicksJw.Take();
+        g_gemColorsJs = c.gemColorsJw.Take();
+        g_gemPicksJs = c.gemPicksJw.Take();
+        g_gemItemsJs = c.gemItemsJw.Take();
+        g_ethGemsJs = c.ethGemsJw.Take();
+        g_ethPicksJs = c.ethPicksJw.Take();
         g_kinGemsJs = kinGemsJw.Take();
         g_kinPicksJs = kinPicksJw.Take();
-        g_weatherWanted.store(weather >= 0 && weather <= 9 ? weather : -1, std::memory_order_release);
-        g_riverWanted.store(river >= 0 && river <= 7 ? river : -1, std::memory_order_release);
+        g_weatherWanted.store(c.weather >= 0 && c.weather <= 9 ? c.weather : -1, std::memory_order_release);
+        g_riverWanted.store(c.river >= 0 && c.river <= 7 ? c.river : -1, std::memory_order_release);
     }
 
     {
         UniqueLock lock(g_tauntLock);
-        g_taunts.swap(taunts);
-        g_tauntDefs.swap(tauntDefs);
-        g_tauntHeroes.swap(tauntHeroes);
+        g_taunts.swap(c.taunts);
+        g_tauntDefs.swap(c.tauntDefs);
+        g_tauntHeroes.swap(c.tauntHeroes);
     }
 
     {
         bool changed = false;
         {
             UniqueLock lock(g_personaLock);
-            changed = personaDefs != g_personaDefs || personaOn != g_personaOn || wearItems != g_wearItems ||
-                      bodySlots != g_bodySlots || loadoutItems != g_loadoutItems ||
-                      globalItems != g_globalItems || appliedAt != g_loadoutAppliedAt;
-            g_personaDefs.swap(personaDefs);
-            g_personaOn.swap(personaOn);
-            g_wearItems.swap(wearItems);
-            g_loadoutItems.swap(loadoutItems);
-            g_globalItems.swap(globalItems);
-            g_loadoutAppliedAt = appliedAt;
-            g_bodySlots.swap(bodySlots);
-            g_noMerge.swap(noMerge);
-            g_itemStyles.swap(itemStyles);
-            g_actMods.swap(actMods);
+            changed = c.personaDefs != g_personaDefs || c.personaOn != g_personaOn || c.wearItems != g_wearItems ||
+                      c.bodySlots != g_bodySlots || c.loadoutItems != g_loadoutItems ||
+                      c.globalItems != g_globalItems || c.appliedAt != g_loadoutAppliedAt;
+            g_personaDefs.swap(c.personaDefs);
+            g_personaOn.swap(c.personaOn);
+            g_wearItems.swap(c.wearItems);
+            g_loadoutItems.swap(c.loadoutItems);
+            g_globalItems.swap(c.globalItems);
+            g_loadoutAppliedAt = c.appliedAt;
+            g_bodySlots.swap(c.bodySlots);
+            g_noMerge.swap(c.noMerge);
+            g_itemStyles.swap(c.itemStyles);
+            g_actMods.swap(c.actMods);
             g_actModsCount.store(static_cast<LONG>(g_actMods.size()), std::memory_order_release);
             const ULONGLONG now = GetTickCount64();
             for (auto it = g_personaPicked.begin(); it != g_personaPicked.end();) {
@@ -977,7 +1061,7 @@ bool LoadConfig(const std::string& path) {
     if (!first) g_refreshPending.store(1, std::memory_order_release);
     first = false;
 
-    std::set<std::string> preload = glowFiles;
+    std::set<std::string> preload = c.glowFiles;
     if (old) {
         for (const auto& r : old->replacements) {
             auto nowIt = fresh->replacements.find(r.first);
@@ -991,6 +1075,22 @@ bool LoadConfig(const std::string& path) {
     QueuePreloads(*fresh, preload);
     Log("[+] Config %s: %zu replacements, %zu hidden folders",
         path.c_str(), fresh->replacements.size(), fresh->hiddenPrefixes.size());
+}
+
+}  // namespace
+
+bool LoadConfig(const std::string& path) {
+    std::string content;
+    if (!ReadFileUtf8(path, content)) return false;
+    std::istringstream file(content);
+    ParsedConfig parsed;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        DispatchConfigLine(parsed, line);
+    }
+    CommitParsedConfig(parsed, path);
     return true;
 }
 

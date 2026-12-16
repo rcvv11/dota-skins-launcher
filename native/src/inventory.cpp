@@ -1,4 +1,4 @@
-#include "state.h"
+#include "inventory_internal.h"
 #include "gc_proto.h"
 #include "hook.h"
 #include "offsets.h"
@@ -9,16 +9,17 @@
 
 namespace dsl {
 
-namespace {
+GetItemSchemaFn g_GetItemSchema = nullptr;
+BSendMessageFn g_OrigBSendMessage = nullptr;
+SendAndWaitFn g_OrigSendAndWait = nullptr;
+std::atomic<LONG> g_nativeInvReady{0};
+SRWLOCK g_invLock = SRWLOCK_INIT;
+std::unordered_map<uint32_t, uint8_t*> g_virtualItems;
 
-// GC message IDs (without protobuf high bit 0x80000000).
-constexpr uint32_t kMsgAdjustItemEquippedState = 1059;
-constexpr uint32_t kMsgClientToGCEquipItems    = 2569;
-constexpr uint32_t kMsgClientToGCSetItemStyle  = 2577;
+namespace {
 
 constexpr uint32_t kVirtualBackpackBase = 50000u;
 
-using GetItemSchemaFn    = void* (*)();
 using FindTypeCacheFn    = void* (*)(void* soCache, int32_t typeId);
 using InsertByIdFn       = int32_t (*)(void* mapById, const uint64_t* key, void* const* val, void* zero);
 using SoUpdatedFn        = void (*)(void* inv, const void* soid, const void* obj, int32_t event);
@@ -27,9 +28,6 @@ using SoCacheUnsubFn     = void (*)(void* inv, const void* soid);
 using GetMaxItemCountFn  = int32_t (*)(void* inv);
 using OnItemAddedFn      = bool (*)(void* inv, void* econItem, bool notify, bool fromUpdate, bool checkNew);
 using PostInvUpdateFn    = void (*)(void* inv);
-using BSendMessageFn     = bool (*)(void* gcClient, uint32_t msgType, const uint8_t* pubData, uint32_t cubData);
-using SendAndWaitFn      = int32_t (*)(void* gcClient, void* msgOut, void* msgIn,
-                                       uint32_t replyMsgType, int32_t bDontDisconnect, int32_t timeoutSecs);
 using IsStyleUnlockedFn  = bool (*)(void* item, uint8_t style);
 using GetItemGemStateFn  = uint8_t (*)(void* mgr, const void* econIface);
 using SerializeSoCacheFn = uint64_t (*)(void* self, void* outMsg, void* soCache);
@@ -87,15 +85,12 @@ struct SocketConfigSnapshot {
 void** g_pMemAlloc = nullptr;
 const uint8_t* const* g_econItemVtSo = nullptr;
 const uint8_t* const* g_econItemVtEcon = nullptr;
-GetItemSchemaFn g_GetItemSchema = nullptr;
 FindTypeCacheFn g_FindTypeCache = nullptr;
 InsertByIdFn g_InsertById = nullptr;
 SoUpdatedFn g_SoUpdated = nullptr;
 OnItemAddedFn g_OnItemAdded = nullptr;
 PostInvUpdateFn g_PostInvUpdate = nullptr;
 
-BSendMessageFn g_OrigBSendMessage = nullptr;
-SendAndWaitFn g_OrigSendAndWait = nullptr;
 SoCacheSubFn g_OrigSoCacheSub = nullptr;
 SoCacheUnsubFn g_OrigSoCacheUnsub = nullptr;
 GetMaxItemCountFn g_OrigGetMaxItemCount = nullptr;
@@ -104,33 +99,37 @@ IsStyleUnlockedFn g_OrigViewStyleUnlocked = nullptr;
 GetItemGemStateFn g_OrigGetItemGemState = nullptr;
 SerializeSoCacheFn g_OrigSerializeSoCache = nullptr;
 
-thread_local bool* t_sendAndWaitHandled = nullptr;
-
-std::atomic<LONG> g_nativeInvReady{0};
 std::atomic<LONG> g_injected{0};
 
-SRWLOCK g_invLock = SRWLOCK_INIT;
+// Lock ordering (non-recursive SRWLOCK):
+//   1. g_injectLock -> g_typeCacheLock -> g_invLock
+//   2. g_soNotifyLock -> g_invLock
+// g_soNotifyLock is held shared across g_SoUpdated and exclusive in HookedSoCacheUnsubscribed
+// so virtual CEconItem pointers stay valid during SO notifications; g_typeCacheLock is held
+// exclusive across HookedSerializeSoCache while virtual items are temporarily hidden.
 SRWLOCK g_injectLock = SRWLOCK_INIT;
 SRWLOCK g_typeCacheLock = SRWLOCK_INIT;
 SRWLOCK g_soNotifyLock = SRWLOCK_INIT;
-std::unordered_map<uint32_t, uint8_t*> g_virtualItems;
+thread_local int t_inSoNotify = 0;
+thread_local int t_inTypeCacheWrite = 0;
+
+void DestroyVirtualEconItem(uint8_t* item) {
+    if (!item) return;
+    if (g_econItemVtSo && g_econItemVtSo[0]) {
+        reinterpret_cast<EconItemDtorFn>(const_cast<uint8_t*>(g_econItemVtSo[0]))(item, 1);
+    }
+}
 std::unordered_map<uint32_t, VirtualItemMeta> g_virtualMeta;
-std::unordered_map<uint32_t, uint8_t> g_origSkipCombine;
-LONG g_lastSyncedPersonaVer = -1;
-LONG g_lastSyncedSocketVer = -1;
-LONG g_lastSkipGlowsVer = -1;
-LONG g_lastSkipPersonaVer = -1;
+std::atomic<LONG> g_lastSyncedPersonaVer{-1};
+std::atomic<LONG> g_lastSyncedSocketVer{-1};
+std::atomic<LONG> g_lastSkipGlowsVer{-1};
+std::atomic<LONG> g_lastSkipPersonaVer{-1};
 
 void* Tier0Alloc(size_t size) {
     if (!g_pMemAlloc || !*g_pMemAlloc) return nullptr;
     void* mgr = *g_pMemAlloc;
     using AllocFn = void* (*)(void*, size_t);
     return reinterpret_cast<AllocFn>((*reinterpret_cast<void***>(mgr))[1])(mgr, size);
-}
-
-uint8_t* LocalPlayerInventory() {
-    uint8_t* mgr = GetInventoryManager();
-    return mgr ? (mgr + off::inventory::kLocalInvOffset) : nullptr;
 }
 
 bool SameSoid(const uint8_t* inv, const void* soid) {
@@ -215,6 +214,14 @@ std::unordered_map<uint32_t, DesiredEquip> BuildDesiredPresetMap() {
     return desired;
 }
 
+
+}  // namespace
+
+uint8_t* LocalPlayerInventory() {
+    uint8_t* mgr = GetInventoryManager();
+    return mgr ? (mgr + off::inventory::kLocalInvOffset) : nullptr;
+}
+
 bool IsPersonaSlotForDef(int hero, int slot, uint32_t def) {
     if (hero <= 0 || hero == 1000 || slot < 0) return false;
     std::string baseSlot;
@@ -241,11 +248,12 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
     if (!inv || !g_FindTypeCache) return 0;
     void* soCache = ReadAt<void*>(inv, off::inventory::kInvSoCache);
     if (!soCache) return 0;
+    CondSharedLock tcLock(g_typeCacheLock, t_inTypeCacheWrite == 0);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return 0;
     int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);
     auto** data = ReadAt<uint8_t**>(tc, off::inventory::kTypeCacheData);
-    if (count <= 0 || !data) return 0;
+    if (count <= 0 || count > 200000 || !data) return 0;
     for (int32_t i = 0; i < count; i++) {
         uint8_t* obj = data[i];
         if (obj && ReadAt<uint64_t>(obj, off::inventory::kEconItemId) == itemId) {
@@ -255,275 +263,23 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
     return 0;
 }
 
-void NotifyItemUpdated(uint8_t* inv, uint8_t* item) {
-    if (!inv || !item || !g_SoUpdated) return;
-    SharedLock notifyLock(g_soNotifyLock);
+void NotifyItemUpdated(uint8_t* inv, uint32_t def, uint8_t* item) {
+    if (!inv || !item || !def || !g_SoUpdated) return;
+    CondSharedLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
     bool alive = false;
     {
         SharedLock lock(g_invLock);
         if (g_injected) {
-            const uint32_t def = ReadAt<uint32_t>(item, off::inventory::kEconItemDef);
             auto it = g_virtualItems.find(def);
             alive = (it != g_virtualItems.end() && it->second == item);
         }
     }
     if (!alive) return;
+    ScopedDepth notifyDepth(t_inSoNotify);
     g_SoUpdated(inv, PtrAt(inv, off::inventory::kInvOwnerSoid), item, 4);
 }
 
-bool HasEquippedVirtualAt(uint32_t heroClass, uint32_t slot) {
-    if (heroClass == 0 || slot >= off::loadout::kMaxSlots) return false;
-    SharedLock lock(g_invLock);
-    for (const auto& kv : g_virtualItems) {
-        uint8_t* item = kv.second;
-        if ((ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) &&
-            ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(heroClass) &&
-            ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(slot)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
-    uint8_t* inv = LocalPlayerInventory();
-    if (!inv) return;
-
-    // Track (class, slot) pairs being equipped so we do not emit a redundant @unequip.
-    std::set<std::pair<uint32_t, uint32_t>> equippingSlots;
-    for (const auto& ch : changes) {
-        if (!IsEmptyItemId(ch.itemId) && ch.newClass > 0 && ch.newSlot < off::loadout::kMaxSlots) {
-            equippingSlots.insert({ch.newClass, ch.newSlot});
-        }
-    }
-
-    const ULONGLONG tick = NextPickTick();
-
-    // 1. Handle unequips (both slot-clear item_id=0 and item-id unequip with class=0 / slot=0xFFFF).
-    for (const auto& ch : changes) {
-        const bool slotClear = IsEmptyItemId(ch.itemId) && ch.newClass > 0 && ch.newSlot < off::loadout::kMaxSlots;
-        const bool idClear = IsVirtualItemId(ch.itemId) && (ch.newClass == 0 || ch.newSlot >= off::loadout::kMaxSlots);
-        if (!slotClear && !idClear) continue;
-
-        uint8_t* item = nullptr;
-        uint32_t def = 0;
-        uint16_t prevClass = 0;
-        uint16_t prevSlot = 0xFFFFu;
-        {
-            UniqueLock lock(g_invLock);
-            if (slotClear) {
-                for (const auto& kv : g_virtualItems) {
-                    uint8_t* cand = kv.second;
-                    if ((ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & 0x01u) &&
-                        ReadAt<uint16_t>(cand, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(ch.newClass) &&
-                        ReadAt<uint16_t>(cand, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(ch.newSlot)) {
-                        item = cand;
-                        def = kv.first;
-                        prevClass = static_cast<uint16_t>(ch.newClass);
-                        prevSlot = static_cast<uint16_t>(ch.newSlot);
-                        WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags,
-                                         ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & ~0x01u);
-                        WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, 0);
-                        WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
-                        break;
-                    }
-                }
-            } else {
-                def = VirtualItemDef(ch.itemId);
-                auto it = g_virtualItems.find(def);
-                if (it != g_virtualItems.end()) {
-                    item = it->second;
-                    prevClass = ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass);
-                    prevSlot = ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot);
-                    WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & ~0x01u);
-                    WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, 0);
-                    WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
-                }
-            }
-        }
-        if (item) NotifyItemUpdated(inv, item);
-        if (def && prevClass > 0 && prevSlot < off::loadout::kMaxSlots &&
-            !equippingSlots.count({prevClass, prevSlot})) {
-            QuickUnequipSlot(static_cast<int>(prevClass), static_cast<int>(prevSlot), static_cast<int>(def), tick);
-            std::string payload = std::to_string(def) + "|@unequip";
-            RecordPick(payload.c_str(), tick);
-            Log("[*] Native unequip: item %u (hero %u slot %u)", def, prevClass, prevSlot);
-        }
-    }
-
-    // 2. Handle equips.
-    for (const auto& ch : changes) {
-        if (IsEmptyItemId(ch.itemId) || ch.newClass == 0 || ch.newSlot >= off::loadout::kMaxSlots) continue;
-        const uint32_t def = FindDefInTypeCache(inv, ch.itemId);
-        if (!def) continue;
-
-        uint8_t* displaced = nullptr;
-        uint8_t* target = nullptr;
-        uint8_t style = (ch.styleIndex != 0xFFu) ? static_cast<uint8_t>(ch.styleIndex) : 0;
-
-        {
-            UniqueLock lock(g_invLock);
-            for (const auto& kv : g_virtualItems) {
-                uint8_t* cand = kv.second;
-                if (kv.first == def) continue;
-                if ((ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & 0x01u) &&
-                    ReadAt<uint16_t>(cand, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(ch.newClass) &&
-                    ReadAt<uint16_t>(cand, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(ch.newSlot)) {
-                    WriteAt<uint8_t>(cand, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & ~0x01u);
-                    WriteAt<uint16_t>(cand, off::inventory::kEconItemEqClass, 0);
-                    WriteAt<uint16_t>(cand, off::inventory::kEconItemEqSlot, 0xFFFFu);
-                    displaced = cand;
-                    break;
-                }
-            }
-            if (IsVirtualItemId(ch.itemId)) {
-                auto it = g_virtualItems.find(def);
-                if (it != g_virtualItems.end()) {
-                    target = it->second;
-                    if (ch.styleIndex != 0xFFu) {
-                        WriteAt<uint8_t>(target, off::inventory::kEconItemStyle, static_cast<uint8_t>(ch.styleIndex));
-                    }
-                    style = ReadAt<uint8_t>(target, off::inventory::kEconItemStyle);
-                    WriteAt<uint8_t>(target, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(target, off::inventory::kEconItemBitFlags) | 0x01u);
-                    WriteAt<uint16_t>(target, off::inventory::kEconItemEqClass, static_cast<uint16_t>(ch.newClass));
-                    WriteAt<uint16_t>(target, off::inventory::kEconItemEqSlot, static_cast<uint16_t>(ch.newSlot));
-                }
-            }
-        }
-        if (displaced) NotifyItemUpdated(inv, displaced);
-        if (target) NotifyItemUpdated(inv, target);
-
-        const bool isPersona = IsPersonaSlotForDef(static_cast<int>(ch.newClass), static_cast<int>(ch.newSlot), def);
-        std::string payload = std::to_string(def) + "|@style=" + std::to_string(style);
-        if (isPersona) payload += "\t@persona=1";
-        QuickEquipped(payload.c_str(), tick);
-        RecordPick(payload.c_str(), tick);
-        Log("[*] Native equip: item %u style %u (hero %u slot %u%s)",
-            def, style, ch.newClass, ch.newSlot, isPersona ? ", persona" : "");
-    }
-}
-
-void HandleVirtualSetStyle(uint64_t itemId, uint32_t styleIndex) {
-    uint8_t* inv = LocalPlayerInventory();
-    if (!inv || !IsVirtualItemId(itemId)) return;
-    const uint32_t def = VirtualItemDef(itemId);
-    const uint8_t style = static_cast<uint8_t>(styleIndex & 0xFFu);
-
-    uint8_t* item = nullptr;
-    uint16_t eqClass = 0;
-    uint16_t eqSlot = 0xFFFFu;
-    bool equipped = false;
-    {
-        UniqueLock lock(g_invLock);
-        auto it = g_virtualItems.find(def);
-        if (it != g_virtualItems.end()) {
-            item = it->second;
-            WriteAt<uint8_t>(item, off::inventory::kEconItemStyle, style);
-            equipped = (ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) != 0;
-            eqClass = ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass);
-            eqSlot = ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot);
-        }
-    }
-    if (item) NotifyItemUpdated(inv, item);
-
-    const ULONGLONG tick = NextPickTick();
-    const bool isPersona = equipped && IsPersonaSlotForDef(static_cast<int>(eqClass), static_cast<int>(eqSlot), def);
-    std::string payload = std::to_string(def) + "|@style=" + std::to_string(style);
-    if (isPersona) payload += "\t@persona=1";
-    QuickEquipped(payload.c_str(), tick);
-    RecordPick(payload.c_str(), tick);
-    Log("[*] Native style: item %u -> style %u", def, style);
-}
-
-// --- GC Safety Firewall ---
-
-int32_t HookedSendAndWait(void* gcClient, void* msgOut, void* msgIn,
-                          uint32_t replyMsgType, int32_t bDontDisconnect, int32_t timeoutSecs) {
-    bool handled = false;
-    t_sendAndWaitHandled = &handled;
-    int32_t ret = g_OrigSendAndWait(gcClient, msgOut, msgIn, replyMsgType, bDontDisconnect, timeoutSecs);
-    if (t_sendAndWaitHandled == &handled) t_sendAndWaitHandled = nullptr;
-    return (ret == 1 && handled) ? 0 : ret;
-}
-
-bool HookedBSendMessage(void* gcClient, uint32_t unMsgType, const uint8_t* pubData, uint32_t cubData) {
-    // Consume before any yield or re-entry so suspended jobs never collide on the same OS thread.
-    bool* const waitHandled = t_sendAndWaitHandled;
-    t_sendAndWaitHandled = nullptr;
-
-    const bool isProto = (unMsgType & 0x80000000u) != 0;
-    const uint32_t msgId = unMsgType & 0x7FFFFFFFu;
-
-    const uint8_t* hdr = nullptr;
-    size_t hdrLen = 0;
-    const uint8_t* body = nullptr;
-    size_t bodyLen = 0;
-    if (isProto && pubData && cubData >= 8) {
-        uint32_t hl = ReadAt<uint32_t>(pubData, 4);
-        if (8ull + hl <= cubData) {
-            hdr = pubData + 8;
-            hdrLen = hl;
-            body = pubData + 8 + hl;
-            bodyLen = cubData - 8 - hl;
-        }
-    }
-
-    if (isProto && body && bodyLen > 0) {
-        if (msgId == kMsgClientToGCEquipItems || msgId == kMsgAdjustItemEquippedState) {
-            std::vector<EquipChange> changes;
-            if (msgId == kMsgClientToGCEquipItems) {
-                DecodeEquipItems(body, bodyLen, changes);
-            } else {
-                EquipChange single;
-                if (DecodeAdjustEquip(body, bodyLen, single)) changes.push_back(single);
-            }
-            bool hasVirtual = false;
-            for (const auto& ch : changes) {
-                if (IsVirtualItemId(ch.itemId) ||
-                    (IsEmptyItemId(ch.itemId) && HasEquippedVirtualAt(ch.newClass, ch.newSlot))) {
-                    hasVirtual = true;
-                    break;
-                }
-            }
-            if (hasVirtual || ProtoContainsVirtualId(hdr, hdrLen) || ProtoContainsVirtualId(body, bodyLen)) {
-                if (!changes.empty()) HandleVirtualEquipBatch(changes);
-                if (waitHandled) {
-                    *waitHandled = true;
-                    return false;
-                }
-                return true;
-            }
-            // If equipping a real item into a slot holding a virtual item, clear the virtual item locally too.
-            for (const auto& ch : changes) {
-                if (!IsEmptyItemId(ch.itemId) && !IsVirtualItemId(ch.itemId) &&
-                    HasEquippedVirtualAt(ch.newClass, ch.newSlot)) {
-                    HandleVirtualEquipBatch({EquipChange{0, ch.newClass, ch.newSlot, 0xFFu}});
-                }
-            }
-        } else if (msgId == kMsgClientToGCSetItemStyle) {
-            uint64_t itemId = 0;
-            uint32_t styleIndex = 0;
-            if (DecodeSetItemStyle(body, bodyLen, itemId, styleIndex) && IsVirtualItemId(itemId)) {
-                HandleVirtualSetStyle(itemId, styleIndex);
-                if (waitHandled) {
-                    *waitHandled = true;
-                    return false;
-                }
-                return true;
-            }
-        }
-    }
-
-    if (GcPacketLeaksVirtualId(isProto, pubData, cubData)) {
-        Log("[!] GC firewall blocked msg %u (%u bytes) referencing virtual item or malformed framing", msgId, cubData);
-        return false;
-    }
-
-    return g_OrigBSendMessage(gcClient, unMsgType, pubData, cubData);
-}
+namespace {
 
 // --- Virtual Inventory Injection ---
 
@@ -760,247 +516,6 @@ uint8_t* CreateVirtualEconItem(uint32_t def, uint32_t accountId, uint32_t backpa
     return item;
 }
 
-std::string ReadDefStringLower(const uint8_t* itemDef, size_t offset) {
-    if (!IsReadableMem(itemDef + offset, sizeof(const char*))) return {};
-    const char* raw = ReadAt<const char*>(itemDef, offset);
-    if (!IsReadableMem(raw, 1) || !raw[0]) return {};
-    std::string out;
-    out.reserve(32);
-    for (size_t i = 0; i < 128; i++) {
-        if ((i == 0 || ((reinterpret_cast<uintptr_t>(raw + i) & 0xFFFu) == 0)) && !IsReadableMem(raw + i, 1)) {
-            return {};
-        }
-        unsigned char c = static_cast<unsigned char>(raw[i]);
-        if (c == 0) break;
-        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
-    }
-    return out;
-}
-
-std::string ReadDefStringLowerFast(const uint8_t* itemDef, size_t offset) {
-    if (!PlausiblePtr(itemDef)) return {};
-    const char* raw = ReadAt<const char*>(itemDef, offset);
-    if (!PlausiblePtr(raw) || !raw[0]) return {};
-    std::string out;
-    out.reserve(32);
-    for (size_t i = 0; i < 128 && raw[i]; i++) {
-        unsigned char c = static_cast<unsigned char>(raw[i]);
-        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
-    }
-    return out;
-}
-
-bool ContainsAnyToken(const std::string& value, const char* const* tokens, size_t count) {
-    if (value.empty()) return false;
-    for (size_t i = 0; i < count; i++) {
-        if (value.find(tokens[i]) != std::string::npos) return true;
-    }
-    return false;
-}
-
-bool ShouldInjectDef(uint32_t def, const uint8_t* itemDef, const std::unordered_set<uint32_t>& quickNonDefault) {
-    if (!def || !PlausiblePtr(itemDef)) return false;
-    const int32_t loadoutSlot = ReadAt<int32_t>(itemDef, off::inventory::kDefLoadoutSlot);
-    if (loadoutSlot < 0) return false;
-    const uint8_t f108 = ReadAt<uint8_t>(itemDef, off::inventory::kDefFlags108);
-    if ((f108 & 0x03u) != 0) return false;
-
-    const uint8_t typeFlags = ReadAt<uint8_t>(itemDef, off::inventory::kDefTypeFlags);
-    if ((typeFlags & 0xC0u) != 0) return false;  // supply_crate (treasures) and keys
-
-    const std::string itemSlot = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemSlot);
-    if (itemSlot == "none") return false;
-
-    const std::string itemClass = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemClass);
-    const std::string prefab = ReadDefStringLowerFast(itemDef, off::inventory::kDefPrefab);
-
-    static constexpr const char* kBlockedClasses[] = {
-        "supply_crate", "treasure", "chest", "crate", "capsule", "bundle", "gem",
-        "sticker", "recipe", "ticket", "league", "consumable", "mystery_item",
-        "retired_item", "player_card", "booster", "pass", "key", "pennant",
-        "trophy", "relic", "charm", "spray", "emoticon", "chatwheel", "autograph",
-        "fantasy",
-    };
-    if (ContainsAnyToken(itemClass, kBlockedClasses, sizeof(kBlockedClasses) / sizeof(kBlockedClasses[0]))) {
-        return false;
-    }
-    if (itemSlot != "river_vial" && itemClass.find("tool") != std::string::npos) {
-        return false;
-    }
-
-    static constexpr const char* kBlockedPrefabs[] = {
-        "treasure", "chest", "crate", "capsule", "bundle", "key", "ticket",
-        "league", "gem", "sticker", "consumable", "pennant", "recipe", "coupon",
-        "booster", "pass", "relic", "charm", "trophy", "card", "spray",
-        "emoticon", "chatwheel", "autograph", "default_item", "event_action",
-        "mystery", "fantasy",
-    };
-    if (ContainsAnyToken(prefab, kBlockedPrefabs, sizeof(kBlockedPrefabs) / sizeof(kBlockedPrefabs[0]))) {
-        return false;
-    }
-    if (itemSlot != "river_vial" && prefab.find("tool") != std::string::npos) {
-        return false;
-    }
-
-    if (quickNonDefault.count(def) > 0) return true;
-    const uint8_t f109 = ReadAt<uint8_t>(itemDef, off::inventory::kDefFlags109);
-    if ((f109 & 0x10u) == 0 || !IsItemDefVisible(const_cast<uint8_t*>(itemDef))) return false;
-    return !itemSlot.empty() || (typeFlags & 0x07u) != 0;
-}
-
-bool IsBaseSocketableDef(const uint8_t* itemDef) {
-    if (!PlausiblePtr(itemDef)) return false;
-    const int32_t heroId = ReadAt<int32_t>(itemDef, off::inventory::kDefHeroId);
-    if (heroId <= 0) return false;
-    const uint8_t typeFlags = ReadAt<uint8_t>(itemDef, off::inventory::kDefTypeFlags);
-    if ((typeFlags & 0x02u) != 0) return false;  // taunts
-    const std::string itemSlot = ReadDefStringLowerFast(itemDef, off::inventory::kDefItemSlot);
-    static constexpr const char* kNonSocketableSlots[] = {
-        "taunt", "voice", "persona_selector", "ability_effects", "loading_screen",
-        "emoticon", "action_item", "cursor_pack", "music", "announcer", "mega_kills",
-        "hud_skin", "terrain", "weather", "river_vial", "emblem", "versus_screen",
-        "multikill_banner",
-    };
-    for (const char* s : kNonSocketableSlots) {
-        if (itemSlot == s) return false;
-    }
-    return true;
-}
-
-bool AutoScanItemDefOffsets(const std::unordered_map<uint32_t, const uint8_t*>& schemaDefs) {
-    auto getDef = [&](uint32_t def) -> const uint8_t* {
-        auto it = schemaDefs.find(def);
-        return (it != schemaDefs.end() && IsReadableMem(it->second, 0x290)) ? it->second : nullptr;
-    };
-    const uint8_t* d4098 = getDef(4098);  // Kimono of the Ebony Tower (Juggernaut=8, back, wearable, .vmdl)
-    const uint8_t* d5957 = getDef(5957);  // Fractal Horns of Inner Abysm (TB=109, hero_base, wearable)
-    const uint8_t* d5810 = getDef(5810);  // Blades of Voth Domosh (LC=104, hero_base, wearable)
-    const uint8_t* d4041 = getDef(4041);  // Taunt: Beautiful Snowangel (prefab=taunt, typeFlags&0x02)
-    if (!d4098 || !d5957 || !d5810) return false;
-
-    bool changed = false;
-    auto updateOff = [&](const char* name, size_t& target, size_t found) {
-        if (found != target) {
-            Log("[*] Auto-resolved CDOTAItemDefinition::%s: 0x%zX -> 0x%zX", name, target, found);
-            target = found;
-            changed = true;
-        }
-    };
-
-    const size_t oldItemClass = off::inventory::kDefItemClass;
-    const size_t oldModelWorld = off::inventory::kDefModelWorld;
-
-    for (size_t off = 0x08; off <= 0x260; off += 8) {
-        std::string s1 = ReadDefStringLower(d4098, off);
-        std::string s2 = ReadDefStringLower(d5957, off);
-        if (s1 == "wearable" && s2 == "wearable") {
-            if (!d4041 || ReadDefStringLower(d4041, off) == "taunt") {
-                updateOff("kDefPrefab", off::inventory::kDefPrefab, off);
-            }
-        } else if (s1 == "dota_item_wearable" && s2 == "dota_item_wearable") {
-            updateOff("kDefItemClass", off::inventory::kDefItemClass, off);
-        } else if (s1 == "back" && s2 == "hero_base") {
-            updateOff("kDefItemSlot", off::inventory::kDefItemSlot, off);
-        } else if (s1.find("lord_cape_kimono.vmdl") != std::string::npos) {
-            updateOff("kDefModelWorld", off::inventory::kDefModelWorld, off);
-        }
-    }
-
-    for (size_t off = 0x100; off <= 0x260; off += 4) {
-        if (ReadAt<int32_t>(d4098, off) == 8 && ReadAt<int32_t>(d5957, off) == 109 &&
-            ReadAt<int32_t>(d5810, off) == 104 && off >= 4 &&
-            ReadAt<int32_t>(d4098, off - 4) >= 0 && ReadAt<int32_t>(d5957, off - 4) >= 0) {
-            updateOff("kDefHeroId", off::inventory::kDefHeroId, off);
-            updateOff("kDefLoadoutSlot", off::inventory::kDefLoadoutSlot, off - 4);
-            break;
-        }
-    }
-
-    if (d4041) {
-        for (size_t off = 0x180; off <= 0x280; off++) {
-            if ((ReadAt<uint8_t>(d4098, off) & 0xC3u) == 0x01u &&
-                (ReadAt<uint8_t>(d5957, off) & 0xC3u) == 0x01u &&
-                (ReadAt<uint8_t>(d5810, off) & 0xC3u) == 0x01u &&
-                (ReadAt<uint8_t>(d4041, off) & 0xC3u) == 0x02u) {
-                updateOff("kDefTypeFlags", off::inventory::kDefTypeFlags, off);
-                break;
-            }
-        }
-    }
-
-    if (off::inventory::kDefItemClass != oldItemClass) {
-        const ptrdiff_t delta = static_cast<ptrdiff_t>(off::inventory::kDefItemClass) - static_cast<ptrdiff_t>(oldItemClass);
-        updateOff("kDefFlags108", off::inventory::kDefFlags108, static_cast<size_t>(static_cast<ptrdiff_t>(off::inventory::kDefFlags108) + delta));
-        updateOff("kDefFlags109", off::inventory::kDefFlags109, static_cast<size_t>(static_cast<ptrdiff_t>(off::inventory::kDefFlags109) + delta));
-        updateOff("kDefVisuals", off::inventory::kDefVisuals, static_cast<size_t>(static_cast<ptrdiff_t>(off::inventory::kDefVisuals) + delta));
-    }
-    if (off::inventory::kDefModelWorld != oldModelWorld) {
-        const ptrdiff_t delta = static_cast<ptrdiff_t>(off::inventory::kDefModelWorld) - static_cast<ptrdiff_t>(oldModelWorld);
-        updateOff("kDefModelsCount", off::inventory::kDefModelsCount, static_cast<size_t>(static_cast<ptrdiff_t>(off::inventory::kDefModelsCount) + delta));
-        updateOff("kDefModelsData", off::inventory::kDefModelsData, static_cast<size_t>(static_cast<ptrdiff_t>(off::inventory::kDefModelsData) + delta));
-    }
-    return changed;
-}
-
-bool VerifySchemaOffsets(const std::unordered_map<uint32_t, const uint8_t*>& schemaDefs) {
-    static int status = 0;  // 0 = pending, 1 = ok, -1 = failed
-    if (status != 0) return status > 0;
-    if (schemaDefs.size() < 1000) return false;
-
-    auto checkAnchor = [&](uint32_t def, int32_t wantHero, const char* wantSlot, bool wantModel, bool wantVisuals, bool logFail) {
-        auto it = schemaDefs.find(def);
-        if (it == schemaDefs.end() || !PlausiblePtr(it->second)) {
-            if (logFail) Log("[-] Schema offset check failed: anchor def %u missing", def);
-            return false;
-        }
-        const uint8_t* d = it->second;
-        const int32_t hero = ReadAt<int32_t>(d, off::inventory::kDefHeroId);
-        const int32_t slotIdx = ReadAt<int32_t>(d, off::inventory::kDefLoadoutSlot);
-        const uint8_t typeFlags = ReadAt<uint8_t>(d, off::inventory::kDefTypeFlags);
-        const std::string prefab = ReadDefStringLower(d, off::inventory::kDefPrefab);
-        const std::string itemSlot = ReadDefStringLower(d, off::inventory::kDefItemSlot);
-        const std::string modelW = ReadDefStringLower(d, off::inventory::kDefModelWorld);
-        bool hasVmdl = modelW.find(".vmdl") != std::string::npos;
-        if (!hasVmdl) {
-            int32_t n = ReadAt<int32_t>(d, off::inventory::kDefModelsCount);
-            const char* const* arr = ReadAt<const char* const*>(d, off::inventory::kDefModelsData);
-            if (n > 0 && n < 64 && PlausiblePtr(arr) && PlausiblePtr(arr[0])) {
-                std::string m0 = Normalize(arr[0]);
-                hasVmdl = m0.find(".vmdl") != std::string::npos;
-            }
-        }
-        const uint8_t* visuals = ReadAt<uint8_t*>(d, off::inventory::kDefVisuals);
-
-        if (hero != wantHero || slotIdx < 0 || prefab != "wearable" || (typeFlags & 0xC0u) != 0 ||
-            (wantSlot && itemSlot != wantSlot) ||
-            (wantModel && !hasVmdl) ||
-            (wantVisuals && !PlausiblePtr(visuals))) {
-            if (logFail) {
-                Log("[-] Schema offset mismatch on def %u: hero=%d (want %d) slotIdx=%d prefab='%s' itemSlot='%s' type=0x%02X hasVmdl=%d visuals=%p",
-                    def, hero, wantHero, slotIdx, prefab.c_str(), itemSlot.c_str(), typeFlags, hasVmdl ? 1 : 0,
-                    (const void*)visuals);
-            }
-            return false;
-        }
-        return true;
-    };
-
-    bool ok = checkAnchor(4098, 8, "back", true, false, false) && checkAnchor(5957, 109, nullptr, false, true, false);
-    if (!ok) {
-        AutoScanItemDefOffsets(schemaDefs);
-        ok = checkAnchor(4098, 8, "back", true, false, true) && checkAnchor(5957, 109, nullptr, false, true, true);
-    }
-    if (!ok) {
-        status = -1;
-        Log("[-] Native inventory disabled due to schema offset mismatch (update offsets.h)");
-        g_nativeInvReady.store(0, std::memory_order_release);
-        return false;
-    }
-    status = 1;
-    Log("[+] Schema offsets verified (defs=%zu, anchors 4098/5957 ok)", schemaDefs.size());
-    return true;
-}
-
 void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed) {
     if (!g_nativeInvReady || !inv || !soCache || !g_GetItemSchema || !g_FindTypeCache) return;
     UniqueLock injectLock(g_injectLock);
@@ -1041,11 +556,13 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
 
     std::unordered_set<uint32_t> realOwnedDefs;
     std::unordered_map<uint32_t, uint8_t*> existingVirtual;
+    std::vector<uint8_t*> discardedVirtual;
     uint32_t nextPos = kVirtualBackpackBase;
 
     void* tc = nullptr;
     {
         UniqueLock tcLock(g_typeCacheLock);
+        ScopedDepth tcDepth(t_inTypeCacheWrite);
         tc = g_FindTypeCache(soCache, 1);
         if (tc) {
             int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);
@@ -1066,7 +583,10 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
                     const bool allowed = !alreadySubscribed
                         ? (sit != schemaDefs.end() && ShouldInjectDef(def, sit->second, quickNonDefault))
                         : true;
-                    if (!allowed) continue;
+                    if (!allowed) {
+                        discardedVirtual.push_back(obj);
+                        continue;
+                    }
                     existingVirtual[def] = obj;
                 } else {
                     realOwnedDefs.insert(def);
@@ -1077,6 +597,9 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
                 WriteAt<int32_t>(tc, off::inventory::kTypeCacheCount, writeIdx);
             }
         }
+    }
+    for (uint8_t* obj : discardedVirtual) {
+        DestroyVirtualEconItem(obj);
     }
 
     const LONG socketVer = g_socketConfigVersion;
@@ -1129,15 +652,20 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         }
     }
 
-    size_t addedToCache = 0;
+    std::vector<uint8_t*> added;
+    std::vector<uint8_t*> failed;
+    added.reserve(created.size());
     if (!created.empty()) {
         UniqueLock tcLock(g_typeCacheLock);
+        ScopedDepth tcDepth(t_inTypeCacheWrite);
         tc = g_FindTypeCache(soCache, 1);
         size_t startIdx = 0;
         if (!tc) {
             auto addClean = reinterpret_cast<CacheAddCleanFn>((*reinterpret_cast<void***>(soCache))[3]);
             if (addClean(soCache, created[0])) {
-                addedToCache = 1;
+                added.push_back(created[0]);
+            } else {
+                failed.push_back(created[0]);
             }
             startIdx = 1;
             tc = g_FindTypeCache(soCache, 1);
@@ -1148,10 +676,21 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
             auto tcAddClean = reinterpret_cast<TcAddCleanFn>((*reinterpret_cast<void***>(tc))[2]);
             ensureCap(tc, curCount + static_cast<int32_t>(created.size() - startIdx));
             for (size_t i = startIdx; i < created.size(); i++) {
-                tcAddClean(tc, created[i]);
+                if (tcAddClean(tc, created[i])) {
+                    added.push_back(created[i]);
+                } else {
+                    failed.push_back(created[i]);
+                }
             }
-            addedToCache = created.size();
+        } else {
+            for (size_t i = startIdx; i < created.size(); i++) {
+                failed.push_back(created[i]);
+            }
         }
+    }
+    for (uint8_t* item : failed) {
+        newMeta.erase(ReadAt<uint32_t>(item, off::inventory::kEconItemDef));
+        DestroyVirtualEconItem(item);
     }
 
     size_t totalVirtual = 0;
@@ -1159,17 +698,15 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         UniqueLock lock(g_invLock);
         g_virtualItems = std::move(existingVirtual);
         g_virtualMeta = std::move(newMeta);
-        for (size_t i = 0; i < addedToCache; i++) {
-            uint8_t* item = created[i];
+        for (uint8_t* item : added) {
             g_virtualItems[ReadAt<uint32_t>(item, off::inventory::kEconItemDef)] = item;
         }
         totalVirtual = g_virtualItems.size();
     }
 
-    if (alreadySubscribed && addedToCache > 0 && g_InsertById && g_OnItemAdded) {
+    if (alreadySubscribed && !added.empty() && g_InsertById && g_OnItemAdded) {
         void* mapById = PtrAt(inv, off::inventory::kInvMapById);
-        for (size_t i = 0; i < addedToCache; i++) {
-            uint8_t* item = created[i];
+        for (uint8_t* item : added) {
             uint64_t id = ReadAt<uint64_t>(item, off::inventory::kEconItemId);
             void* ptr = item;
             g_InsertById(mapById, &id, &ptr, nullptr);
@@ -1178,25 +715,25 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         if (g_PostInvUpdate) g_PostInvUpdate(inv);
     }
 
-    if (addedToCache == 0 && totalVirtual == 0) {
+    if (added.empty() && totalVirtual == 0) {
         Log("[*] Native inventory: schema not ready yet (maxIdx=%d, real=%zu), will retry",
             maxIdx, realOwnedDefs.size());
         return;
     }
 
-    g_lastSyncedPersonaVer = g_personaVersion;
-    g_lastSyncedSocketVer = socketVer;
+    g_lastSyncedPersonaVer.store(g_personaVersion.load(std::memory_order_acquire), std::memory_order_release);
+    g_lastSyncedSocketVer.store(socketVer, std::memory_order_release);
     g_injected.store(1, std::memory_order_release);
     InvalidateEquippedSetCache();
     Log("[+] Native inventory: injected %zu virtual items (%zu socketed, %zu real preserved, %s, %llu ms)",
-        created.size(), socketedCount, realOwnedDefs.size(), alreadySubscribed ? "mid-session" : "on-subscribe",
+        added.size(), socketedCount, realOwnedDefs.size(), alreadySubscribed ? "mid-session" : "on-subscribe",
         static_cast<unsigned long long>(GetTickCount64() - t0));
 }
 
 void VirtualInventorySyncGems(uint8_t* inv) {
     if (!g_injected || !inv || !g_SoUpdated) return;
     const auto snap = SnapshotSocketConfig();
-    std::vector<uint8_t*> changed;
+    std::vector<std::pair<uint32_t, uint8_t*>> changed;
     {
         UniqueLock lock(g_invLock);
         for (const auto& kv : g_virtualItems) {
@@ -1218,10 +755,10 @@ void VirtualInventorySyncGems(uint8_t* inv) {
             ApplyVirtualEconItemSockets(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot,
                                         nextSpec, true);
             mit->second.sockets = std::move(nextSpec);
-            changed.push_back(item);
+            changed.emplace_back(def, item);
         }
     }
-    for (uint8_t* item : changed) NotifyItemUpdated(inv, item);
+    for (const auto& kv : changed) NotifyItemUpdated(inv, kv.first, kv.second);
     if (!changed.empty()) {
         InvalidateEquippedSetCache();
         Log("[+] Native sockets synced: %zu item(s) updated", changed.size());
@@ -1231,7 +768,7 @@ void VirtualInventorySyncGems(uint8_t* inv) {
 void VirtualInventorySyncPreset(uint8_t* inv) {
     if (!g_injected || !inv || !g_SoUpdated) return;
     auto desired = BuildDesiredPresetMap();
-    std::vector<uint8_t*> changed;
+    std::vector<std::pair<uint32_t, uint8_t*>> changed;
     {
         UniqueLock lock(g_invLock);
         for (const auto& kv : g_virtualItems) {
@@ -1257,10 +794,10 @@ void VirtualInventorySyncPreset(uint8_t* inv) {
             WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, wantClass);
             WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, wantSlot);
             WriteAt<uint8_t>(item, off::inventory::kEconItemStyle, wantStyle);
-            changed.push_back(item);
+            changed.emplace_back(def, item);
         }
     }
-    for (uint8_t* item : changed) NotifyItemUpdated(inv, item);
+    for (const auto& kv : changed) NotifyItemUpdated(inv, kv.first, kv.second);
     if (!changed.empty()) InvalidateEquippedSetCache();
 }
 
@@ -1272,6 +809,7 @@ uint64_t HookedSerializeSoCache(void* self, void* outMsg, void* soCache) {
     if (!soCache || !g_FindTypeCache) return g_OrigSerializeSoCache(self, outMsg, soCache);
 
     UniqueLock tcLock(g_typeCacheLock);
+    ScopedDepth tcDepth(t_inTypeCacheWrite);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return g_OrigSerializeSoCache(self, outMsg, soCache);
 
@@ -1313,7 +851,7 @@ void HookedSoCacheSubscribed(void* inv, const void* soid, void* soCache) {
 void HookedSoCacheUnsubscribed(void* inv, const void* soid) {
     uint8_t* local = LocalPlayerInventory();
     if (local && inv == local && SameSoid(local, soid)) {
-        UniqueLock notifyLock(g_soNotifyLock);
+        CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
         {
             UniqueLock lock(g_invLock);
             g_virtualItems.clear();
@@ -1363,85 +901,7 @@ uint8_t HookedGetItemGemState(void* mgr, const void* econIface) {
     return state;
 }
 
-bool ItemDefMatchesAnyModel(const uint8_t* itemDef, const std::set<std::string>& models) {
-    auto checkStr = [&](const char* raw) {
-        if (!PlausiblePtr(raw) || !raw[0]) return false;
-        std::string norm = Normalize(raw);
-        if (norm.size() > 2 && norm.compare(norm.size() - 2, 2, "_c") == 0) norm.resize(norm.size() - 2);
-        return models.count(norm) > 0;
-    };
-    if (checkStr(ReadAt<const char*>(itemDef, off::inventory::kDefModelPlayer))) return true;
-    if (checkStr(ReadAt<const char*>(itemDef, off::inventory::kDefModelWorld))) return true;
-    int32_t n = ReadAt<int32_t>(itemDef, off::inventory::kDefModelsCount);
-    const char* const* arr = ReadAt<const char* const*>(itemDef, off::inventory::kDefModelsData);
-    if (n > 0 && n < 64 && PlausiblePtr(arr)) {
-        for (int32_t i = 0; i < n; i++) {
-            if (checkStr(arr[i])) return true;
-        }
-    }
-    return false;
-}
-
 }  // namespace
-
-void SyncSkipModelCombine() {
-    if (!g_GetItemSchema) return;
-    void* schema = g_GetItemSchema();
-    if (!schema) return;
-
-    std::set<std::string> wanted;
-    {
-        SharedLock lock(g_personaLock);
-        wanted = g_noMerge;
-    }
-    {
-        SharedLock lock(g_glowsLock);
-        for (const auto& d : g_glowDefs) {
-            if (d.place == 3 && !d.item.empty()) wanted.insert(d.item);
-        }
-    }
-
-    const int32_t maxIdx = ReadAt<int32_t>(schema, off::inventory::kSchemaItemsMax);
-    const uint32_t flags = ReadAt<uint32_t>(schema, off::inventory::kSchemaItemsFlags);
-    const uint8_t* entries = (flags & 0x7FFFFFFFu) ? ReadAt<const uint8_t*>(schema, off::inventory::kSchemaItemsData) : nullptr;
-    if (maxIdx <= 0 || maxIdx > 200000 || !entries) return;
-
-    std::unordered_set<uint32_t> activeDefs;
-    bool flipped = false;
-    for (int32_t i = 0; i < maxIdx; i++) {
-        const uint8_t* e = entries + static_cast<size_t>(i) * off::inventory::kSchemaItemStride;
-        if (ReadAt<int32_t>(e, 0x10) < -1) continue;
-        const uint32_t def = ReadAt<uint32_t>(e, 0x00);
-        const uint8_t* itemDef = ReadAt<const uint8_t*>(e, 0x08);
-        if (!PlausiblePtr(itemDef)) continue;
-        uint8_t* visuals = ReadAt<uint8_t*>(itemDef, off::inventory::kDefVisuals);
-        if (!PlausiblePtr(visuals)) continue;
-
-        if (!wanted.empty() && ItemDefMatchesAnyModel(itemDef, wanted)) {
-            activeDefs.insert(def);
-            if (!g_origSkipCombine.count(def)) {
-                g_origSkipCombine[def] = visuals[off::inventory::kVisualsSkipCombine];
-            }
-            if (visuals[off::inventory::kVisualsSkipCombine] == 0) {
-                visuals[off::inventory::kVisualsSkipCombine] = 1;
-                flipped = true;
-            }
-        } else {
-            auto it = g_origSkipCombine.find(def);
-            if (it != g_origSkipCombine.end()) {
-                if (visuals[off::inventory::kVisualsSkipCombine] != it->second) {
-                    visuals[off::inventory::kVisualsSkipCombine] = it->second;
-                    flipped = true;
-                }
-                g_origSkipCombine.erase(it);
-            }
-        }
-    }
-    if (flipped) {
-        Log("[+] SkipModelCombine synced: %zu active definitions", activeDefs.size());
-        g_refreshPending.store(1, std::memory_order_release);
-    }
-}
 
 void ResolveNativeInventory(const uint8_t* base, const Section& text, const Section& rdata, const Section& data) {
     auto inText = [&](const uint8_t* p) { return p && p >= text.start && p < text.start + text.size; };
@@ -1749,9 +1209,11 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
 }
 
 void InventoryTick(int kind) {
-    if (g_GetItemSchema && (g_lastSkipGlowsVer != g_glowsVersion || g_lastSkipPersonaVer != g_personaVersion)) {
-        g_lastSkipGlowsVer = g_glowsVersion;
-        g_lastSkipPersonaVer = g_personaVersion;
+    if (g_GetItemSchema &&
+        (g_lastSkipGlowsVer.load(std::memory_order_acquire) != g_glowsVersion.load(std::memory_order_acquire) ||
+         g_lastSkipPersonaVer.load(std::memory_order_acquire) != g_personaVersion.load(std::memory_order_acquire))) {
+        g_lastSkipGlowsVer.store(g_glowsVersion.load(std::memory_order_acquire), std::memory_order_release);
+        g_lastSkipPersonaVer.store(g_personaVersion.load(std::memory_order_acquire), std::memory_order_release);
         SyncSkipModelCombine();
     }
     if (!g_nativeInvReady) return;
@@ -1763,23 +1225,23 @@ void InventoryTick(int kind) {
             void* soCache = ReadAt<void*>(inv, off::inventory::kInvSoCache);
             if (soCache) {
                 InjectVirtualInventory(inv, soCache, true);
-                if (g_injected && g_uiEngine && g_loopPanels[kind] && g_OrigRunScript) {
-                    t_inOurScript = true;
-                    g_OrigRunScript(g_uiEngine, g_loopPanels[kind],
+                void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
+                if (g_injected && g_uiEngine && panel && g_OrigRunScript) {
+                    ScopedBoolGuard scriptGuard(t_inOurScript);
+                    g_OrigRunScript(g_uiEngine, panel,
                                     "$.DispatchEvent('DOTALoadoutChanged');", "dota_skins_inv_ready.js", 0);
-                    t_inOurScript = false;
                 }
             }
         }
         return;
     }
 
-    if (g_lastSyncedPersonaVer != g_personaVersion) {
-        g_lastSyncedPersonaVer = g_personaVersion;
+    if (g_lastSyncedPersonaVer.load(std::memory_order_acquire) != g_personaVersion.load(std::memory_order_acquire)) {
+        g_lastSyncedPersonaVer.store(g_personaVersion.load(std::memory_order_acquire), std::memory_order_release);
         VirtualInventorySyncPreset(inv);
     }
-    if (g_lastSyncedSocketVer != g_socketConfigVersion) {
-        g_lastSyncedSocketVer = g_socketConfigVersion;
+    if (g_lastSyncedSocketVer.load(std::memory_order_acquire) != g_socketConfigVersion.load(std::memory_order_acquire)) {
+        g_lastSyncedSocketVer.store(g_socketConfigVersion.load(std::memory_order_acquire), std::memory_order_release);
         VirtualInventorySyncGems(inv);
     }
 }
@@ -1800,6 +1262,7 @@ int GetRealEquippedItemDef(int hero, int slot) {
     if (!inv) return 0;
     void* soCache = ReadAt<void*>(inv, off::inventory::kInvSoCache);
     if (!soCache) return 0;
+    CondSharedLock tcLock(g_typeCacheLock, t_inTypeCacheWrite == 0);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return 0;
     int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);

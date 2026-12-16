@@ -44,6 +44,55 @@ private:
     SRWLOCK& lock_;
 };
 
+class ScopedBoolGuard {
+public:
+    explicit ScopedBoolGuard(bool& flag, bool value = true) : flag_(flag), prev_(flag) { flag_ = value; }
+    ~ScopedBoolGuard() { flag_ = prev_; }
+    ScopedBoolGuard(const ScopedBoolGuard&) = delete;
+    ScopedBoolGuard& operator=(const ScopedBoolGuard&) = delete;
+private:
+    bool& flag_;
+    bool prev_;
+};
+
+class ScopedDepth {
+public:
+    explicit ScopedDepth(int& depth) : depth_(depth) { ++depth_; }
+    ~ScopedDepth() { --depth_; }
+    ScopedDepth(const ScopedDepth&) = delete;
+    ScopedDepth& operator=(const ScopedDepth&) = delete;
+private:
+    int& depth_;
+};
+
+class CondSharedLock {
+public:
+    CondSharedLock(SRWLOCK& lock, bool acquire) : lock_(acquire ? &lock : nullptr) {
+        if (lock_) AcquireSRWLockShared(lock_);
+    }
+    ~CondSharedLock() {
+        if (lock_) ReleaseSRWLockShared(lock_);
+    }
+    CondSharedLock(const CondSharedLock&) = delete;
+    CondSharedLock& operator=(const CondSharedLock&) = delete;
+private:
+    SRWLOCK* lock_;
+};
+
+class CondUniqueLock {
+public:
+    CondUniqueLock(SRWLOCK& lock, bool acquire) : lock_(acquire ? &lock : nullptr) {
+        if (lock_) AcquireSRWLockExclusive(lock_);
+    }
+    ~CondUniqueLock() {
+        if (lock_) ReleaseSRWLockExclusive(lock_);
+    }
+    CondUniqueLock(const CondUniqueLock&) = delete;
+    CondUniqueLock& operator=(const CondUniqueLock&) = delete;
+private:
+    SRWLOCK* lock_;
+};
+
 // --- String & config helpers ---
 inline bool ConsumePrefix(std::string_view& sv, std::string_view prefix) {
     if (sv.size() < prefix.size() || sv.compare(0, prefix.size(), prefix) != 0) return false;
@@ -55,6 +104,12 @@ std::string Normalize(std::string p);
 std::vector<std::string> Split(std::string_view s, char sep);
 std::string HeroKey(std::string_view name);
 std::string JsString(std::string_view s);
+
+// --- Per-session Panorama IPC framing ---
+std::string GenerateIpcPrefix();
+const std::string& SessionIpcPrefix();
+bool ExtractIpcCommand(const char* msg, std::string_view prefix, std::string_view& outCmd);
+bool MatchIpcFmt(const char* fmt, const void* arg1, std::string_view prefix, std::string_view& outCmd);
 
 // --- Lightweight JSON builder ---
 class JsonWriter {

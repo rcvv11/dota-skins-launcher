@@ -11,7 +11,7 @@ SRWLOCK g_loadedAsLock = SRWLOCK_INIT;
 std::unordered_map<std::string, std::string> g_loadedAs;
 std::atomic<LONG> g_loadedAsVersion{0};
 std::atomic<LONG> g_substituted{0};
-DWORD g_mainThread = 0;
+std::atomic<DWORD> g_mainThread{0};
 
 SetResourceNameFn g_SetResourceName = nullptr;
 BlockingLoadFn g_BlockingLoad = nullptr;
@@ -159,9 +159,10 @@ void LoadStandInNow(void* rs, ResourceName* name) {
     if (_strnicmp(cur, "models/items/dota_skins_slots/", 30) != 0) return;
     auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(rs))[kGetStatusSlot]);
     if (status(rs, name) == kResourceResident) return;
-    t_inJitLoad = true;
-    g_BlockingLoad(rs, name, 0);
-    t_inJitLoad = false;
+    {
+        ScopedBoolGuard jitGuard(t_inJitLoad);
+        g_BlockingLoad(rs, name, 0);
+    }
     Log("[%c] Stand-in %s loaded for the match",
         status(rs, name) == kResourceResident ? '+' : '-', cur);
 }
@@ -189,9 +190,11 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
             std::string own = std::string(kOwnPrefix) + path;
             ResourceName other;
             if (g_SetResourceName(&other, own.c_str())) {
-                t_inJitLoad = true;
-                void* binding = g_BlockingLoad(rs, &other, 0);
-                t_inJitLoad = false;
+                void* binding = nullptr;
+                {
+                    ScopedBoolGuard jitGuard(t_inJitLoad);
+                    binding = g_BlockingLoad(rs, &other, 0);
+                }
                 auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(rs))[kGetStatusSlot]);
                 if (binding && status(rs, &other) == kResourceResident) {
                     UniqueLock lock(g_preloadLock);
@@ -406,7 +409,7 @@ bool SetupResourceHooks(HMODULE rs) {
             return false;
         }
     }
-    g_ResourceSystem = lea + 7 + *reinterpret_cast<int32_t*>(lea + 3);
+    g_ResourceSystem = lea + 7 + ReadAt<int32_t>(lea, 3);
 
     if (!InstallHook(target, reinterpret_cast<void*>(&HookedInitForFileRead),
                      reinterpret_cast<void**>(&g_OrigInitForFileRead))) {

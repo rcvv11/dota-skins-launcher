@@ -2,7 +2,6 @@
 #include "hook.h"
 #include "log_thunks.h"
 
-#include <psapi.h>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -13,7 +12,7 @@ RunScriptFn g_OrigRunScript = nullptr;
 thread_local bool t_inOurScript = false;
 void* g_uiEngine = nullptr;
 thread_local void* g_injectPanel = nullptr;
-void* g_loopPanels[2] = {nullptr, nullptr};
+std::atomic<void*> g_loopPanels[2] = {nullptr, nullptr};
 const char* const kLoopNames[2] = {"dash", "hud"};
 std::atomic<LONG> g_glowsSent[2] = {-1, -1};
 
@@ -32,25 +31,26 @@ constexpr uint8_t kRunScriptProlog[] = {
 
 uint8_t* FindRunScript(HMODULE mod) {
     static constexpr char kName[] = "CUIEngine::RunScript (compile+run)";
-    MODULEINFO mi{};
-    if (!GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi))) return nullptr;
-    auto* base = static_cast<uint8_t*>(mi.lpBaseOfDll);
-    const size_t size = mi.SizeOfImage;
+    Section rdata{}, text{};
+    if (!ModuleSection(mod, ".rdata", rdata) || !ModuleSection(mod, ".text", text)) return nullptr;
     uint8_t* str = nullptr;
-    for (size_t i = 0; i + sizeof(kName) <= size; i++) {
-        if (memcmp(base + i, kName, sizeof(kName)) == 0) {
-            str = base + i;
+    for (size_t i = 0; i + sizeof(kName) <= rdata.size; i++) {
+        if (memcmp(rdata.start + i, kName, sizeof(kName)) == 0) {
+            str = rdata.start + i;
             break;
         }
     }
     if (!str) return nullptr;
-    for (size_t i = 0; i + 7 <= size; i++) {
-        uint8_t* p = base + i;
+    for (size_t i = 0; i + 7 <= text.size; i++) {
+        uint8_t* p = text.start + i;
         if (p[0] != 0x48 || p[1] != 0x8D || p[2] != 0x0D) continue;
-        if (p + 7 + *reinterpret_cast<int32_t*>(p + 3) != str) continue;
-        for (size_t back = 0; back < 0x200 && p - back >= base; back++) {
+        if (p + 7 + ReadAt<int32_t>(p, 3) != str) continue;
+        for (size_t back = 0; back < 0x200 && p - back >= text.start; back++) {
             uint8_t* f = p - back;
-            if (memcmp(f, kRunScriptProlog, sizeof(kRunScriptProlog)) == 0) return f;
+            if (f + sizeof(kRunScriptProlog) <= text.start + text.size &&
+                memcmp(f, kRunScriptProlog, sizeof(kRunScriptProlog)) == 0) {
+                return f;
+            }
         }
         return nullptr;
     }
@@ -71,7 +71,7 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
     {
         UniqueLock lock(g_lastInjectLock);
         // Skip 40 KB script re-injection while the active loop is alive and its language matches.
-        if (g_loopPanels[activeKind] && g_lastTickMs[activeKind] &&
+        if (g_loopPanels[activeKind].load(std::memory_order_acquire) && g_lastTickMs[activeKind] &&
             now - g_lastTickMs[activeKind] < 4000 && g_injectedLang[activeKind] == lang) {
             return;
         }
@@ -85,17 +85,17 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
         g_lastInject[panel] = now;
         g_injectedLang[activeKind] = lang;
     }
-    t_inOurScript = true;
+    ScopedBoolGuard scriptGuard(t_inOurScript);
     g_uiEngine = engine;
     g_injectPanel = panel;
 
     const char* texts = (lang == "en")
         ? "DSLTxt = { gemOwn: \"The item's own gem\", gemNote: \"Only you see the gem: the item on your account does not change.\", ethNone: \"No ethereal gem\", ethColor: \"COLOR\", ethColorDefault: \"Default color\", kinNone: \"Remove gem\", addGem: \"ADD GEM\", replaceGem: \"REPLACE GEM\", extractGem: \"EXTRACT GEM\" };"
         : "DSLTxt = { gemOwn: \"Свой самоцвет предмета\", gemNote: \"Самоцвет видите только вы: предмет на аккаунте не меняется.\", ethNone: \"Без потустороннего самоцвета\", ethColor: \"ЦВЕТ\", ethColorDefault: \"Стандартный цвет\", kinNone: \"Убрать самоцвет\", addGem: \"ДОБАВИТЬ САМОЦВЕТ\", replaceGem: \"ЗАМЕНИТЬ САМОЦВЕТ\", extractGem: \"ИЗВЛЕЧЬ САМОЦВЕТ\" };";
-    g_OrigRunScript(engine, panel, texts, (lang == "en") ? "dota_skins_lang_en.js" : "dota_skins_lang_ru.js", 0);
+    const std::string initScript = "DSL_IPC = " + JsString(SessionIpcPrefix()) + ";\n" + texts;
+    g_OrigRunScript(engine, panel, initScript.c_str(), (lang == "en") ? "dota_skins_lang_en.js" : "dota_skins_lang_ru.js", 0);
     g_OrigRunScript(engine, panel, g_panoramaJs.c_str(), "dota_skins_pick.js", 0);
     g_injectPanel = nullptr;
-    t_inOurScript = false;
 }
 
 int ParseLoopKind(std::string_view sv) {
@@ -108,17 +108,12 @@ int ParseLoopKind(std::string_view sv) {
     return kDash;
 }
 
-bool CheckDslMessage(const char* msg) {
-    if (!msg) return false;
-    const char* p = strstr(msg, "DSL_");
-    if (!p) {
-        if (strstr(msg, "SetPreview")) Log("[ui] %.600s", msg);
-        return false;
+bool HandleDslCommand(std::string_view sv) {
+    if (!g_mainThread.load(std::memory_order_relaxed)) {
+        g_mainThread.store(GetCurrentThreadId(), std::memory_order_release);
     }
-    if (!g_mainThread) g_mainThread = GetCurrentThreadId();
-    std::string_view sv(p);
 
-    if (ConsumePrefix(sv, "DSL_TICK")) {
+    if (ConsumePrefix(sv, "TICK")) {
         const int kind = ParseLoopKind(sv);
         {
             UniqueLock lock(g_lastInjectLock);
@@ -149,32 +144,32 @@ bool CheckDslMessage(const char* msg) {
                 MaybeRefreshAbilityIcons(kHud);
             }
         }
-    } else if (ConsumePrefix(sv, "DSL_HERO ")) {
+    } else if (ConsumePrefix(sv, "HERO ")) {
         SetLocalHero(std::string(sv).c_str());
-    } else if (ConsumePrefix(sv, "DSL_PICKED ")) {
+    } else if (ConsumePrefix(sv, "PICKED ")) {
         SetLocalNpc(std::string(sv).c_str());
-    } else if (ConsumePrefix(sv, "DSL_PREGAME")) {
+    } else if (ConsumePrefix(sv, "PREGAME")) {
         LONG v = (sv.size() >= 2 && sv[1] == '1') ? 1 : 0;
         if (g_preGame.exchange(v, std::memory_order_acq_rel) != v) {
             Log("[*] %s", v ? "Pre-game: live persona preview enabled"
                             : "In match: persona models resolved by resource name");
         }
-    } else if (ConsumePrefix(sv, "DSL_GTICK")) {
+    } else if (ConsumePrefix(sv, "GTICK")) {
         const int kind = ParseLoopKind(sv);
         if (kind == (g_inMenu ? kDash : kHud)) MaybeSendQuick(kind);
         MaybeSendGlows(kind);
         if (kind != (g_inMenu ? kDash : kHud)) return true;
         if (CurrentUiState() == kUiLoading) return true;
         RunWorldTick(kind);
-    } else if (ConsumePrefix(sv, "DSL_LOOP")) {
+    } else if (ConsumePrefix(sv, "LOOP")) {
         const int kind = ParseLoopKind(sv);
         if (g_injectPanel) {
-            g_loopPanels[kind] = g_injectPanel;
+            g_loopPanels[kind].store(g_injectPanel, std::memory_order_release);
             g_glowsSent[kind] = -1;
             ResetQuickLoopState(kind);
             ResetParticlesLoopState(kind);
         }
-    } else if (ConsumePrefix(sv, "DSL_PICK")) {
+    } else if (ConsumePrefix(sv, "PICK")) {
         const ULONGLONG pickedAt = NextPickTick();
         std::string clean;
         if (!sv.empty() && sv[0] == ' ') {
@@ -192,9 +187,15 @@ bool CheckDslMessage(const char* msg) {
             known = std::to_string(resolved) + (labels ? labels : "");
         }
         RecordPick(known.empty() ? (payload ? payload : "") : known.c_str(), pickedAt);
-    } else if (ConsumePrefix(sv, "DSL_MENU")) {
+    } else if (ConsumePrefix(sv, "MENU")) {
         LONG v = (sv.size() >= 2 && sv[1] == '1') ? 1 : 0;
         if (g_inMenu.exchange(v, std::memory_order_acq_rel) != v) {
+            if (v != 0) {
+                g_loopPanels[kHud].store(nullptr, std::memory_order_release);
+                UniqueLock lock(g_lastInjectLock);
+                g_lastTickMs[kHud] = 0;
+                g_injectedLang[kHud].clear();
+            }
             OnParticlesMenuChanged(v != 0);
             OnGameplayMenuChanged(v != 0);
             {
@@ -205,7 +206,7 @@ bool CheckDslMessage(const char* msg) {
             g_preGame.store(1, std::memory_order_release);
             Log("[*] %s", v ? "In menu: resource lookup swap active" : "In game: file-read swap active");
         }
-    } else if (ConsumePrefix(sv, "DSL_LOG")) {
+    } else if (ConsumePrefix(sv, "LOG")) {
         Log("[js] %.3800s", std::string(sv).c_str());
     } else {
         return false;
@@ -214,20 +215,15 @@ bool CheckDslMessage(const char* msg) {
 }
 
 bool TryInterceptFmtImpl(const char* fmt, const void* arg1) {
-    if (!PlausiblePtr(fmt)) return false;
-    if (strstr(fmt, "DSL_")) return CheckDslMessage(fmt);
-    const char* pct = strchr(fmt, '%');
-    if (!pct) return CheckDslMessage(fmt);
-    // Only inspect single-%s formats (e.g. "%s", "%s\n") without formatting arbitrary varargs.
-    if (pct[1] == 's' && !strchr(pct + 2, '%')) {
-        const char* s = static_cast<const char*>(arg1);
-        if (PlausiblePtr(s)) return CheckDslMessage(s);
-    }
-    return false;
+    std::string_view cmd;
+    if (!MatchIpcFmt(fmt, arg1, SessionIpcPrefix(), cmd)) return false;
+    return HandleDslCommand(cmd);
 }
 
 bool TryInterceptDirectImpl(const char* msg) {
-    return PlausiblePtr(msg) && CheckDslMessage(msg);
+    std::string_view cmd;
+    if (!ExtractIpcCommand(msg, SessionIpcPrefix(), cmd)) return false;
+    return HandleDslCommand(cmd);
 }
 
 }  // namespace
@@ -245,7 +241,7 @@ bool DslTryInterceptDirect(const char* msg) {
 void MaybeSendGlows(int kind) {
     if (kind != kDash) return;
     const LONG v = g_glowsVersion;
-    void* panel = g_loopPanels[kind];
+    void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if (v == g_glowsSent[kind] || !g_uiEngine || !panel || !g_OrigRunScript) return;
     g_glowsSent[kind] = v;
 
@@ -263,10 +259,11 @@ void MaybeSendGlows(int kind) {
     }
 
     Log("[*] Sending item glows to the game UI (%s)", kLoopNames[kind]);
-    t_inOurScript = true;
-    const std::string name = std::string("dota_skins_table_") + kLoopNames[kind] + "_" + std::to_string(v) + ".js";
-    g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
-    t_inOurScript = false;
+    {
+        ScopedBoolGuard scriptGuard(t_inOurScript);
+        const std::string name = std::string("dota_skins_table_") + kLoopNames[kind] + "_" + std::to_string(v) + ".js";
+        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+    }
 }
 
 void MaybeRefreshPreview() {
@@ -287,7 +284,7 @@ void MaybeRefreshPreview() {
     }
 
     static bool modelsRefreshed = false;
-    void* panel = g_loopPanels[kDash];
+    void* panel = g_loopPanels[kDash].load(std::memory_order_acquire);
     if (!g_refreshPending || !g_uiEngine || !panel || !g_OrigRunScript) return;
     if (g_refreshPending.load(std::memory_order_acquire) == 1 && modelsRefreshed) modelsRefreshed = false;
 
@@ -302,9 +299,10 @@ void MaybeRefreshPreview() {
         Log("[*] Models loaded, refreshing preview (effects still loading)");
     }
 
-    t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, "if (typeof DSLRefresh === 'function') DSLRefresh();", "dota_skins_refresh.js", 0);
-    t_inOurScript = false;
+    {
+        ScopedBoolGuard scriptGuard(t_inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, "if (typeof DSLRefresh === 'function') DSLRefresh();", "dota_skins_refresh.js", 0);
+    }
 }
 
 DWORD WINAPI HookPanorama(LPVOID) {

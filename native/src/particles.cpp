@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace dsl {
 
@@ -42,7 +43,7 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     void** list = g_entityList;
     uint8_t* bind = list ? nullptr : FindRipRef(text, FindString(rdata, "C_PortraitWorldUnit_API::StartGestureOverride"));
     for (uint8_t* p = bind; bind && p > bind - 0x200; p--) {
-        if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0x15) { list = (void**)(p + 7 + *(int32_t*)(p + 3)); break; }
+        if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0x15) { list = (void**)(p + 7 + ReadAt<int32_t>(p, 3)); break; }
     }
     bool ok = list && o.body >= 0 && o.ownerEntity >= 0 && o.sceneNode >= 0 && o.skeleton >= 0 && o.modelState >= 0 &&
               o.modelName >= 0 && o.parent >= 0 && o.owner >= 0 && o.entity >= 0;
@@ -59,7 +60,6 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     if (ok) {
         g_ih = o;
         if (!g_entityList) g_entityList = list;
-        g_itemHostsReady.store(1, std::memory_order_release);
     }
     // Hook Personas + NativeInventory first so SoCacheSubscribed is intercepted before GC connects,
     // avoiding a multi-second mid-session inventory injection stall on the main UI thread.
@@ -81,6 +81,8 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     g_SkeletonSetModel = (SkeletonSetModelFn)FunctionStart(FindRipRef(text, FindString(rdata, "CSkeletonInstance::SetModel")));
     Log("[%c] Live models: CSkeletonInstance::SetModel %p", g_SkeletonSetModel ? '+' : '-', (void*)g_SkeletonSetModel);
     if (!ok) return 1;
+    // Publish after all Resolve* calls have populated shared offsets and hooks.
+    g_itemHostsReady.store(1, std::memory_order_release);
     return 0;
 }
 
@@ -199,9 +201,11 @@ static void* CpuMeshBinding(const std::string& model) {
     ULONGLONG now = GetTickCount64();
     auto rt = g_cpuMeshRetry.find(model);
     if (rt != g_cpuMeshRetry.end() && now - rt->second < 5000) return nullptr;
-    t_inJitLoad = true;
-    void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
-    t_inJitLoad = false;
+    void* binding = nullptr;
+    {
+        ScopedBoolGuard jitGuard(t_inJitLoad);
+        binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
+    }
     if (!binding || status(g_ResourceSystem, &name) != kResourceResident || !ModelHasCpuMesh(binding)) {
         g_cpuMeshRetry[model] = now;
         return nullptr;
@@ -258,7 +262,7 @@ static void UnhideWearable(void* ent) {
 }
 
 void MaybeSendItemHosts(int kind) {
-    void* panel = g_loopPanels[kind];
+    void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if (!g_itemHostsReady || !g_entityList || !g_uiEngine || !panel || !g_OrigRunScript) return;
     RefreshItemHosts();
     EnsureHostCpuMesh();
@@ -301,9 +305,10 @@ void MaybeSendItemHosts(int kind) {
     // a new name every time and per loop (Panorama keeps a compiled script by its name)
     static LONG version = 0;
     std::string name = std::string("dota_skins_hosts_") + kLoopNames[kind] + "_" + std::to_string(++version) + ".js";
-    t_inOurScript = true;
-    g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
-    t_inOurScript = false;
+    {
+        ScopedBoolGuard scriptGuard(t_inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+    }
 }
 
 // --- Match particle & glow manager hooks ---
@@ -348,14 +353,26 @@ void ClearQuickParticles(bool onlyPresetGlows) {
         for (const auto& d : g_glowDefs)
             if (d.npc != "*") glowFx.insert(d.fx);
     }
-    std::vector<QuickParticle> particles;
+    std::vector<QuickParticle> toDestroy;
     {
         UniqueLock lock(g_quickLock);
-        particles.swap(g_quickParticles);
+        if (!onlyPresetGlows) {
+            toDestroy.swap(g_quickParticles);
+        } else {
+            auto split = std::stable_partition(
+                g_quickParticles.begin(), g_quickParticles.end(),
+                [&](const QuickParticle& p) { return glowFx.count(p.name) == 0; });
+            toDestroy.assign(std::make_move_iterator(split), std::make_move_iterator(g_quickParticles.end()));
+            g_quickParticles.erase(split, g_quickParticles.end());
+        }
     }
-    if (g_DestroyParticle) for (auto& p : particles)
-        if ((!onlyPresetGlows || glowFx.count(p.name)) && EntityRefCurrent(p.owner))
-            g_DestroyParticle(p.manager, p.index, true, true);
+    if (g_DestroyParticle) {
+        for (auto& p : toDestroy) {
+            if (EntityRefCurrent(p.owner)) {
+                g_DestroyParticle(p.manager, p.index, true, true);
+            }
+        }
+    }
 }
 
 static thread_local bool t_inOurParticle = false;
@@ -437,10 +454,34 @@ static bool g_trackingHooked = false;
 using AddLinearProjectileFn = void (*)(void* manager, uint8_t* info);
 static AddLinearProjectileFn g_OrigAddLinearProjectile = nullptr;
 static bool g_linearHooked = false;
-static void* volatile g_attackBinding = nullptr;  // the attack effect's resource, loaded
-static std::string g_attackBound;                 // which effect it is (main thread)
-static ULONGLONG g_attackChecked = 0;             // when it was last seen loaded (main thread)
+static std::atomic<void*> g_attackBinding{nullptr};  // refcounted attack effect resource
+static std::string g_attackBound;                    // which effect it is (main thread)
+static ULONGLONG g_attackChecked = 0;                // when it was last seen loaded (main thread)
 static std::atomic<LONG> g_attacksMarked{0};
+
+// Hold a refcount on cached resource bindings so engine hooks never see a freed handle.
+static const size_t kBindingRefs = 0x20;
+
+// Atomically decrements a resource refcount only when > 1, avoiding TOCTOU races.
+static void SafeDecrementRefCount(volatile LONG* refs) {
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(refs, 0, 0);
+        if (cur <= 1) return;
+        if (InterlockedCompareExchange(refs, cur - 1, cur) == cur) return;
+    }
+}
+
+static void SetAttackBinding(void* next) {
+    if (next && PlausiblePtr(next) && IsReadableMem(static_cast<uint8_t*>(next) + kBindingRefs, sizeof(LONG))) {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(next) + kBindingRefs));
+    } else {
+        next = nullptr;
+    }
+    void* prev = g_attackBinding.exchange(next, std::memory_order_acq_rel);
+    if (prev && PlausiblePtr(prev) && IsReadableMem(static_cast<uint8_t*>(prev) + kBindingRefs, sizeof(LONG))) {
+        SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(prev) + kBindingRefs));
+    }
+}
 
 static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
     void* origFx = nullptr;
@@ -452,11 +493,12 @@ static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
             swappedFx = true;
         }
     }
-    void* fx = g_attackBinding;
-    if (fx && info && info[0x35] && g_heroIndex > 0) {
-        uint32_t source = *(uint32_t*)(info + 0x20);
+    void* fx = g_attackBinding.load(std::memory_order_acquire);
+    if (fx && PlausiblePtr(fx) && ReadAt<void*>(fx, 0) != nullptr &&
+        ReadAt<LONG>(fx, kBindingRefs) > 0 && info && info[0x35] && g_heroIndex > 0) {
+        uint32_t source = ReadAt<uint32_t>(info, 0x20);
         if (source != 0xFFFFFFFF && (int)(source & 0x7FFF) == g_heroIndex) {
-            *(void**)(info + 0x10) = fx;
+            WriteAt<void*>(info, 0x10, fx);
             if (g_attacksMarked.fetch_add(1, std::memory_order_acq_rel) == 0) Log("[*] Emblem: its attack effect is on your attacks");
         }
     }
@@ -536,22 +578,23 @@ void AttackFxTick() {
     g_attackBound = fx;
     g_attackChecked = now;
     if (fx.empty()) {
-        g_attackBinding = nullptr;
+        SetAttackBinding(nullptr);
         return;
     }
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return;
     ResourceName name;
     if (!g_SetResourceName(&name, fx.c_str())) {
-        g_attackBinding = nullptr;
+        SetAttackBinding(nullptr);
         return;
     }
     auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
-    if (!fresh && g_attackBinding && status(g_ResourceSystem, &name) == kResourceResident) return;
+    void* cur = g_attackBinding.load(std::memory_order_acquire);
+    if (!fresh && cur && status(g_ResourceSystem, &name) == kResourceResident) return;
     void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     if (status(g_ResourceSystem, &name) != kResourceResident) binding = nullptr;
-    if (fresh || binding != g_attackBinding)
+    if (fresh || binding != cur)
         Log("[%c] Emblem attack effect %s: %s", binding ? '+' : '-', fx.c_str(), binding ? "ready" : "not loaded");
-    g_attackBinding = binding;
+    if (binding != cur) SetAttackBinding(binding);
 }
 
 // Loads a resource now (a match: into its just-in-time manifest), true when it is resident
@@ -658,10 +701,10 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 if (out) *out = -1;
                 return;
             }
-            bool prevOur = t_inOurParticle;
-            t_inOurParticle = true;
-            g_OrigCreateParticle(mgr, out, desc);
-            t_inOurParticle = prevOur;
+            {
+                ScopedBoolGuard particleGuard(t_inOurParticle);
+                g_OrigCreateParticle(mgr, out, desc);
+            }
             if (out && *out >= 0 && EntityRefCurrent(owner)) {
                 UniqueLock lock(g_quickLock);
                 g_quickParticles.push_back({mgr, *out, owner, name});
@@ -742,10 +785,10 @@ static int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host
     if (!LoadNow(fx)) return -1;
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) return -1;
     int32_t out = -1;
-    bool prevOur = t_inOurParticle;
-    t_inOurParticle = true;
-    g_CreateParticle(mgr, &out, &d);
-    t_inOurParticle = prevOur;
+    {
+        ScopedBoolGuard particleGuard(t_inOurParticle);
+        g_CreateParticle(mgr, &out, &d);
+    }
     if (out < 0) return -1;
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) {
         if (EntityRefCurrent(host.entity)) g_DestroyParticle(mgr, out, true, true);
@@ -968,22 +1011,12 @@ static std::map<std::string, void*> g_liveBindings;  // item model -> its bindin
 static std::set<std::string> g_liveResident;
 static SRWLOCK g_liveResidentLock = SRWLOCK_INIT;
 
-// Hold a refcount on cached bindings so SetModel never receives a freed handle.
-static const size_t kBindingRefs = 0x20;
-
-// Atomically decrements a resource refcount only when > 1, avoiding TOCTOU races.
-static void SafeDecrementRefCount(volatile LONG* refs) {
-    for (;;) {
-        LONG cur = InterlockedCompareExchange(refs, 0, 0);
-        if (cur <= 1) return;
-        if (InterlockedCompareExchange(refs, cur - 1, cur) == cur) return;
-    }
-}
-
 // The bindings kept for the match given back (the menu): the ones the game holds as well
 void ReleaseLiveBindings() {
     for (auto& [model, binding] : g_liveBindings) {
-        if (!binding) continue;
+        if (!PlausiblePtr(binding) || !IsReadableMem(static_cast<uint8_t*>(binding) + kBindingRefs, sizeof(LONG))) {
+            continue;
+        }
         SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(binding) + kBindingRefs));
     }
     g_liveBindings.clear();
@@ -1022,13 +1055,16 @@ void ReleaseMatchParticleBindings() {
 
 
 static bool IsLocalHeroOrWearableForParticle(const void* entity) {
-    if (!entity || !g_itemHostsReady) return false;
+    if (!PlausiblePtr(entity) || !g_itemHostsReady) return false;
     const uint8_t* ent = (const uint8_t*)entity;
     const uint8_t* holder = ent;
     const uint8_t* node = nullptr;
-    if (!ModelOf(ent, &node).empty() && node) {
-        const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-        if (parentNode) holder = *(const uint8_t* const*)(parentNode + g_ih.owner);
+    if (!ModelOf(ent, &node).empty() && PlausiblePtr(node) && g_ih.parent >= 0 && g_ih.owner >= 0) {
+        const uint8_t* parentNode = ReadAt<const uint8_t*>(node, static_cast<size_t>(g_ih.parent));
+        if (PlausiblePtr(parentNode)) {
+            const uint8_t* own = ReadAt<const uint8_t*>(parentNode, static_cast<size_t>(g_ih.owner));
+            if (PlausiblePtr(own)) holder = own;
+        }
     }
     int index = EntityIndexOf(holder);
     SharedLock lock(g_rulesLock);
@@ -1069,10 +1105,11 @@ static void* MatchParticleBinding(const std::string& path, bool& loadedNew, bool
         deferred = true;
         return nullptr;
     }
-    bool prevJit = t_inJitLoad;
-    t_inJitLoad = true;
-    void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
-    t_inJitLoad = prevJit;
+    void* binding = nullptr;
+    {
+        ScopedBoolGuard jitGuard(t_inJitLoad);
+        binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
+    }
     bool resident = binding && status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
     if (!resident) {
         g_matchParticleRetry[path] = GetTickCount64() + 2000;
@@ -1213,7 +1250,11 @@ static void* LiveBinding(const std::string& model) {
         // still loaded (else loaded again below)
         if (status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second) return it->second;
         Log("[*] Live model: %s was let go, loaded again", model.c_str());
+        void* stale = it->second;
         g_liveBindings.erase(it);
+        if (PlausiblePtr(stale) && IsReadableMem(static_cast<uint8_t*>(stale) + kBindingRefs, sizeof(LONG))) {
+            SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(stale) + kBindingRefs));
+        }
     }
     void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     bool resident = binding && status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
@@ -1560,7 +1601,7 @@ void OnParticlesMenuChanged(bool) {
     g_entityGemsJs = "{}";
     g_itemHostsSent[kDash] = g_itemHostsSent[kHud] = "";
     g_entityGemsSent[kDash] = g_entityGemsSent[kHud] = "";
-    g_attackBinding = nullptr;
+    SetAttackBinding(nullptr);
     g_attackBound.clear();
 }
 
