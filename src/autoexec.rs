@@ -123,12 +123,20 @@ fn update_autoexec(game_dir: &Path, skip_if_missing: bool, transform: impl FnOnc
     let file = game_dir.join("cfg").join("autoexec.cfg");
     let raw = match std::fs::read(&file) {
         Ok(b) => b,
-        Err(_) if skip_if_missing => return Ok(false),
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if skip_if_missing {
+                return Ok(false);
+            }
+            Vec::new()
+        }
+        Err(e) => return Err(format!("{}: {e}", file.display())),
     };
     let next = transform(&raw);
     if next == raw {
         return Ok(false);
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     crate::config::atomic_write(&file, &next)?;
     Ok(true)
@@ -224,5 +232,30 @@ mod tests {
         assert!(added.starts_with(b"// \xCF\xF0\xE8\xE2\xE5\xF2\n"));
         let stripped = with_marked_bytes(&added, WEATHER_MARK, "cl_weather", false, None);
         assert_eq!(stripped, cp1251);
+    }
+
+    #[test]
+    fn non_not_found_read_error_does_not_overwrite_and_creates_cfg_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "dsl_autoexec_test_{}_{}",
+            std::process::id(),
+            crate::win::tick_count_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Missing cfg/ directory should be created automatically when enabling an option.
+        let fresh = base.join("fresh");
+        assert_eq!(apply_all(&fresh, true, None, None, false), Ok(true));
+        assert!(fresh.join("cfg").join("autoexec.cfg").is_file());
+
+        // When autoexec.cfg cannot be read (e.g. directory / PermissionDenied), do not overwrite.
+        let blocked = base.join("blocked");
+        let dir_as_file = blocked.join("cfg").join("autoexec.cfg");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        let res = apply_all(&blocked, true, None, None, false);
+        assert!(res.is_err(), "expected read error when autoexec.cfg is unreadable");
+        assert!(dir_as_file.is_dir(), "must not replace unreadable target");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
