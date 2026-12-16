@@ -62,11 +62,13 @@ pub struct GameData {
     pub ethereal_gems: Vec<crate::gems::EtherealGem>,
 }
 
-/// Returns already-loaded game data without blocking or hitting disk.
+/// Returns already-loaded game data without blocking on disk/VPK loading.
 pub fn cached() -> Option<Arc<GameData>> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, d)| Arc::clone(d))
 }
 
+/// Serializes expensive VPK reads/parsing in `load()` so `CACHE` is only ever held for microseconds.
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
 /// `(game version key, data)`. Replacing the cache drops the old version once readers finish.
 static CACHE: Mutex<Option<(String, Arc<GameData>)>> = Mutex::new(None);
 static RAW_TABLE: Mutex<Option<(String, Arc<[u8]>)>> = Mutex::new(None);
@@ -98,15 +100,27 @@ pub fn raw_table(game_dir: &Path) -> Result<Arc<[u8]>, String> {
 /// The parsed table of the installed game (read on first use).
 pub fn load(game_dir: &Path) -> Result<Arc<GameData>, String> {
     let key = version_key(game_dir);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((k, data)) = cache.as_ref() {
-        if !key.is_empty() && *k == key {
-            return Ok(Arc::clone(data));
+    if !key.is_empty() {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, data)) = cache.as_ref() {
+            if *k == key {
+                return Ok(Arc::clone(data));
+            }
+        }
+    }
+    let _loading = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !key.is_empty() {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, data)) = cache.as_ref() {
+            if *k == key {
+                return Ok(Arc::clone(data));
+            }
         }
     }
     let table = raw_table(game_dir)?;
     let units = crate::visuals::all_unit_models(game_dir)?;
-    let slots = slot_texts(game_dir);
+    let slots = slot_texts(game_dir)?;
+    let slots_complete = slots.complete;
     let index = Table::new(Arc::clone(&table));
     let force_default_slots = index.force_default_slots(&slots.by_index);
     let gem_palette = crate::gems::palette(&index);
@@ -135,7 +149,14 @@ pub fn load(game_dir: &Path) -> Result<Arc<GameData>, String> {
         kinetic_gems,
         ethereal_gems,
     });
-    *cache = Some((key, Arc::clone(&data)));
+    if slots_complete && !key.is_empty() {
+        // Drop any previous GameData outside the CACHE lock so `cached()` never stalls on free.
+        let old = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.replace((key, Arc::clone(&data)))
+        };
+        drop(old);
+    }
     Ok(data)
 }
 
@@ -171,6 +192,7 @@ struct Slots {
     persona_rules: HashMap<(String, String), Vec<SlotEquipRule>>,
     loc_en: HashMap<String, String>,
     loc_ru: HashMap<String, String>,
+    complete: bool,
 }
 
 fn parse_def_list(raw: &str) -> Vec<u32> {
@@ -182,22 +204,22 @@ fn parse_def_list(raw: &str) -> Vec<u32> {
 
 /// The loadout captions of every hero's slots, from the hero scripts and the
 /// game's English and Russian texts; their order, the persona's, the hero ids.
-fn slot_texts(game_dir: &Path) -> Slots {
+fn slot_texts(game_dir: &Path) -> Result<Slots, String> {
     let mut tokens: HashMap<String, Vec<String>> = HashMap::new();
     let mut loc_en: HashMap<String, String> = HashMap::new();
     let mut loc_ru: HashMap<String, String> = HashMap::new();
-    if let Ok(Some(text)) = crate::vpk::read_file(game_dir, "resource/localization/dota_english.txt") {
+    if let Some(text) = crate::vpk::read_file(game_dir, "resource/localization/dota_english.txt")? {
         crate::sets::parse_tokens(&text, &mut tokens);
         loc_en = crate::gems::parse_loc_map(&text);
     }
-    if let Ok(Some(text)) = crate::vpk::read_file(game_dir, "resource/localization/dota_russian.txt") {
+    if let Some(text) = crate::vpk::read_file(game_dir, "resource/localization/dota_russian.txt")? {
         crate::sets::parse_tokens(&text, &mut tokens);
         loc_ru = crate::gems::parse_loc_map(&text);
     }
     let scripts = crate::vpk::read_matching(game_dir, |p| {
         p.strip_prefix("scripts/npc/heroes/").is_some_and(|f| f.ends_with(".txt")) || p == "scripts/npc/npc_heroes.txt"
-    })
-    .unwrap_or_default();
+    })?;
+    let complete = !scripts.is_empty();
     let mut out = HashMap::new();
     let mut order: HashMap<String, Vec<String>> = HashMap::new();
     let mut persona_order: HashMap<String, Vec<String>> = HashMap::new();
@@ -316,5 +338,35 @@ fn slot_texts(game_dir: &Path) -> Slots {
             }
         }
     }
-    Slots { texts: out, order, persona_order, persona_all, hero_ids, by_index, persona_rules, loc_en, loc_ru }
+    Ok(Slots { texts: out, order, persona_order, persona_all, hero_ids, by_index, persona_rules, loc_en, loc_ru, complete })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cached_does_not_block_while_load_lock_is_held() {
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(1)).expect("holder acquired LOAD_LOCK");
+
+        let start = Instant::now();
+        let _ = cached();
+        let elapsed = start.elapsed();
+
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "cached() must not wait for LOAD_LOCK (took {elapsed:?})"
+        );
+    }
 }
