@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-use crate::sets::{parse_tokens, tokenize};
+use crate::sets::parse_tokens;
+use crate::vdf::tokenize_bytes as tokenize;
 
 const LOCALIZATION: &[&str] = &[
     "resource/localization/dota_english.txt",

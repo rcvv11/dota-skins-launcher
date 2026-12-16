@@ -8,14 +8,12 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::kv3::Kv3;
-
-const VPK_SIGNATURE: u32 = 0x55AA_1234;
-const DIR_ARCHIVE: u16 = 0x7FFF;
+use crate::vpk::{self, VpkEntry};
 const MAX_ZSTD_OUT: usize = 128 * 1024 * 1024;
 const MAX_KV3_ARRAY_LEN: usize = 4 * 1024 * 1024;
 
@@ -104,20 +102,13 @@ fn core_pak_path(pak_path: &Path) -> Option<PathBuf> {
     if !directory.file_name()?.eq_ignore_ascii_case("dota") {return None;}
     Some(directory.parent()?.join("core").join(pak_path.file_name()?))
 }
-struct PakEntry {
-    archive: u16,
-    offset: u32,
-    length: u32,
-    preload: Vec<u8>,
-}
-
 /// Fast indexed reader for `pak01_dir.vpk` (parses the directory tree once and
 /// reads requested files on demand with cached archive handles).
 pub struct PakIndex {
     dir_path: PathBuf,
     stem: String,
     data_offset: u64,
-    entries: HashMap<String, PakEntry>,
+    entries: HashMap<String, VpkEntry>,
     handles: HashMap<u16, File>,
     core: Option<Box<PakIndex>>,
     core_checked: bool,
@@ -125,29 +116,8 @@ pub struct PakIndex {
 
 impl PakIndex {
     pub fn open(dir_path: &Path) -> Result<Self, String> {
-        let mut file = File::open(dir_path).map_err(|e| format!("{}: {e}", dir_path.display()))?;
-        let mut head = [0u8; 12];
-        file.read_exact(&mut head)
-            .map_err(|e| format!("{}: {e}", dir_path.display()))?;
-        if rd_u32(&head, 0) != Some(VPK_SIGNATURE) {
-            return Err(format!("{}: invalid VPK signature", dir_path.display()));
-        }
-        let header: usize = match rd_u32(&head, 4) {
-            Some(1) => 12,
-            Some(2) => 28,
-            v => return Err(format!("{}: unsupported VPK version {v:?}", dir_path.display())),
-        };
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let tree_size = rd_u32(&head, 8).ok_or("truncated VPK header")? as usize;
-        const MAX_VPK_TREE: usize = 256 * 1024 * 1024;
-        if tree_size > MAX_VPK_TREE || (header as u64).saturating_add(tree_size as u64) > file_len {
-            return Err(format!("{}: invalid VPK tree size ({tree_size})", dir_path.display()));
-        }
-        let data_offset = (header + tree_size) as u64;
-
-        let mut tree = vec![0u8; tree_size];
-        file.seek(SeekFrom::Start(header as u64)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut tree).map_err(|e| format!("{}: {e}", dir_path.display()))?;
+        let (file, hdr, tree) = vpk::open_vpk_tree(dir_path)?;
+        let data_offset = (hdr.header_size + hdr.tree_size) as u64;
 
         let stem = dir_path
             .file_name()
@@ -157,60 +127,30 @@ impl PakIndex {
             .to_string();
 
         let mut entries = HashMap::with_capacity(65536);
-        let mut pos = 0usize;
-        let read_str = |pos: &mut usize| -> Option<&str> {
-            let rest = tree.get(*pos..)?;
-            let len = rest.iter().position(|&b| b == 0)?;
-            let s = std::str::from_utf8(&rest[..len]).unwrap_or("");
-            *pos += len + 1;
-            Some(s)
-        };
-
-        'ext: while let Some(ext) = read_str(&mut pos) {
-            if ext.is_empty() {
-                break;
-            }
+        vpk::walk_vpk_tree(&tree, |e| {
             // Only index resource types we read for 3D preview & FX (saves RAM & parse time).
-            let keep_ext = matches!(ext, "vpcf_c" | "vsnap_c" | "vmdl_c" | "vmat_c" | "vtex_c" | "txt");
-            while let Some(dir) = read_str(&mut pos) {
-                if dir.is_empty() {
-                    continue 'ext;
+            if matches!(e.ext, "vpcf_c" | "vsnap_c" | "vmdl_c" | "vmat_c" | "vtex_c" | "txt") {
+                let full = if e.dir == " " {
+                    format!("{}.{}", e.name, e.ext)
+                } else {
+                    format!("{}/{}.{}", e.dir, e.name, e.ext)
                 }
-                while let Some(name) = read_str(&mut pos) {
-                    if name.is_empty() {
-                        break;
-                    }
-                    let preload_len = rd_u16(&tree, pos + 4).ok_or("truncated VPK entry")? as usize;
-                    let archive = rd_u16(&tree, pos + 6).ok_or("truncated VPK entry")?;
-                    let offset = rd_u32(&tree, pos + 8).ok_or("truncated VPK entry")?;
-                    let length = rd_u32(&tree, pos + 12).ok_or("truncated VPK entry")?;
-                    pos += 18;
-                    let preload_slice = tree.get(pos..pos + preload_len).ok_or("truncated VPK preload")?;
-                    pos += preload_len;
-                    if keep_ext {
-                        let full = if dir == " " {
-                            format!("{name}.{ext}")
-                        } else {
-                            format!("{dir}/{name}.{ext}")
-                        }
-                        .to_ascii_lowercase();
-                        entries.insert(
-                            full,
-                            PakEntry {
-                                archive,
-                                offset,
-                                length,
-                                preload: preload_slice.to_vec(),
-                            },
-                        );
-                    }
-                }
+                .to_ascii_lowercase();
+                entries.insert(
+                    full,
+                    VpkEntry {
+                        archive: e.archive,
+                        offset: e.offset,
+                        length: e.length,
+                        preload: e.preload.to_vec(),
+                    },
+                );
             }
-            break;
-        }
+            Ok(())
+        })?;
 
         let mut handles = HashMap::new();
-        handles.insert(DIR_ARCHIVE, file);
+        handles.insert(vpk::DIR_ARCHIVE, file);
         Ok(Self {
             dir_path: dir_path.to_path_buf(),
             stem,
@@ -228,43 +168,13 @@ impl PakIndex {
         let key = in_pak.trim().trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
         if !self.entries.contains_key(&key) {
             if !self.core_checked {
-                self.core_checked=true;
-                self.core=core_pak_path(&self.dir_path).and_then(|path|Self::open(&path).ok()).map(Box::new);
+                self.core_checked = true;
+                self.core = core_pak_path(&self.dir_path).and_then(|path| Self::open(&path).ok()).map(Box::new);
             }
             return self.core.as_mut()?.read(&key);
         }
-        let (archive, offset, length, mut blob) = {
-            let e = self.entries.get(&key)?;
-            (e.archive, e.offset, e.length, e.preload.clone())
-        };
-        if length > 0 {
-            const MAX_VPK_ENTRY: u32 = 256 * 1024 * 1024;
-            if length > MAX_VPK_ENTRY {
-                return None;
-            }
-            let start = if archive == DIR_ARCHIVE {
-                self.data_offset + offset as u64
-            } else {
-                offset as u64
-            };
-            let file = match self.handles.entry(archive) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let p = if archive == DIR_ARCHIVE {
-                        self.dir_path.clone()
-                    } else {
-                        self.dir_path
-                            .with_file_name(format!("{}_{archive:03}.vpk", self.stem))
-                    };
-                    v.insert(File::open(p).ok()?)
-                }
-            };
-            file.seek(SeekFrom::Start(start)).ok()?;
-            let mut buf = vec![0u8; length as usize];
-            file.read_exact(&mut buf).ok()?;
-            blob.extend_from_slice(&buf);
-        }
-        Some(blob)
+        let entry = self.entries.get(&key)?.clone();
+        vpk::read_vpk_entry(&self.dir_path, &self.stem, self.data_offset, &mut self.handles, &entry)
     }
 }
 

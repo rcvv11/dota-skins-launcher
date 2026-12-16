@@ -44,6 +44,7 @@ mod taunts;
 mod theme;
 mod tray;
 mod update;
+mod vdf;
 mod visuals;
 mod vpk;
 mod win;

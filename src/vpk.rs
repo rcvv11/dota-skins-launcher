@@ -10,33 +10,34 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const SIGNATURE: u32 = 0x55AA_1234;
-const DIR_ARCHIVE: u16 = 0x7FFF;
+pub(crate) const DIR_ARCHIVE: u16 = 0x7FFF;
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 const ICON_PREFIX: &str = "panorama/images/";
 const MAX_VPK_TREE: usize = 256 * 1024 * 1024;
 const MAX_VPK_ENTRY: usize = 256 * 1024 * 1024;
 
-struct Entry {
-    archive: u16,
-    offset: u32,
-    length: u32,
-    preload: Vec<u8>,
+#[derive(Clone)]
+pub(crate) struct VpkEntry {
+    pub(crate) archive: u16,
+    pub(crate) offset: u32,
+    pub(crate) length: u32,
+    pub(crate) preload: Vec<u8>,
 }
 
 pub struct IconPak {
-    root: PathBuf,
+    dir_path: PathBuf,
     stem: String,
     data_offset: u64,
-    entries: HashMap<String, Entry>,
+    entries: HashMap<String, VpkEntry>,
     handles: HashMap<u16, File>,
 }
 
-struct VpkHeader {
-    header_size: usize,
-    tree_size: usize,
+pub(crate) struct VpkHeader {
+    pub(crate) header_size: usize,
+    pub(crate) tree_size: usize,
 }
 
-fn parse_vpk_header(head: &[u8], path: &Path) -> Result<VpkHeader, String> {
+pub(crate) fn parse_vpk_header(head: &[u8], path: &Path) -> Result<VpkHeader, String> {
     if u32(head, 0) != Some(SIGNATURE) {
         return Err(crate::trf!("{}: это не VPK", "{}: not a VPK", path.display()));
     }
@@ -57,17 +58,74 @@ fn parse_vpk_header(head: &[u8], path: &Path) -> Result<VpkHeader, String> {
     Ok(VpkHeader { header_size, tree_size })
 }
 
-struct RawVpkEntry<'a> {
-    ext: &'a str,
-    dir: &'a str,
-    name: &'a str,
-    archive: u16,
-    offset: u32,
-    length: u32,
-    preload: &'a [u8],
+pub(crate) struct RawVpkEntry<'a> {
+    pub(crate) ext: &'a str,
+    pub(crate) dir: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) archive: u16,
+    pub(crate) offset: u32,
+    pub(crate) length: u32,
+    pub(crate) preload: &'a [u8],
 }
 
-fn walk_vpk_tree<'a>(
+pub(crate) fn open_vpk_tree(dir_path: &Path) -> Result<(File, VpkHeader, Vec<u8>), String> {
+    let mut file = File::open(dir_path).map_err(|e| format!("{}: {e}", dir_path.display()))?;
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head)
+        .map_err(|e| format!("{}: {e}", dir_path.display()))?;
+    let hdr = parse_vpk_header(&head, dir_path)?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hdr.tree_size > MAX_VPK_TREE
+        || (hdr.header_size as u64).saturating_add(hdr.tree_size as u64) > file_len
+    {
+        return Err(format!("{}: invalid VPK tree size ({})", dir_path.display(), hdr.tree_size));
+    }
+    let mut tree = vec![0u8; hdr.tree_size];
+    file.seek(SeekFrom::Start(hdr.header_size as u64))
+        .map_err(|e| e.to_string())?;
+    file.read_exact(&mut tree)
+        .map_err(|e| format!("{}: {e}", dir_path.display()))?;
+    Ok((file, hdr, tree))
+}
+
+pub(crate) fn read_vpk_entry(
+    dir_path: &Path,
+    stem: &str,
+    data_offset: u64,
+    handles: &mut HashMap<u16, File>,
+    entry: &VpkEntry,
+) -> Option<Vec<u8>> {
+    let mut blob = entry.preload.clone();
+    if entry.length > 0 {
+        let len = entry.length as usize;
+        if len > MAX_VPK_ENTRY {
+            return None;
+        }
+        let start = if entry.archive == DIR_ARCHIVE {
+            data_offset + entry.offset as u64
+        } else {
+            entry.offset as u64
+        };
+        let file = match handles.entry(entry.archive) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let p = if entry.archive == DIR_ARCHIVE {
+                    dir_path.to_path_buf()
+                } else {
+                    dir_path.with_file_name(format!("{stem}_{:03}.vpk", entry.archive))
+                };
+                v.insert(File::open(p).ok()?)
+            }
+        };
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).ok()?;
+        blob.extend_from_slice(&buf);
+    }
+    Some(blob)
+}
+
+pub(crate) fn walk_vpk_tree<'a>(
     tree: &'a [u8],
     mut visit: impl FnMut(RawVpkEntry<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -125,13 +183,9 @@ impl IconPak {
     /// `game_dir` is `<Dota>/game/dota` (the folder holding `pak01_dir.vpk`).
     pub fn open(game_dir: &Path) -> Result<Self, String> {
         let dir_path = game_dir.join("pak01_dir.vpk");
-        let data = std::fs::read(&dir_path)
-            .map_err(|e| format!("cannot read {}: {e}", dir_path.display()))?;
-        let hdr = parse_vpk_header(&data, &dir_path)?;
-        let tree_end = (hdr.header_size + hdr.tree_size).min(data.len());
-        let tree = data.get(hdr.header_size..tree_end).ok_or("pak01_dir.vpk: truncated tree")?;
+        let (file, hdr, tree) = open_vpk_tree(&dir_path)?;
         let mut entries = HashMap::new();
-        walk_vpk_tree(tree, |e| {
+        walk_vpk_tree(&tree, |e| {
             let wanted_dir = e.ext == "vtex_c"
                 && (e.dir.starts_with("panorama/images/econ")
                     || e.dir.starts_with("panorama/images/spellicons")
@@ -139,7 +193,7 @@ impl IconPak {
             if wanted_dir && e.name.ends_with("_png") {
                 entries.insert(
                     format!("{}/{}", e.dir, e.name),
-                    Entry {
+                    VpkEntry {
                         archive: e.archive,
                         offset: e.offset,
                         length: e.length,
@@ -154,12 +208,14 @@ impl IconPak {
             return Err("no econ icons found in pak01_dir.vpk".into());
         }
 
+        let mut handles = HashMap::new();
+        handles.insert(DIR_ARCHIVE, file);
         Ok(Self {
-            root: game_dir.to_path_buf(),
+            dir_path,
             stem: "pak01".into(),
             data_offset: (hdr.header_size + hdr.tree_size) as u64,
             entries,
-            handles: HashMap::new(),
+            handles,
         })
     }
 
@@ -182,38 +238,8 @@ impl IconPak {
             "{ICON_PREFIX}{}_png",
             image_inventory.trim().trim_start_matches('/').to_lowercase()
         );
-        let (archive, offset, length, preload) = {
-            let e = self.entries.get(&key)?;
-            (e.archive, e.offset, e.length, e.preload.clone())
-        };
-
-        let mut blob = preload;
-        if length > 0 {
-            let (path, start) = if archive == DIR_ARCHIVE {
-                (
-                    self.root.join(format!("{}_dir.vpk", self.stem)),
-                    self.data_offset + offset as u64,
-                )
-            } else {
-                (
-                    self.root.join(format!("{}_{archive:03}.vpk", self.stem)),
-                    offset as u64,
-                )
-            };
-            let file = match self.handles.entry(archive) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => v.insert(File::open(path).ok()?),
-            };
-            file.seek(SeekFrom::Start(start)).ok()?;
-            let len = length as usize;
-            if len > MAX_VPK_ENTRY {
-                return None;
-            }
-            let mut buf = vec![0u8; len];
-            file.read_exact(&mut buf).ok()?;
-            blob.extend_from_slice(&buf);
-        }
-        Some(blob)
+        let entry = self.entries.get(&key)?.clone();
+        read_vpk_entry(&self.dir_path, &self.stem, self.data_offset, &mut self.handles, &entry)
     }
 }
 

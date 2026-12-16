@@ -214,7 +214,7 @@ fn slot_texts(game_dir: &Path) -> Slots {
         let mut slot_index: Option<u32> = None;
         let mut slot_rules: Vec<SlotEquipRule> = Vec::new();
         let mut cur_rule = SlotEquipRule::default();
-        for tok in crate::sets::tokenize(bytes) {
+        for tok in crate::vdf::tokenize_bytes(bytes) {
             match tok {
                 b"{" => {
                     path.push(key.take().map(s).unwrap_or_default());

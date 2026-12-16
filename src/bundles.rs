@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use crate::catalog::{Catalog, Skin};
-use crate::sets::tokenize;
+use crate::vdf::tokenize_bytes as tokenize;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bundle {

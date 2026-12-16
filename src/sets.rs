@@ -148,46 +148,13 @@ struct ItemDef {
     bundle: Vec<String>,
 }
 
-/// Quoted strings and braces of a KeyValues text.
-pub(crate) fn tokenize(text: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        match text[i] {
-            b'"' => {
-                let start = i + 1;
-                let mut j = start;
-                while j < text.len() && text[j] != b'"' {
-                    if text[j] == b'\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                out.push(&text[start..j.min(text.len())]);
-                i = j + 1;
-            }
-            b'{' | b'}' => {
-                out.push(&text[i..i + 1]);
-                i += 1;
-            }
-            b'/' if text.get(i + 1) == Some(&b'/') => {
-                while i < text.len() && text[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
 fn s(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
 /// Items under "items_game" > "items": name, item_name token, bundle members.
 fn parse_items(text: &[u8]) -> Vec<ItemDef> {
-    let toks = tokenize(text);
+    let toks = crate::vdf::tokenize_bytes(text);
     let mut out = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut key: Option<&[u8]> = None;
@@ -232,33 +199,13 @@ fn parse_items(text: &[u8]) -> Vec<ItemDef> {
 
 /// "Tokens" { "key" "text" } of a localization file, keys lowercased.
 pub(crate) fn parse_tokens(text: &[u8], out: &mut HashMap<String, Vec<String>>) {
-    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
-    let toks = tokenize(text);
-    let mut depth: usize = 0;
-    let mut key: Option<&[u8]> = None;
-    for t in toks {
-        match t {
-            b"{" => {
-                depth += 1;
-                key = None;
-            }
-            b"}" => {
-                depth = depth.saturating_sub(1);
-                key = None;
-            }
-            _ => match key.take() {
-                None => key = Some(t),
-                Some(k) if depth == 2 => {
-                    let texts = out.entry(s(k).to_lowercase()).or_default();
-                    let v = s(t);
-                    if !texts.contains(&v) {
-                        texts.push(v);
-                    }
-                }
-                Some(_) => {}
-            },
+    crate::vdf::parse_loc_tokens(text, true, |k, v| {
+        let texts = out.entry(s(k).to_lowercase()).or_default();
+        let val = s(v);
+        if !texts.contains(&val) {
+            texts.push(val);
         }
-    }
+    });
 }
 
 #[cfg(test)]

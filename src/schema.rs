@@ -507,51 +507,7 @@ pub(crate) fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize>
         .map(|p| p + from)
 }
 
-/// Index of the `}` that closes the `{` at `open`, ignoring braces inside quoted strings and `//` comments.
-pub(crate) fn block_end(text: &[u8], open: usize) -> Option<usize> {
-    if text.get(open) != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0i64;
-    let mut in_quote = false;
-    let mut i = open;
-    while i < text.len() {
-        let c = text[i];
-        if in_quote {
-            if c == b'\\' && i + 1 < text.len() {
-                i += 2;
-                continue;
-            }
-            if c == b'"' {
-                in_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_quote = true;
-            i += 1;
-            continue;
-        }
-        if c == b'/' && text.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < text.len() && text[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'{' {
-            depth += 1;
-        } else if c == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
+pub(crate) use crate::vdf::block_end;
 
 #[cfg(test)]
 mod tests {

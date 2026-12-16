@@ -341,30 +341,12 @@ const LEGACY_KINETIC_HEROES: &[(u32, &str)] = &[
 
 /// Parses key->value localization tokens from a Dota localization file (`dota_english.txt` / `dota_russian.txt`).
 pub fn parse_loc_map(bytes: &[u8]) -> HashMap<String, String> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let mut out = HashMap::new();
-    let mut key: Option<&[u8]> = None;
-    let mut depth = 0usize;
-    for tok in crate::sets::tokenize(bytes) {
-        match tok {
-            b"{" => {
-                depth += 1;
-                key = None;
-            }
-            b"}" => {
-                depth = depth.saturating_sub(1);
-                key = None;
-            }
-            _ => match key.take() {
-                None => key = Some(tok),
-                Some(k) if depth >= 2 => {
-                    let k_low = String::from_utf8_lossy(k).to_ascii_lowercase();
-                    out.entry(k_low).or_insert_with(|| String::from_utf8_lossy(tok).into_owned());
-                }
-                Some(_) => {}
-            },
-        }
-    }
+    crate::vdf::parse_loc_tokens(bytes, false, |k, v| {
+        let k_low = String::from_utf8_lossy(k).to_ascii_lowercase();
+        out.entry(k_low)
+            .or_insert_with(|| String::from_utf8_lossy(v).into_owned());
+    });
     out
 }
 
@@ -507,7 +489,7 @@ pub fn parse_kinetic_gems(
     let mut mod_asset = String::new();
     let mut mod_val = String::new();
 
-    for tok in crate::sets::tokenize(section) {
+    for tok in crate::vdf::tokenize_bytes(section) {
         match tok {
             b"{" => {
                 let k = key.take().unwrap_or_default();
@@ -619,7 +601,7 @@ pub fn parse_ethereal_gems(
     let mut cur_attach = String::new();
     let mut cur_rgb: [Option<u8>; 3] = [None; 3];
 
-    for tok in crate::sets::tokenize(section) {
+    for tok in crate::vdf::tokenize_bytes(section) {
         match tok {
             b"{" => {
                 let k = key.take().unwrap_or_default();
