@@ -1152,15 +1152,39 @@ ULONGLONG NextPickTick() {
     }
 }
 
-void RecordPick(const char* payload, ULONGLONG tick) {
+namespace {
+
+constexpr size_t kMaxEquipHistory = 64;
+
+void AppendPickLocked(const char* payload, ULONGLONG tick) {
     if (!payload) return;
     uint32_t def = static_cast<uint32_t>(strtoul(payload, nullptr, 10));
     const char* bar = strchr(payload, '|');
     std::string labels = bar ? bar + 1 : "";
+    g_equips.push_back({tick ? tick : NextPickTick(), 0, 0, def, std::move(labels)});
+    if (g_equips.size() > kMaxEquipHistory) {
+        g_equips.erase(g_equips.begin(), g_equips.begin() + static_cast<ptrdiff_t>(g_equips.size() - kMaxEquipHistory));
+    }
+}
+
+}  // namespace
+
+void RecordPick(const char* payload, ULONGLONG tick) {
+    if (!payload) return;
     {
         UniqueLock lock(g_equipsLock);
-        g_equips.push_back({tick ? tick : NextPickTick(), 0, 0, def, std::move(labels)});
-        if (g_equips.size() > 16) g_equips.erase(g_equips.begin());
+        AppendPickLocked(payload, tick);
+    }
+    if (g_equipsEvent) SetEvent(g_equipsEvent);
+}
+
+void RecordPicksBatch(const std::vector<std::pair<std::string, ULONGLONG>>& picks) {
+    if (picks.empty()) return;
+    {
+        UniqueLock lock(g_equipsLock);
+        for (const auto& [payload, tick] : picks) {
+            AppendPickLocked(payload.c_str(), tick);
+        }
     }
     if (g_equipsEvent) SetEvent(g_equipsEvent);
 }

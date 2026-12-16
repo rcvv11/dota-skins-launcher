@@ -60,7 +60,7 @@ fn run(ctx: egui::Context) {
         win::DirWatcher::new(dir)
     });
     // presses made before the launcher started are not replayed
-    let mut handled = crate::picks::latest_equip().map_or(0, |p| p.tick);
+    let mut cursor = crate::picks::latest_cursor();
     let mut woke = false;
 
     loop {
@@ -78,9 +78,7 @@ fn run(ctx: egui::Context) {
                 }
             }
         }
-        if handled > crate::picks::now_ms().saturating_add(5_000) {
-            handled = 0;
-        }
+        cursor.reset_if_future(crate::picks::now_ms());
 
         let mtime = std::fs::metadata(&equips_path).and_then(|m| m.modified()).ok();
         if woke || mtime != equips_mtime {
@@ -90,8 +88,8 @@ fn run(ctx: egui::Context) {
             // more may have come; their items are put on in one apply
             let mut picks: Vec<(Vec<String>, Option<u32>, bool)> = Vec::new();
             let mut picks_tick = 0;
-            for press in crate::picks::presses_after(handled) {
-                handled = press.tick;
+            for press in crate::picks::presses_after(&cursor) {
+                cursor.advance(&press);
                 crate::picks::trace(&format!("press {} seen ({} ms after it)", press.tick, crate::picks::now_ms().saturating_sub(press.tick)));
                 if !enabled {
                     continue;

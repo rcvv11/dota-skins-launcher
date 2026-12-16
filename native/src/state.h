@@ -397,6 +397,7 @@ DWORD WINAPI WatchConfig(LPVOID);
 DWORD WINAPI WriteEquips(LPVOID);
 ULONGLONG NextPickTick();
 void RecordPick(const char* payload, ULONGLONG tick = 0);
+void RecordPicksBatch(const std::vector<std::pair<std::string, ULONGLONG>>& picks);
 
 // --- resources.cpp ---
 struct ResourceName {
@@ -538,6 +539,7 @@ void InvalidateEquippedSetCache();
 void MaybeSendQuick(int kind, bool refresh = false);
 bool ReconcileQuickNow();
 bool QuickEquipped(const char* payload, ULONGLONG pickedAt = 0, int* resolvedDef = nullptr, bool notify = true);
+void NotifyQuickEquippedBatch();
 void ApplyQuickRequests(int kind);
 void PersonaTick(int kind);
 void PersonaPicked(const char* payload);

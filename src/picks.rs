@@ -99,33 +99,84 @@ fn is_recent(tick: u64, now: u64) -> bool {
     tick <= now.saturating_add(FUTURE_SLACK_MS) && now.saturating_sub(tick) <= MAX_AGE_MS
 }
 
-fn latest_recent(text: &str, now: u64) -> Option<Press> {
-    parse_presses(text)
-        .into_iter()
-        .filter(|p| is_recent(p.tick, now))
-        .max_by_key(|p| p.tick)
+/// Tracks the last processed tick and all entries already consumed at that exact tick
+/// so multi-item batches appended incrementally with the same tick are never dropped.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cursor {
+    pub tick: u64,
+    pub seen_at_tick: Vec<(u32, Vec<String>)>,
 }
 
-fn recent_after(text: &str, handled: u64, now: u64) -> Vec<Press> {
+impl Cursor {
+    pub fn advance(&mut self, press: &Press) {
+        if press.tick > self.tick {
+            self.tick = press.tick;
+            self.seen_at_tick.clear();
+            self.seen_at_tick.push((press.def, press.labels.clone()));
+        } else if press.tick == self.tick {
+            let key = (press.def, press.labels.clone());
+            if !self.seen_at_tick.contains(&key) {
+                self.seen_at_tick.push(key);
+            }
+        }
+    }
+
+    pub fn reset_if_future(&mut self, now: u64) {
+        if self.tick > now.saturating_add(5_000) {
+            self.tick = 0;
+            self.seen_at_tick.clear();
+        }
+    }
+
+    fn contains_same_tick(&self, press: &Press) -> bool {
+        press.tick == self.tick
+            && self
+                .seen_at_tick
+                .iter()
+                .any(|(def, labels)| *def == press.def && *labels == press.labels)
+    }
+}
+
+fn cursor_at_latest(text: &str, now: u64) -> Cursor {
+    let recent: Vec<Press> = parse_presses(text)
+        .into_iter()
+        .filter(|p| is_recent(p.tick, now))
+        .collect();
+    let Some(max_tick) = recent.iter().map(|p| p.tick).max() else {
+        return Cursor::default();
+    };
+    let mut cursor = Cursor { tick: max_tick, seen_at_tick: Vec::new() };
+    for p in recent.into_iter().filter(|p| p.tick == max_tick) {
+        cursor.advance(&p);
+    }
+    cursor
+}
+
+fn recent_after(text: &str, cursor: &Cursor, now: u64) -> Vec<Press> {
     let mut out: Vec<Press> = parse_presses(text)
         .into_iter()
-        .filter(|p| p.tick > handled && is_recent(p.tick, now))
+        .filter(|p| {
+            is_recent(p.tick, now)
+                && (p.tick > cursor.tick || (p.tick == cursor.tick && !cursor.contains_same_tick(p)))
+        })
         .collect();
     out.sort_by_key(|p| p.tick);
     out
 }
 
-/// Newest press from the current boot, if it is recent.
-pub fn latest_equip() -> Option<Press> {
-    let text = std::fs::read_to_string(equips_path()).ok()?;
-    latest_recent(&text, now_ms())
+/// Cursor positioned past all recent presses from the current boot.
+pub fn latest_cursor() -> Cursor {
+    let Ok(text) = std::fs::read_to_string(equips_path()) else {
+        return Cursor::default();
+    };
+    cursor_at_latest(&text, now_ms())
 }
 
-/// Every recent press after `handled`, oldest first: presses made while the
-/// previous one was being applied are not lost.
-pub fn presses_after(handled: u64) -> Vec<Press> {
+/// Every recent press after `cursor`, oldest first: presses made while the
+/// previous one was being applied (including same-tick multi-item batches) are not lost.
+pub fn presses_after(cursor: &Cursor) -> Vec<Press> {
     let Ok(text) = std::fs::read_to_string(equips_path()) else { return Vec::new() };
-    recent_after(&text, handled, now_ms())
+    recent_after(&text, cursor, now_ms())
 }
 
 /// Items picked by a press: the row's name (a set name gives all its items),
@@ -142,4 +193,45 @@ pub fn items_at<'a>(catalog: &'a Catalog, press: &Press, names: Option<&crate::s
         return catalog.skins.iter().filter(|s| s.index == Some(press.def)).collect();
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_does_not_drop_same_tick_set_items_appended_incrementally() {
+        let now = 22_350_000;
+        let mut cursor = Cursor::default();
+
+        // First write lands with only 1 of 4 set items at tick 22342750.
+        let part1 = "22342750|0|0|26751|@style=0\n";
+        let p1 = recent_after(part1, &cursor, now);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].def, 26751);
+        for p in &p1 {
+            cursor.advance(p);
+        }
+
+        // Remaining 3 set items land later with the exact same tick.
+        let part2 = concat!(
+            "22342750|0|0|26751|@style=0\n",
+            "22342750|0|0|26752|@style=0\n",
+            "22342750|0|0|26753|@style=0\n",
+            "22342750|0|0|26754|@style=0\n",
+        );
+        let p2 = recent_after(part2, &cursor, now);
+        let defs: Vec<u32> = p2.iter().map(|p| p.def).collect();
+        assert_eq!(defs, vec![26752, 26753, 26754]);
+        for p in &p2 {
+            cursor.advance(p);
+        }
+
+        // Re-reading the same file produces nothing new.
+        assert!(recent_after(part2, &cursor, now).is_empty());
+
+        // Startup cursor skips all entries already present at the latest tick.
+        let startup = cursor_at_latest(part2, now);
+        assert!(recent_after(part2, &startup, now).is_empty());
+    }
 }

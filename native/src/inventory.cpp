@@ -122,8 +122,10 @@ void DestroyVirtualEconItem(uint8_t* item) {
 std::unordered_map<uint32_t, VirtualItemMeta> g_virtualMeta;
 std::atomic<LONG> g_lastSyncedPersonaVer{-1};
 std::atomic<LONG> g_lastSyncedSocketVer{-1};
+std::atomic<LONG> g_lastSkipRulesVer{-1};
 std::atomic<LONG> g_lastSkipGlowsVer{-1};
 std::atomic<LONG> g_lastSkipPersonaVer{-1};
+std::atomic<LONG> g_lastSkipQuickVer{-1};
 
 void* Tier0Alloc(size_t size) {
     if (!g_pMemAlloc || !*g_pMemAlloc) return nullptr;
@@ -1209,12 +1211,21 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
 }
 
 void InventoryTick(int kind) {
-    if (g_GetItemSchema &&
-        (g_lastSkipGlowsVer.load(std::memory_order_acquire) != g_glowsVersion.load(std::memory_order_acquire) ||
-         g_lastSkipPersonaVer.load(std::memory_order_acquire) != g_personaVersion.load(std::memory_order_acquire))) {
-        g_lastSkipGlowsVer.store(g_glowsVersion.load(std::memory_order_acquire), std::memory_order_release);
-        g_lastSkipPersonaVer.store(g_personaVersion.load(std::memory_order_acquire), std::memory_order_release);
-        SyncSkipModelCombine();
+    if (g_GetItemSchema) {
+        const LONG rVer = g_rulesVersion.load(std::memory_order_acquire);
+        const LONG gVer = g_glowsVersion.load(std::memory_order_acquire);
+        const LONG pVer = g_personaVersion.load(std::memory_order_acquire);
+        const LONG qVer = g_quickVersion.load(std::memory_order_acquire);
+        if (g_lastSkipRulesVer.load(std::memory_order_acquire) != rVer ||
+            g_lastSkipGlowsVer.load(std::memory_order_acquire) != gVer ||
+            g_lastSkipPersonaVer.load(std::memory_order_acquire) != pVer ||
+            g_lastSkipQuickVer.load(std::memory_order_acquire) != qVer) {
+            g_lastSkipRulesVer.store(rVer, std::memory_order_release);
+            g_lastSkipGlowsVer.store(gVer, std::memory_order_release);
+            g_lastSkipPersonaVer.store(pVer, std::memory_order_release);
+            g_lastSkipQuickVer.store(qVer, std::memory_order_release);
+            SyncSkipModelCombine();
+        }
     }
     if (!g_nativeInvReady) return;
     uint8_t* inv = LocalPlayerInventory();

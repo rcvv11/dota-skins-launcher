@@ -280,14 +280,43 @@ void SyncSkipModelCombine() {
     if (!schema) return;
 
     std::set<std::string> wanted;
+    std::unordered_set<uint32_t> wantedDefs;
     {
         SharedLock lock(g_personaLock);
         wanted = g_noMerge;
     }
     {
+        SharedLock lock(g_rulesLock);
+        auto addVmdlKeys = [&](const std::unordered_map<std::string, std::string>& m) {
+            for (const auto& kv : m) {
+                const std::string& p = kv.first;
+                if (p.size() > 5 && p.compare(p.size() - 5, 5, ".vmdl") == 0) {
+                    wanted.insert(p);
+                }
+            }
+        };
+        if (g_rules) {
+            addVmdlKeys(g_rules->replacements);
+            addVmdlKeys(g_rules->matchReplacements);
+            addVmdlKeys(g_rules->accountReplacements);
+            for (const auto& heroEntry : g_rules->wearableModels) {
+                for (const auto& defEntry : heroEntry.second) {
+                    if (defEntry.first > 0) wantedDefs.insert(static_cast<uint32_t>(defEntry.first));
+                }
+            }
+        }
+    }
+    {
         SharedLock lock(g_glowsLock);
         for (const auto& d : g_glowDefs) {
             if (d.place == 3 && !d.item.empty()) wanted.insert(d.item);
+        }
+    }
+    {
+        SharedLock lock(g_quickLock);
+        for (const auto& kv : g_quickPicks) {
+            if (kv.second.item.def > 0) wantedDefs.insert(static_cast<uint32_t>(kv.second.item.def));
+            if (kv.second.previousDef > 0) wantedDefs.insert(static_cast<uint32_t>(kv.second.previousDef));
         }
     }
 
@@ -307,7 +336,9 @@ void SyncSkipModelCombine() {
         uint8_t* visuals = ReadAt<uint8_t*>(itemDef, off::inventory::kDefVisuals);
         if (!PlausiblePtr(visuals)) continue;
 
-        if (!wanted.empty() && ItemDefMatchesAnyModel(itemDef, wanted)) {
+        const bool wantSkip = (wantedDefs.count(def) > 0) ||
+                              (!wanted.empty() && ItemDefMatchesAnyModel(itemDef, wanted));
+        if (wantSkip) {
             activeDefs.insert(def);
             if (!g_origSkipCombine.count(def)) {
                 g_origSkipCombine[def] = visuals[off::inventory::kVisualsSkipCombine];
@@ -329,7 +360,7 @@ void SyncSkipModelCombine() {
     }
     if (flipped) {
         Log("[+] SkipModelCombine synced: %zu active definitions", activeDefs.size());
-        g_refreshPending.store(1, std::memory_order_release);
+        if (g_inMenu) g_refreshPending.store(1, std::memory_order_release);
     }
 }
 

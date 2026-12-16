@@ -415,26 +415,34 @@ pub fn skip_combine(text: &[u8], targets: &[(String, String)]) -> Vec<u8> {
             }
         }
     }
-    // all insertions at once: one rebuild of the ~50 MB text, not one per item
-    let mut edits: Vec<(usize, Vec<u8>)> =
+    // all replacements/insertions at once: one rebuild of the ~50 MB text, not one per item
+    let mut edits: Vec<(usize, usize, Vec<u8>)> =
         spans.into_iter().filter_map(|(open, close)| skip_flag_edit(text, open, close)).collect();
     edits.sort_by_key(|e| e.0);
-    let mut out = Vec::with_capacity(text.len() + edits.iter().map(|e| e.1.len()).sum::<usize>());
+    let mut out = Vec::with_capacity(text.len() + edits.iter().map(|e| e.2.len()).sum::<usize>());
     let mut last = 0;
-    for (at, bytes) in edits {
-        out.extend_from_slice(&text[last..at]);
+    for (start, end, bytes) in edits {
+        out.extend_from_slice(&text[last..start]);
         out.extend_from_slice(&bytes);
-        last = at;
+        last = end;
     }
     out.extend_from_slice(&text[last..]);
     out
 }
 
-/// `"skip_model_combine" "1"` into the visuals of the item block at `(open, close)`.
-fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, Vec<u8>)> {
+/// Ensures `"skip_model_combine" "1"` in the visuals of the item block at `(open, close)`.
+/// Replaces an existing `"0"` value in place or inserts a new entry if absent.
+fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, usize, Vec<u8>)> {
         let block = &out[open..=close];
-        if find_from(block, b"\"skip_model_combine\"", 0).is_some() {
-            return None;
+        if let Some(at) = find_from(block, b"\"skip_model_combine\"", 0) {
+            let after = at + b"\"skip_model_combine\"".len();
+            let v = quoted_value(&block[after..])?;
+            if v.trim_ascii() == b"1" {
+                return None;
+            }
+            let val_start = open + after + (v.as_ptr() as usize - block[after..].as_ptr() as usize);
+            let val_end = val_start + v.len();
+            return Some((val_start, val_end, b"1".to_vec()));
         }
         let eol: &[u8] = if find_from(block, b"\r\n", 0).is_some() { b"\r\n" } else { b"\n" };
         let line = |indent: &[u8]| {
@@ -449,7 +457,7 @@ fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, Vec<u
         {
             // right after the visuals' opening brace
             Some(v) => {
-                (open + v + 1, line(b"				"))
+                (open + v + 1, open + v + 1, line(b"				"))
             }
             // no visuals yet: a new block before the item's closing brace
             None => {
@@ -461,7 +469,7 @@ fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, Vec<u
                 b.extend_from_slice(&line(b"				"));
                 b.extend_from_slice(eol);
                 b.extend_from_slice(b"			}");
-                (close, b)
+                (close, close, b)
             }
         };
         Some(next)
@@ -522,5 +530,56 @@ mod tests {
         } trailing"#;
         let close = block_end(sample, 0).unwrap();
         assert_eq!(&sample[close..], b"} trailing");
+    }
+
+    #[test]
+    fn skip_combine_flips_explicit_zero_to_one_and_inserts_when_missing() {
+        let sample = br#""items_game"
+{
+	"items"
+	{
+		"100"
+		{
+			"item_slot"		"armor"
+			"used_by_heroes"
+			{
+				"npc_dota_hero_test"		"1"
+			}
+			"visuals"
+			{
+				"skip_model_combine"		"0"
+			}
+		}
+		"101"
+		{
+			"item_slot"		"back"
+			"used_by_heroes"
+			{
+				"npc_dota_hero_test"		"1"
+			}
+		}
+		"102"
+		{
+			"item_slot"		"armor"
+			"used_by_heroes"
+			{
+				"npc_dota_hero_test"		"1"
+			}
+			"visuals"
+			{
+				"skip_model_combine"		"1"
+			}
+		}
+	}
+}
+"#;
+        let targets = vec![
+            ("npc_dota_hero_test".into(), "armor".into()),
+            ("npc_dota_hero_test".into(), "back".into()),
+        ];
+        let patched = super::skip_combine(sample, &targets);
+        let text = String::from_utf8(patched).unwrap();
+        assert!(!text.contains("\"skip_model_combine\"\t\t\"0\""));
+        assert_eq!(text.matches("\"skip_model_combine\"\t\t\"1\"").count(), 3);
     }
 }

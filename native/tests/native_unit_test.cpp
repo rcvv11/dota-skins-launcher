@@ -453,6 +453,28 @@ void TestLoadConfig() {
         dsl::SharedLock lock(dsl::g_personaLock);
         EXPECT(dsl::g_itemStyles[4098] == 2);
     }
+
+    // NextPickTick is strictly monotonic and RecordPicksBatch stores all batch items intact.
+    const ULONGLONG t1 = dsl::NextPickTick();
+    const ULONGLONG t2 = dsl::NextPickTick();
+    const ULONGLONG t3 = dsl::NextPickTick();
+    const ULONGLONG t4 = dsl::NextPickTick();
+    EXPECT(t1 < t2 && t2 < t3 && t3 < t4);
+    dsl::RecordPicksBatch({
+        {"26751|@style=0", t1},
+        {"26752|@style=0", t2},
+        {"26753|@style=0", t3},
+        {"26754|@style=0", t4},
+    });
+    {
+        dsl::SharedLock lock(dsl::g_equipsLock);
+        EXPECT(dsl::g_equips.size() >= 4);
+        const size_t n = dsl::g_equips.size();
+        EXPECT(dsl::g_equips[n - 4].def == 26751 && dsl::g_equips[n - 4].tick == t1);
+        EXPECT(dsl::g_equips[n - 3].def == 26752 && dsl::g_equips[n - 3].tick == t2);
+        EXPECT(dsl::g_equips[n - 2].def == 26753 && dsl::g_equips[n - 2].tick == t3);
+        EXPECT(dsl::g_equips[n - 1].def == 26754 && dsl::g_equips[n - 1].tick == t4);
+    }
 }
 
 }  // namespace

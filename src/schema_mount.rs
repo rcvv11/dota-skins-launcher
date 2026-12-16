@@ -146,7 +146,7 @@ fn content_stamp(table: &[u8], slots: &std::collections::HashSet<(String, String
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("v4 {hex}")
+    format!("v5 {hex}")
 }
 
 /// Takes everything back: the branch file, the signature list, our folder.

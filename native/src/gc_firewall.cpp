@@ -43,7 +43,9 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
         }
     }
 
-    const ULONGLONG tick = NextPickTick();
+    std::vector<std::pair<std::string, ULONGLONG>> pendingPicks;
+    pendingPicks.reserve(changes.size());
+    bool anyQuick = false;
 
     // 1. Handle unequips (both slot-clear item_id=0 and item-id unequip with class=0 / slot=0xFFFF).
     for (const auto& ch : changes) {
@@ -91,9 +93,10 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
         if (item) NotifyItemUpdated(inv, def, item);
         if (def && prevClass > 0 && prevSlot < off::loadout::kMaxSlots &&
             !equippingSlots.count({prevClass, prevSlot})) {
-            QuickUnequipSlot(static_cast<int>(prevClass), static_cast<int>(prevSlot), static_cast<int>(def), tick);
+            const ULONGLONG itemTick = NextPickTick();
+            QuickUnequipSlot(static_cast<int>(prevClass), static_cast<int>(prevSlot), static_cast<int>(def), itemTick);
             std::string payload = std::to_string(def) + "|@unequip";
-            RecordPick(payload.c_str(), tick);
+            pendingPicks.emplace_back(std::move(payload), itemTick);
             Log("[*] Native unequip: item %u (hero %u slot %u)", def, prevClass, prevSlot);
         }
     }
@@ -144,14 +147,18 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
         if (displaced) NotifyItemUpdated(inv, displacedDef, displaced);
         if (target) NotifyItemUpdated(inv, def, target);
 
+        const ULONGLONG itemTick = NextPickTick();
         const bool isPersona = IsPersonaSlotForDef(static_cast<int>(ch.newClass), static_cast<int>(ch.newSlot), def);
         std::string payload = std::to_string(def) + "|@style=" + std::to_string(style);
         if (isPersona) payload += "\t@persona=1";
-        QuickEquipped(payload.c_str(), tick);
-        RecordPick(payload.c_str(), tick);
+        anyQuick |= QuickEquipped(payload.c_str(), itemTick, nullptr, false);
+        pendingPicks.emplace_back(std::move(payload), itemTick);
         Log("[*] Native equip: item %u style %u (hero %u slot %u%s)",
             def, style, ch.newClass, ch.newSlot, isPersona ? ", persona" : "");
     }
+
+    if (!pendingPicks.empty()) RecordPicksBatch(pendingPicks);
+    if (anyQuick) NotifyQuickEquippedBatch();
 }
 
 void HandleVirtualSetStyle(uint64_t itemId, uint32_t styleIndex) {

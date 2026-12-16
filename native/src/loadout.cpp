@@ -426,8 +426,14 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
     std::vector<std::string> labels;
     std::string heroHint;
     if (const char* bar = strchr(payload, '|')) labels = Split(bar + 1, '\t');
-    // Control commands (@gem, @eth, @ethcol, @kin, @unequip, @persona) are handled by the launcher.
-    if (!labels.empty() && !labels[0].empty() && labels[0][0] == '@') return false;
+    // Control commands handled exclusively by the launcher (allow item metadata tags like @style= / @persona=1 / @hero=).
+    if (!labels.empty()) {
+        const std::string& cmd = labels[0];
+        if (cmd == "@gem" || cmd == "@eth" || cmd == "@ethcol" ||
+            cmd == "@kin" || cmd == "@unequip" || cmd == "@persona") {
+            return false;
+        }
+    }
     for (auto& label : labels) if (label.compare(0, 6, "@hero=") == 0) heroHint = HeroKey(label.substr(6));
     {
         SharedLock lock(g_quickLock);
@@ -532,16 +538,18 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
         RebuildQuickAssets();
     }
     InvalidateEquippedSetCache();
-    if (notify) {
-        ClearQuickParticles();
-        ClearMatchEffects();
-        MaybeSendQuick(g_inMenu ? kDash : kHud, true);
-        MatGroupTick(true);
-    }
+    if (notify) NotifyQuickEquippedBatch();
     if (resolvedDef) *resolvedDef = def;
     Log("[*] Immediate equip: hero %d slot %d item %d style %d in %llu ms", item.hero, slot, def, style,
         (unsigned long long)(GetTickCount64() - start));
     return true;
+}
+
+void NotifyQuickEquippedBatch() {
+    ClearQuickParticles();
+    ClearMatchEffects();
+    MaybeSendQuick(g_inMenu ? kDash : kHud, true);
+    MatGroupTick(true);
 }
 
 void ApplyQuickRequests(int kind) {
