@@ -25,35 +25,109 @@ fn gameinfo_path(dota_exe: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| crate::trf!("не удалось определить папку Dota по пути {dota_exe}", "could not determine the Dota folder from the path {dota_exe}"))
 }
 
+/// Strips Windows `\\?\` verbatim path prefix when present.
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Lexically resolves `.` and `..` components without touching the filesystem.
+/// Returns `None` if `..` would escape above the path's root/prefix.
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return None;
+                }
+                out.pop();
+                normal_depth -= 1;
+            }
+            Component::Normal(p) => {
+                out.push(p);
+                normal_depth += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Canonicalizes `path` if it exists, or canonicalizes its nearest existing ancestor
+/// and re-attaches the remaining non-existent components, stripping any `\\?\` prefix.
+/// Resolves `.` and `..` lexically first so `..` components are never silently dropped.
+fn normalize_path(path: &Path) -> Option<PathBuf> {
+    let clean = lexical_normalize(&strip_verbatim(path))?;
+    if let Ok(canon) = clean.canonicalize() {
+        return Some(strip_verbatim(&canon));
+    }
+    let mut tail = Vec::new();
+    let mut cur: &Path = &clean;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists() {
+            let mut base = parent
+                .canonicalize()
+                .map(|c| strip_verbatim(&c))
+                .unwrap_or_else(|_| strip_verbatim(parent));
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        cur = parent;
+    }
+    Some(clean)
+}
+
 /// Relative path of `mod_dir` inside `game/`, normalized with `/` (e.g. `"dota_skins"` or `"mods/dota_skins"`).
 fn rel_folder(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
+    use std::path::Component;
     let game = game_root(dota_exe)
         .map(|root| root.join("game"))
         .ok_or_else(|| crate::trf!("не удалось определить папку Dota по пути {dota_exe}", "could not determine the Dota folder from the path {dota_exe}"))?;
 
-    let rel = match mod_dir.strip_prefix(&game) {
+    let err_outside = || {
+        crate::trf!(
+            "папка оверрайдов {} не внутри {}, игра её не увидит. Укажите папку внутри game\\ (например game\\dota_skins)",
+            "overrides folder {} is not inside {}, the game will not see it. Pick a folder inside game\\ (game\\dota_skins, say)",
+            mod_dir.display(),
+            game.display()
+        )
+    };
+
+    let clean_game = lexical_normalize(&strip_verbatim(&game)).ok_or_else(err_outside)?;
+    let clean_mod = lexical_normalize(&strip_verbatim(mod_dir)).ok_or_else(err_outside)?;
+
+    let rel = match clean_mod.strip_prefix(&clean_game) {
         Ok(rel) => rel.to_path_buf(),
         Err(_) => {
-            // Retry with canonical paths: Windows is case-insensitive, the
-            // lexical comparison is not.
-            let game_c = game.canonicalize().unwrap_or_else(|_| game.clone());
-            let mod_c = mod_dir.canonicalize().unwrap_or_else(|_| mod_dir.to_path_buf());
-            mod_c
-                .strip_prefix(&game_c)
-                .map_err(|_| {
-                    crate::trf!("папка оверрайдов {} не внутри {}, игра её не увидит. Укажите папку внутри game\\ (например game\\dota_skins)", "overrides folder {} is not inside {}, the game will not see it. Pick a folder inside game\\ (game\\dota_skins, say)",
-                        mod_dir.display(),
-                        game.display()
-                    )
-                })?
-                .to_path_buf()
+            // Retry with normalized existing-ancestor paths (handles Windows casing and non-existent mod_dir).
+            let game_c = normalize_path(&game).ok_or_else(err_outside)?;
+            let mod_c = normalize_path(mod_dir).ok_or_else(err_outside)?;
+            mod_c.strip_prefix(&game_c).map_err(|_| err_outside())?.to_path_buf()
         }
     };
 
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().replace('\\', "/"))
-        .collect();
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().replace('\\', "/")),
+            _ => return Err(err_outside()),
+        }
+    }
     if parts.is_empty() {
         return Err(crate::tr!("папка оверрайдов совпадает с game\\, так нельзя", "the overrides folder is game\\ itself, that is not allowed").into());
     }
@@ -211,7 +285,7 @@ pub fn migrate_legacy_dir(dota_exe: &str, new_mod_dir: &Path) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_entry, insert_entry, line_matches_folder};
+    use super::{contains_entry, insert_entry, line_matches_folder, rel_folder};
 
     #[test]
     fn nested_mod_dir_is_matched_and_not_duplicated() {
@@ -225,5 +299,39 @@ mod tests {
         assert!(!contains_entry("\"GameInfo\"\n{\n\tSearchPaths\n\t{\n\t\t// Game mods/dota_skins/\n\t\tGame dota\n\t}\n}\n", "mods/dota_skins"));
         assert!(line_matches_folder("\tGame\tmods/dota_skins // comment", "mods/dota_skins"));
         assert!(line_matches_folder("\tGame\tmods/dota_skins/", "mods/dota_skins"));
+    }
+
+    #[test]
+    fn rel_folder_handles_nonexistent_mod_dir_and_windows_case_mismatch() {
+        let root = std::env::temp_dir().join(format!(
+            "dsl_mount_test_{}_{}",
+            std::process::id(),
+            crate::win::tick_count_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("game");
+        std::fs::create_dir_all(game.join("bin").join("win64")).unwrap();
+        let exe = game.join("bin").join("win64").join("dota2.exe");
+
+        // Non-existent nested mod_dir whose prefix has different ASCII casing on Windows.
+        let lower_game = std::path::PathBuf::from(game.to_string_lossy().to_ascii_lowercase());
+        let missing_mod = lower_game.join("mods").join("dota_skins");
+        assert_eq!(
+            rel_folder(&exe.to_string_lossy(), &missing_mod).as_deref(),
+            Ok("mods/dota_skins")
+        );
+
+        // Outside game/ (directly or via `..` traversal) must be rejected.
+        assert!(rel_folder(&exe.to_string_lossy(), &root.join("outside")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("a").join("..").join("..").join("outside")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &lower_game.join("a").join("..").join("..").join("outside")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("a").join("..")).is_err());
+        // Internal `..` staying inside game/ resolves cleanly to a normal relative path.
+        assert_eq!(
+            rel_folder(&exe.to_string_lossy(), &game.join("sub").join("..").join("dota_skins")).as_deref(),
+            Ok("dota_skins")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
