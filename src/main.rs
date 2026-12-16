@@ -24,6 +24,7 @@ mod icons;
 mod inject;
 mod job;
 mod kv3;
+mod math;
 mod mount;
 mod owned;
 mod picks;

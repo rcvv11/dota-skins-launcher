@@ -9,17 +9,17 @@ namespace dsl {
 
 // --- Shared state definitions ---
 Rules* g_rules = new Rules();
-volatile LONG g_rulesHasOtherExt = 0;
-volatile LONG g_rulesVersion = 0;
+std::atomic<LONG> g_rulesHasOtherExt{0};
+std::atomic<LONG> g_rulesVersion{0};
 std::string g_lang = "ru";
 std::string g_localNpc;
 std::set<std::string> g_personaNpcs;
 std::set<std::string> g_personaShownNpcs;
 SRWLOCK g_rulesLock = SRWLOCK_INIT;
 
-volatile LONG g_inMenu = 1;
-volatile LONG g_preGame = 1;
-volatile LONG g_uiState = -1;
+std::atomic<LONG> g_inMenu{1};
+std::atomic<LONG> g_preGame{1};
+std::atomic<LONG> g_uiState{-1};
 const volatile LONG* volatile g_clientUiState = nullptr;
 
 SRWLOCK g_quickLock = SRWLOCK_INIT;
@@ -32,16 +32,16 @@ std::map<std::pair<int, int>, QuickPick> g_quickPicks;
 std::set<std::string> g_quickAssets;
 std::set<std::string> g_quickNpcs;
 std::set<std::string> g_quickParticlesReady;
-volatile LONG g_quickVersion = 0;
+std::atomic<LONG> g_quickVersion{0};
 
 SRWLOCK g_glowsLock = SRWLOCK_INIT;
-volatile LONG g_glowsVersion = 0;
+std::atomic<LONG> g_glowsVersion{0};
 std::string g_glowsJs = "[]";
 std::unordered_map<std::string, std::string> g_itemModels;
 std::vector<GlowDef> g_glowDefs;
 std::string g_attackFx;
-volatile LONG g_weatherWanted = -1;
-volatile LONG g_riverWanted = -1;
+std::atomic<LONG> g_weatherWanted{-1};
+std::atomic<LONG> g_riverWanted{-1};
 std::string g_terrainFrom;
 std::string g_terrainTo;
 std::string g_hudSkin;
@@ -49,14 +49,14 @@ std::string g_shaders[kShaderKinds];
 std::unordered_map<std::string, std::string> g_matGroups;
 std::unordered_map<std::string, MeshMask> g_meshMasks;
 std::unordered_map<std::string, uint32_t> g_gems;
-volatile LONG g_gemsVersion = 0;
+std::atomic<LONG> g_gemsVersion{0};
 std::set<uint32_t> g_prismDefs;
 std::unordered_map<uint32_t, PrismRgb> g_prismPickByDef;
 std::unordered_map<uint32_t, uint32_t> g_ethPickByDef;
 std::unordered_map<int, int> g_kinHeroCounts;
 std::unordered_map<uint32_t, std::vector<uint32_t>> g_kinPickByDef;
 std::unordered_map<int, std::vector<uint32_t>> g_kinPickByHero;
-volatile LONG g_socketConfigVersion = 0;
+std::atomic<LONG> g_socketConfigVersion{0};
 std::string g_gemColorsJs = "[]";
 std::string g_gemPicksJs = "{}";
 std::string g_gemItemsJs = "[]";
@@ -64,7 +64,7 @@ std::string g_ethGemsJs = "[]";
 std::string g_ethPicksJs = "{}";
 std::string g_kinGemsJs = "{}";
 std::string g_kinPicksJs = "{}";
-volatile LONG g_refreshPending = 0;
+std::atomic<LONG> g_refreshPending{0};
 
 SRWLOCK g_tauntLock = SRWLOCK_INIT;
 std::map<std::string, std::string> g_taunts;
@@ -72,7 +72,7 @@ std::map<int, std::string> g_tauntDefs;
 std::map<std::string, int> g_tauntHeroes;
 
 SRWLOCK g_personaLock = SRWLOCK_INIT;
-volatile LONG g_personaVersion = 0;
+std::atomic<LONG> g_personaVersion{0};
 std::map<std::string, PersonaDef> g_personaDefs;
 std::set<int> g_personaOn;
 std::map<int, PersonaPick> g_personaPicked;
@@ -86,12 +86,12 @@ std::map<int, int> g_itemStyles;
 std::set<std::string> g_noMerge;
 std::string g_dressedJs = "{}";
 std::vector<ActMod> g_actMods;
-volatile LONG g_actModsCount = 0;
-volatile LONG g_localHeroId = 0;
+std::atomic<LONG> g_actModsCount{0};
+std::atomic<LONG> g_localHeroId{0};
 
 SRWLOCK g_abilityIconsLock = SRWLOCK_INIT;
 std::map<std::pair<std::string, bool>, std::unordered_map<std::string, std::string>> g_abilityIcons;
-volatile LONG g_abilityIconsVersion = 0;
+std::atomic<LONG> g_abilityIconsVersion{0};
 
 SRWLOCK g_equipsLock = SRWLOCK_INIT;
 std::vector<EquipEvent> g_equips;
@@ -220,7 +220,7 @@ void AddRule(Rules& rules, const std::string& from, const std::string& to,
     } else {
         if (!HasSwappableExt(f.c_str(), f.size())) {
             rules.hasOtherExt = true;
-            InterlockedExchange(&g_rulesHasOtherExt, 1);
+            g_rulesHasOtherExt.store(1, std::memory_order_release);
         }
         if (mode == kRuleAccount) {
             if (rules.accountReplacements.emplace(f, t).second) {
@@ -268,7 +268,7 @@ void RebuildQuickAssets() {
         g_quickNpcs.insert(p.second.item.npc);
         g_quickAssets.insert(p.second.item.assets.begin(), p.second.item.assets.end());
     }
-    InterlockedIncrement(&g_quickVersion);
+    g_quickVersion.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool LoadQuickCatalog(const std::string& path) {
@@ -517,7 +517,7 @@ void UpdatePersonaShown() {
         g_personaNpcs.swap(all);
         g_personaShownNpcs.swap(shown);
         auto id = ids.find(g_localNpc);
-        InterlockedExchange(&g_localHeroId, id != ids.end() ? id->second : 0);
+        g_localHeroId.store(id != ids.end() ? id->second : 0, std::memory_order_release);
     }
 }
 
@@ -876,9 +876,9 @@ bool LoadConfig(const std::string& path) {
         g_lang = (lang == "en") ? "en" : "ru";
         old = g_rules;
         g_rules = fresh;
-        InterlockedExchange(&g_rulesHasOtherExt, fresh->hasOtherExt ? 1 : 0);
+        g_rulesHasOtherExt.store(fresh->hasOtherExt ? 1 : 0, std::memory_order_release);
     }
-    InterlockedIncrement(&g_rulesVersion);
+    g_rulesVersion.fetch_add(1, std::memory_order_acq_rel);
 
     {
         bool abChanged = false;
@@ -887,7 +887,7 @@ bool LoadConfig(const std::string& path) {
             abChanged = (abilityIcons != g_abilityIcons);
             g_abilityIcons.swap(abilityIcons);
         }
-        if (abChanged) InterlockedIncrement(&g_abilityIconsVersion);
+        if (abChanged) g_abilityIconsVersion.fetch_add(1, std::memory_order_acq_rel);
     }
 
     {
@@ -904,7 +904,7 @@ bool LoadConfig(const std::string& path) {
         g_meshMasks.swap(meshMasks);
         if (g_gems != gems) {
             g_gems.swap(gems);
-            InterlockedIncrement(&g_gemsVersion);
+            g_gemsVersion.fetch_add(1, std::memory_order_acq_rel);
         }
         std::unordered_map<uint32_t, PrismRgb> prismPickByDef;
         for (const auto& kv : prismPickNames) {
@@ -920,7 +920,7 @@ bool LoadConfig(const std::string& path) {
         g_kinHeroCounts.swap(kinHeroCounts);
         g_kinPickByDef.swap(kinPickByDef);
         g_kinPickByHero.swap(kinPickByHero);
-        if (socketsChanged) InterlockedIncrement(&g_socketConfigVersion);
+        if (socketsChanged) g_socketConfigVersion.fetch_add(1, std::memory_order_acq_rel);
         g_gemColorsJs = gemColorsJw.Take();
         g_gemPicksJs = gemPicksJw.Take();
         g_gemItemsJs = gemItemsJw.Take();
@@ -928,8 +928,8 @@ bool LoadConfig(const std::string& path) {
         g_ethPicksJs = ethPicksJw.Take();
         g_kinGemsJs = kinGemsJw.Take();
         g_kinPicksJs = kinPicksJw.Take();
-        InterlockedExchange(&g_weatherWanted, weather >= 0 && weather <= 9 ? weather : -1);
-        InterlockedExchange(&g_riverWanted, river >= 0 && river <= 7 ? river : -1);
+        g_weatherWanted.store(weather >= 0 && weather <= 9 ? weather : -1, std::memory_order_release);
+        g_riverWanted.store(river >= 0 && river <= 7 ? river : -1, std::memory_order_release);
     }
 
     {
@@ -956,7 +956,7 @@ bool LoadConfig(const std::string& path) {
             g_noMerge.swap(noMerge);
             g_itemStyles.swap(itemStyles);
             g_actMods.swap(actMods);
-            InterlockedExchange(&g_actModsCount, static_cast<LONG>(g_actMods.size()));
+            g_actModsCount.store(static_cast<LONG>(g_actMods.size()), std::memory_order_release);
             const ULONGLONG now = GetTickCount64();
             for (auto it = g_personaPicked.begin(); it != g_personaPicked.end();) {
                 bool agrees = (g_personaOn.count(it->first) > 0) == it->second.on;
@@ -969,12 +969,12 @@ bool LoadConfig(const std::string& path) {
             }
         }
         UpdatePersonaShown();
-        if (changed) InterlockedIncrement(&g_personaVersion);
+        if (changed) g_personaVersion.fetch_add(1, std::memory_order_acq_rel);
     }
 
-    InterlockedIncrement(&g_glowsVersion);
+    g_glowsVersion.fetch_add(1, std::memory_order_acq_rel);
     static bool first = true;
-    if (!first) InterlockedExchange(&g_refreshPending, 1);
+    if (!first) g_refreshPending.store(1, std::memory_order_release);
     first = false;
 
     std::set<std::string> preload = glowFiles;

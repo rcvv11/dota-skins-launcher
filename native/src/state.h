@@ -4,6 +4,7 @@
 #include "gc_proto.h"
 #include "offsets.h"
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -231,17 +232,17 @@ struct ItemHost {
 
 // --- Shared state (defined in config.cpp) ---
 extern Rules* g_rules;
-extern volatile LONG g_rulesHasOtherExt;
-extern volatile LONG g_rulesVersion;
+extern std::atomic<LONG> g_rulesHasOtherExt;
+extern std::atomic<LONG> g_rulesVersion;
 extern std::string g_lang;
 extern std::string g_localNpc;
 extern std::set<std::string> g_personaNpcs;
 extern std::set<std::string> g_personaShownNpcs;
 extern SRWLOCK g_rulesLock;
 
-extern volatile LONG g_inMenu;
-extern volatile LONG g_preGame;
-extern volatile LONG g_uiState;
+extern std::atomic<LONG> g_inMenu;
+extern std::atomic<LONG> g_preGame;
+extern std::atomic<LONG> g_uiState;
 extern const volatile LONG* volatile g_clientUiState;
 inline constexpr LONG kUiLoading = 1;
 inline constexpr LONG kUiInGame = 2;
@@ -256,16 +257,16 @@ extern std::map<std::pair<int, int>, QuickPick> g_quickPicks;
 extern std::set<std::string> g_quickAssets;
 extern std::set<std::string> g_quickNpcs;
 extern std::set<std::string> g_quickParticlesReady;
-extern volatile LONG g_quickVersion;
+extern std::atomic<LONG> g_quickVersion;
 
 extern SRWLOCK g_glowsLock;
-extern volatile LONG g_glowsVersion;
+extern std::atomic<LONG> g_glowsVersion;
 extern std::string g_glowsJs;
 extern std::unordered_map<std::string, std::string> g_itemModels;
 extern std::vector<GlowDef> g_glowDefs;
 extern std::string g_attackFx;
-extern volatile LONG g_weatherWanted;
-extern volatile LONG g_riverWanted;
+extern std::atomic<LONG> g_weatherWanted;
+extern std::atomic<LONG> g_riverWanted;
 extern std::string g_terrainFrom;
 extern std::string g_terrainTo;
 extern std::string g_hudSkin;
@@ -273,14 +274,14 @@ extern std::string g_shaders[kShaderKinds];
 extern std::unordered_map<std::string, std::string> g_matGroups;
 extern std::unordered_map<std::string, MeshMask> g_meshMasks;
 extern std::unordered_map<std::string, uint32_t> g_gems;
-extern volatile LONG g_gemsVersion;
+extern std::atomic<LONG> g_gemsVersion;
 extern std::set<uint32_t> g_prismDefs;
 extern std::unordered_map<uint32_t, PrismRgb> g_prismPickByDef;
 extern std::unordered_map<uint32_t, uint32_t> g_ethPickByDef;
 extern std::unordered_map<int, int> g_kinHeroCounts;
 extern std::unordered_map<uint32_t, std::vector<uint32_t>> g_kinPickByDef;
 extern std::unordered_map<int, std::vector<uint32_t>> g_kinPickByHero;
-extern volatile LONG g_socketConfigVersion;
+extern std::atomic<LONG> g_socketConfigVersion;
 extern std::string g_gemColorsJs;
 extern std::string g_gemPicksJs;
 extern std::string g_gemItemsJs;
@@ -288,7 +289,7 @@ extern std::string g_ethGemsJs;
 extern std::string g_ethPicksJs;
 extern std::string g_kinGemsJs;
 extern std::string g_kinPicksJs;
-extern volatile LONG g_refreshPending;
+extern std::atomic<LONG> g_refreshPending;
 
 extern SRWLOCK g_tauntLock;
 extern std::map<std::string, std::string> g_taunts;
@@ -296,7 +297,7 @@ extern std::map<int, std::string> g_tauntDefs;
 extern std::map<std::string, int> g_tauntHeroes;
 
 extern SRWLOCK g_personaLock;
-extern volatile LONG g_personaVersion;
+extern std::atomic<LONG> g_personaVersion;
 extern std::map<std::string, PersonaDef> g_personaDefs;
 extern std::set<int> g_personaOn;
 extern std::map<int, PersonaPick> g_personaPicked;
@@ -310,12 +311,12 @@ extern std::map<int, int> g_itemStyles;
 extern std::set<std::string> g_noMerge;
 extern std::string g_dressedJs;
 extern std::vector<ActMod> g_actMods;
-extern volatile LONG g_actModsCount;
-extern volatile LONG g_localHeroId;
+extern std::atomic<LONG> g_actModsCount;
+extern std::atomic<LONG> g_localHeroId;
 
 extern SRWLOCK g_abilityIconsLock;
 extern std::map<std::pair<std::string, bool>, std::unordered_map<std::string, std::string>> g_abilityIcons;
-extern volatile LONG g_abilityIconsVersion;
+extern std::atomic<LONG> g_abilityIconsVersion;
 
 extern SRWLOCK g_equipsLock;
 extern std::vector<EquipEvent> g_equips;
@@ -330,7 +331,7 @@ extern void* g_uiEngine;
 extern thread_local void* g_injectPanel;
 extern void* g_loopPanels[2];
 extern const char* const kLoopNames[2];
-extern volatile LONG g_glowsSent[2];
+extern std::atomic<LONG> g_glowsSent[2];
 extern void** g_entityList;
 extern const Section* g_clientRdata;
 extern const Section* g_clientData;
@@ -342,7 +343,7 @@ extern std::string g_heroUnit;
 std::string GetHeroUnit();
 void SetHeroUnit(const std::string& unit);
 extern WorldScan* g_tickScan;
-extern volatile LONG g_itemHostsReady;
+extern std::atomic<LONG> g_itemHostsReady;
 extern int g_attrManagerOffset;
 extern int g_attrItemOffset;
 extern int g_viewDefOffset;
@@ -419,8 +420,8 @@ inline constexpr size_t kGetStatusSlot = 0x198 / 8;
 
 extern SRWLOCK g_loadedAsLock;
 extern std::unordered_map<std::string, std::string> g_loadedAs;
-extern volatile LONG g_loadedAsVersion;
-extern volatile LONG g_substituted;
+extern std::atomic<LONG> g_loadedAsVersion;
+extern std::atomic<LONG> g_substituted;
 extern DWORD g_mainThread;
 extern BlockingLoadFn g_BlockingLoad;
 extern SetResourceNameFn g_SetResourceName;

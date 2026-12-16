@@ -1,11 +1,21 @@
 #include "common.h"
 #include "gc_proto.h"
+#include "state.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
+
+namespace dsl {
+// Minimal test stubs for resources.cpp symbols referenced by config.cpp::LoadConfig.
+void QueuePreloads(const Rules&, const std::set<std::string>&) {}
+bool IsSwappableResource(const char* name) {
+    return name && HasSwappableExt(name, strlen(name));
+}
+}  // namespace dsl
 
 namespace {
 
@@ -238,6 +248,108 @@ void TestCommonHelpers() {
     EXPECT(std::string(dsl::BufStr_Get(&heapValid)) == sample);
 }
 
+void TestPeScanBounds() {
+    // FindString requires leading NUL and respects exact vs prefix boundaries.
+    uint8_t rdataBuf[] = {'x', 0, 'a', 'b', 'c', 0, 'a', 'b', 'c', 'd', 0};
+    dsl::Section rdata{rdataBuf, sizeof(rdataBuf)};
+    EXPECT(dsl::FindString(rdata, "abc", false) == rdataBuf + 2);
+    EXPECT(dsl::FindString(rdata, "abcd", false) == rdataBuf + 6);
+    EXPECT(dsl::FindString(rdata, "ab", true) == rdataBuf + 2);
+    EXPECT(dsl::FindString(rdata, "ab", false) == nullptr);
+    EXPECT(dsl::FindString(rdata, "missing", false) == nullptr);
+    dsl::Section emptySec{rdataBuf, 0};
+    EXPECT(dsl::FindString(emptySec, "abc", false) == nullptr);
+
+    // FindRipRef & FindCallTo handle short buffers and valid RIP-relative targets.
+    uint8_t textBuf[24] = {};
+    // lea rax, [rip + 5] at offset 2 -> points to textBuf + 2 + 7 + 5 = textBuf + 14
+    textBuf[2] = 0x48;
+    textBuf[3] = 0x8D;
+    textBuf[4] = 0x05;
+    int32_t disp = 5;
+    memcpy(textBuf + 5, &disp, 4);
+    // call rel32 at offset 10 -> points to textBuf + 10 + 5 + 3 = textBuf + 18
+    textBuf[10] = 0xE8;
+    int32_t callDisp = 3;
+    memcpy(textBuf + 11, &callDisp, 4);
+    dsl::Section text{textBuf, sizeof(textBuf)};
+    EXPECT(dsl::FindRipRef(text, textBuf + 14) == textBuf + 2);
+    EXPECT(dsl::FindRipRef(text, textBuf + 15) == nullptr);
+    EXPECT(dsl::FindRipRef(text, nullptr) == nullptr);
+    EXPECT(dsl::FindCallTo(text, textBuf + 18) == textBuf + 10);
+    EXPECT(dsl::FindCallTo(text, textBuf + 19) == nullptr);
+    dsl::Section tiny{textBuf, 4};
+    EXPECT(dsl::FindRipRef(tiny, textBuf + 14) == nullptr);
+    EXPECT(dsl::FindCallTo(tiny, textBuf + 18) == nullptr);
+
+    // CallAfter null/zero safety and valid displacement decode.
+    uint8_t pat[] = {0xE8};
+    EXPECT(dsl::CallAfter(nullptr, 10, pat, 1) == nullptr);
+    EXPECT(dsl::CallAfter(textBuf, 0, pat, 1) == nullptr);
+    EXPECT(dsl::CallAfter(textBuf, 10, pat, 0) == nullptr);
+    EXPECT(dsl::CallAfter(textBuf + 10, 1, pat, 1) == textBuf + 18);
+
+    // FindMasked and FindWild respect buffer bounds and wildcard patterns.
+    uint8_t hay[] = {0x10, 0x20, 0x33, 0x40, 0x50};
+    dsl::Section haySec{hay, sizeof(hay)};
+    dsl::Section shortHay{hay, 2};
+    EXPECT(dsl::FindMasked(haySec, "20 ?? 40") == hay + 1);
+    EXPECT(dsl::FindMasked(shortHay, "20 ?? 40") == nullptr);
+    EXPECT(dsl::FindWild(haySec, "20 ? 40") == hay + 1);
+    EXPECT(dsl::FindWild(haySec, "20 ? 40", hay + 2) == nullptr);
+    EXPECT(dsl::FindWild(shortHay, "20 ? 40") == nullptr);
+    EXPECT(dsl::ModuleSection(nullptr, ".text", text) == false);
+}
+
+void TestLoadConfig() {
+    char tmpDir[MAX_PATH] = {};
+    DWORD len = GetTempPathA(MAX_PATH, tmpDir);
+    EXPECT(len > 0 && len < MAX_PATH);
+    std::string cfgPath = std::string(tmpDir) + "dsl_unit_test_cfg_" + std::to_string(GetCurrentProcessId()) + ".cfg";
+    {
+        std::ofstream f(cfgPath, std::ios::binary | std::ios::trunc);
+        f << "lang|en\n"
+          << "weather|4\n"
+          << "river|6\n"
+          << "hudskin|hud_custom_test\n"
+          << "shader|map|materials/custom_map.vmat\n"
+          << "models/base/a.vmdl_c|models/custom/a.vmdl_c\n"
+          << "itemstyle|4098|2\n"
+          << "gemcolor|UnusualTest|FF8040\n"
+          << "gemitem|Test Item|econ/test|4098\n"
+          << "gempick|Test Item|UnusualTest|4098\n"
+          << "ethpick|Test Item|15|UnusualTest|4098\n"
+          << "kinitem|4098|77,88\n";
+    }
+    const LONG verBefore = dsl::g_rulesVersion.load();
+    EXPECT(dsl::LoadConfig(cfgPath));
+    DeleteFileA(cfgPath.c_str());
+
+    EXPECT(dsl::g_rulesVersion.load() == verBefore + 1);
+    EXPECT(dsl::g_weatherWanted.load() == 4);
+    EXPECT(dsl::g_riverWanted.load() == 6);
+    {
+        dsl::SharedLock lock(dsl::g_rulesLock);
+        EXPECT(dsl::g_lang == "en");
+        const std::string* mapped = dsl::RuleFor(*dsl::g_rules, "models/base/a.vmdl_c", true);
+        EXPECT(mapped != nullptr && *mapped == "models/custom/a.vmdl_c");
+    }
+    {
+        dsl::SharedLock lock(dsl::g_glowsLock);
+        EXPECT(dsl::g_hudSkin == "hud_custom_test");
+        EXPECT(dsl::g_shaders[dsl::kShaderMap] == "materials/custom_map.vmat");
+        EXPECT(dsl::g_prismDefs.count(4098) == 1);
+        EXPECT(dsl::g_prismPickByDef.count(4098) == 1);
+        EXPECT(dsl::g_prismPickByDef[4098].r == 0xFF && dsl::g_prismPickByDef[4098].g == 0x80 && dsl::g_prismPickByDef[4098].b == 0x40);
+        EXPECT(dsl::g_ethPickByDef[4098] == 15u);
+        EXPECT(dsl::g_kinPickByDef[4098].size() == 2 && dsl::g_kinPickByDef[4098][0] == 77u && dsl::g_kinPickByDef[4098][1] == 88u);
+    }
+    {
+        dsl::SharedLock lock(dsl::g_personaLock);
+        EXPECT(dsl::g_itemStyles[4098] == 2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -246,6 +358,8 @@ int main() {
     TestGcPacketFramingFirewall();
     TestEquipDecoders();
     TestCommonHelpers();
+    TestPeScanBounds();
+    TestLoadConfig();
     if (g_failed) {
         fprintf(stderr, "%d native unit test(s) failed\n", g_failed);
         return 1;

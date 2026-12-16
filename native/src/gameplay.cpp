@@ -41,10 +41,10 @@ static int g_tauntSeq = -1;
 static ULONGLONG g_tauntStart = 0;
 static float g_tauntCycleRate = 0.0f;
 static float g_tauntPrevCycle = 0.0f;
-static volatile LONG g_tauntRestores = 0;
+static std::atomic<LONG> g_tauntRestores{0};
 static EntityRef g_addedModRef{};
 static uint16_t g_addedMod = 0xFFFF;
-static volatile LONG g_suppressNativeTaunt = 0;
+static std::atomic<LONG> g_suppressNativeTaunt{0};
 static int g_tauntActHero = -1;
 static int g_tauntActMain = -1;
 static int g_tauntActKill = -1;
@@ -86,7 +86,7 @@ static void ApplyTaunt(void* state) {
     }
     if (*(int*)(l + 0x38) != g_tauntSeq || *(int*)(l + 0x58) != *(int*)(g_tauntSnap + 0x28)) {
         memcpy(l + 0x30, g_tauntSnap, sizeof(g_tauntSnap));
-        InterlockedIncrement(&g_tauntRestores);
+        g_tauntRestores.fetch_add(1, std::memory_order_relaxed);
     }
     *(float*)(l + 0x3c) = g_tauntPrevCycle;
     *(float*)(l + 0x40) = cycle;
@@ -515,7 +515,7 @@ static ChangeUiStateFn g_OrigChangeUiState = nullptr;
 
 static uint64_t HookedChangeUiState(void* self, int state) {
     static const char* const kNames[] = {"none", "loading screen", "game", "dashboard"};
-    LONG old = InterlockedExchange(&g_uiState, state);
+    LONG old = g_uiState.exchange(state, std::memory_order_acq_rel);
     if (old != state)
         Log("[*] Interface: %s%s", state >= 0 && state <= 3 ? kNames[state] : "?",
             state == kUiLoading ? " (no name swaps: a match may be loading)" : "");
@@ -1373,7 +1373,7 @@ void SetLocalNpc(const char* v) {
         Log("[*] You play %s: its items' swaps apply to it only", npc.c_str());
         // its persona (the strategy screen's switch and preview): the loadout read again
         UpdatePersonaShown();
-        InterlockedIncrement(&g_personaVersion);
+        g_personaVersion.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
@@ -1496,7 +1496,7 @@ static TauntPlan ResolveTauntPlan(const std::string& npc) {
 static void SyncNativeTauntSuppression() {
     const std::string heroUnit = GetHeroUnit();
     if (g_inMenu || g_heroIndex <= 0 || heroUnit.empty()) {
-        InterlockedExchange(&g_suppressNativeTaunt, 0);
+        g_suppressNativeTaunt.store(0, std::memory_order_release);
         return;
     }
     if (g_tauntActHero != g_heroIndex && g_LookupActivity && g_entityList) {
@@ -1508,13 +1508,13 @@ static void SyncNativeTauntSuppression() {
         }
     }
     TauntPlan plan = ResolveTauntPlan(heroUnit);
-    InterlockedExchange(&g_suppressNativeTaunt, plan.suppressNative ? 1 : 0);
+    g_suppressNativeTaunt.store(plan.suppressNative ? 1 : 0, std::memory_order_release);
 }
 
 void StartTaunt() {
     const std::string heroUnit = GetHeroUnit();
     TauntPlan plan = ResolveTauntPlan(heroUnit);
-    InterlockedExchange(&g_suppressNativeTaunt, plan.suppressNative ? 1 : 0);
+    g_suppressNativeTaunt.store(plan.suppressNative ? 1 : 0, std::memory_order_release);
     if (!plan.playClient || plan.cfg.empty()) {
         if (plan.realDef > 0) {
             Log("[*] Taunt: real equipped item %d on %s handled natively", plan.realDef, heroUnit.c_str());
@@ -1742,7 +1742,7 @@ static bool TauntInputBlocked(ULONGLONG now) {
 void MaybeTaunt() {
     if (!g_tauntState && g_addedModRef.ent) {
         RemoveAddedModifier();
-        Log("[*] Taunt: finished (layer put back %ld times)", g_tauntRestores);
+        Log("[*] Taunt: finished (layer put back %ld times)", g_tauntRestores.load());
     }
     RefreshTauntKey();
 
@@ -1805,7 +1805,7 @@ void OnGameplayMenuChanged(bool) {
     }
     g_addedModRef = {};
     g_addedMod = 0xFFFF;
-    InterlockedExchange(&g_suppressNativeTaunt, 0);
+    g_suppressNativeTaunt.store(0, std::memory_order_release);
     g_tauntActHero = -1;
     g_tauntActMain = -1;
     g_tauntActKill = -1;

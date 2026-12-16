@@ -106,8 +106,8 @@ SerializeSoCacheFn g_OrigSerializeSoCache = nullptr;
 
 thread_local bool* t_sendAndWaitHandled = nullptr;
 
-volatile LONG g_nativeInvReady = 0;
-volatile LONG g_injected = 0;
+std::atomic<LONG> g_nativeInvReady{0};
+std::atomic<LONG> g_injected{0};
 
 SRWLOCK g_invLock = SRWLOCK_INIT;
 SRWLOCK g_injectLock = SRWLOCK_INIT;
@@ -641,9 +641,9 @@ std::vector<uint8_t> EncodeVirtualEconItemProto(uint64_t id, uint32_t accountId,
 
 void WriteVirtualEconItemBase(uint8_t* item, uint64_t id, uint32_t accountId, uint32_t backpackPos, uint32_t def,
                               uint8_t style, bool equipped, uint16_t eqClass, uint16_t eqSlot) {
-    memset(item, 0, off::inventory::kEconItemSize);
     WriteAt<const void*>(item, off::inventory::kEconItemVtSo, g_econItemVtSo);
     WriteAt<const void*>(item, off::inventory::kEconItemVtEcon, g_econItemVtEcon);
+    memset(item + 0x10, 0, off::inventory::kEconItemSize - 0x10);
     WriteAt<uint64_t>(item, off::inventory::kEconItemId, id);
     WriteAt<uint64_t>(item, off::inventory::kEconItemOrigId, id);
     WriteAt<uint32_t>(item, off::inventory::kEconItemAccount, accountId);
@@ -674,9 +674,9 @@ bool ApplyVirtualEconItemSockets(uint8_t* item, uint64_t id, uint32_t accountId,
         WriteVirtualEconItemBase(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot);
         return true;
     }
-    memset(item, 0, off::inventory::kEconItemSize);
     WriteAt<const void*>(item, off::inventory::kEconItemVtSo, g_econItemVtSo);
     WriteAt<const void*>(item, off::inventory::kEconItemVtEcon, g_econItemVtEcon);
+    memset(item + 0x10, 0, off::inventory::kEconItemSize - 0x10);
     WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
     WriteAt<uint16_t>(item, off::inventory::kEconItemInlineAttr, 0xFFFFu);
 
@@ -993,7 +993,7 @@ bool VerifySchemaOffsets(const std::unordered_map<uint32_t, const uint8_t*>& sch
     if (!ok) {
         status = -1;
         Log("[-] Native inventory disabled due to schema offset mismatch (update offsets.h)");
-        InterlockedExchange(&g_nativeInvReady, 0);
+        g_nativeInvReady.store(0, std::memory_order_release);
         return false;
     }
     status = 1;
@@ -1004,7 +1004,7 @@ bool VerifySchemaOffsets(const std::unordered_map<uint32_t, const uint8_t*>& sch
 void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed) {
     if (!g_nativeInvReady || !inv || !soCache || !g_GetItemSchema || !g_FindTypeCache) return;
     UniqueLock injectLock(g_injectLock);
-    if (alreadySubscribed && InterlockedCompareExchange(&g_injected, 0, 0) != 0) return;
+    if (alreadySubscribed && g_injected.load(std::memory_order_acquire) != 0) return;
     const ULONGLONG t0 = GetTickCount64();
     void* schema = g_GetItemSchema();
     if (!schema) return;
@@ -1186,7 +1186,7 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
 
     g_lastSyncedPersonaVer = g_personaVersion;
     g_lastSyncedSocketVer = socketVer;
-    InterlockedExchange(&g_injected, 1);
+    g_injected.store(1, std::memory_order_release);
     InvalidateEquippedSetCache();
     Log("[+] Native inventory: injected %zu virtual items (%zu socketed, %zu real preserved, %s, %llu ms)",
         created.size(), socketedCount, realOwnedDefs.size(), alreadySubscribed ? "mid-session" : "on-subscribe",
@@ -1318,7 +1318,7 @@ void HookedSoCacheUnsubscribed(void* inv, const void* soid) {
             UniqueLock lock(g_invLock);
             g_virtualItems.clear();
             g_virtualMeta.clear();
-            InterlockedExchange(&g_injected, 0);
+            g_injected.store(0, std::memory_order_release);
         }
         g_OrigSoCacheUnsub(inv, soid);
         return;
@@ -1439,7 +1439,7 @@ void SyncSkipModelCombine() {
     }
     if (flipped) {
         Log("[+] SkipModelCombine synced: %zu active definitions", activeDefs.size());
-        InterlockedExchange(&g_refreshPending, 1);
+        g_refreshPending.store(1, std::memory_order_release);
     }
 }
 
@@ -1740,7 +1740,7 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
     }
 
     if (subHooked && unsubHooked && maxHooked) {
-        InterlockedExchange(&g_nativeInvReady, 1);
+        g_nativeInvReady.store(1, std::memory_order_release);
     }
     Log("[%c] Native inventory: firewall=%p sendWait=%d soc=%p sub=%d unsub=%d max=%d styleUnlock=%d/%d gemState=%d schema=%p",
         g_nativeInvReady ? '+' : '-', (void*)fnSend, sendWaitHooked ? 1 : 0, (void*)fnSerializeSoCache,

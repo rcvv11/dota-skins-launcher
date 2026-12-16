@@ -15,7 +15,7 @@ void* g_uiEngine = nullptr;
 thread_local void* g_injectPanel = nullptr;
 void* g_loopPanels[2] = {nullptr, nullptr};
 const char* const kLoopNames[2] = {"dash", "hud"};
-volatile LONG g_glowsSent[2] = {-1, -1};
+std::atomic<LONG> g_glowsSent[2] = {-1, -1};
 
 namespace {
 
@@ -155,7 +155,7 @@ bool CheckDslMessage(const char* msg) {
         SetLocalNpc(std::string(sv).c_str());
     } else if (ConsumePrefix(sv, "DSL_PREGAME")) {
         LONG v = (sv.size() >= 2 && sv[1] == '1') ? 1 : 0;
-        if (InterlockedExchange(&g_preGame, v) != v) {
+        if (g_preGame.exchange(v, std::memory_order_acq_rel) != v) {
             Log("[*] %s", v ? "Pre-game: live persona preview enabled"
                             : "In match: persona models resolved by resource name");
         }
@@ -194,15 +194,15 @@ bool CheckDslMessage(const char* msg) {
         RecordPick(known.empty() ? (payload ? payload : "") : known.c_str(), pickedAt);
     } else if (ConsumePrefix(sv, "DSL_MENU")) {
         LONG v = (sv.size() >= 2 && sv[1] == '1') ? 1 : 0;
-        if (InterlockedExchange(&g_inMenu, v) != v) {
+        if (g_inMenu.exchange(v, std::memory_order_acq_rel) != v) {
             OnParticlesMenuChanged(v != 0);
             OnGameplayMenuChanged(v != 0);
             {
                 UniqueLock lock(g_rulesLock);
                 g_localNpc.clear();
             }
-            InterlockedExchange(&g_localHeroId, 0);
-            InterlockedExchange(&g_preGame, 1);
+            g_localHeroId.store(0, std::memory_order_release);
+            g_preGame.store(1, std::memory_order_release);
             Log("[*] %s", v ? "In menu: resource lookup swap active" : "In game: file-read swap active");
         }
     } else if (ConsumePrefix(sv, "DSL_LOG")) {
@@ -289,15 +289,15 @@ void MaybeRefreshPreview() {
     static bool modelsRefreshed = false;
     void* panel = g_loopPanels[kDash];
     if (!g_refreshPending || !g_uiEngine || !panel || !g_OrigRunScript) return;
-    if (InterlockedCompareExchange(&g_refreshPending, 1, 1) == 1 && modelsRefreshed) modelsRefreshed = false;
+    if (g_refreshPending.load(std::memory_order_acquire) == 1 && modelsRefreshed) modelsRefreshed = false;
 
     const bool all = PreloadsDone();
     if (!all && (modelsRefreshed || !ModelsDone())) return;
     if (all) {
-        InterlockedExchange(&g_refreshPending, 0);
+        g_refreshPending.store(0, std::memory_order_release);
         Log("[*] Replacements loaded, refreshing preview");
     } else {
-        InterlockedExchange(&g_refreshPending, 2);
+        g_refreshPending.store(2, std::memory_order_release);
         modelsRefreshed = true;
         Log("[*] Models loaded, refreshing preview (effects still loading)");
     }

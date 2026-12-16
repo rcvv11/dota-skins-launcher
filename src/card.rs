@@ -4,7 +4,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 
-use crate::apply::Install;
 use crate::catalog::{Catalog, Skin};
 use crate::config::{self, Config, Profile};
 use crate::{job, win};
@@ -97,166 +96,103 @@ fn run(ctx: egui::Context) {
                 if !enabled {
                     continue;
                 }
-                if press.labels.first().map(String::as_str) == Some("@gem") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
-                    }
-                    let color = press.labels.get(1).filter(|c| c.as_str() != "-").cloned().unwrap_or_default();
-                    let names_on_page: Vec<String> = press.labels.iter().skip(2).cloned().collect();
-                    let item = names_on_page
-                        .iter()
-                        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
-                        .or_else(|| {
-                            let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
-                            crate::picks::items_at(&catalog, &at, names.get()).into_iter().next()
-                        })
-                        .map(|s| s.id.clone());
-                    crate::picks::trace(&format!(
-                        "  gem {} for {}",
-                        if color.is_empty() { "-" } else { &color },
-                        item.as_deref().unwrap_or("an unknown item")
-                    ));
-                    if let Some(id) = item {
-                        let _ = set_gem(&ctx, &catalog, &assets, &id, &color);
-                    }
-                    continue;
-                }
-                if press.labels.first().map(String::as_str) == Some("@eth") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
-                    }
-                    let effect = press
-                        .labels
-                        .get(1)
-                        .filter(|s| s.as_str() != "-")
-                        .and_then(|s| s.trim().parse::<u32>().ok());
-                    let names_on_page: Vec<String> = press.labels.iter().skip(2).cloned().collect();
-                    let item = names_on_page
-                        .iter()
-                        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
-                        .or_else(|| {
-                            let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
-                            crate::picks::items_at(&catalog, &at, names.get()).into_iter().next()
-                        })
-                        .map(|s| s.id.clone());
-                    crate::picks::trace(&format!(
-                        "  ethereal {} for {}",
-                        effect.map_or_else(|| "-".into(), |e| e.to_string()),
-                        item.as_deref().unwrap_or("an unknown item")
-                    ));
-                    if let Some(id) = item {
-                        let _ = set_ethereal(&ctx, &catalog, &assets, &id, effect);
-                    }
-                    continue;
-                }
-                if press.labels.first().map(String::as_str) == Some("@ethcol") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
-                    }
-                    let color = press
-                        .labels
-                        .get(1)
-                        .filter(|s| s.as_str() != "-")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let names_on_page: Vec<String> = press.labels.iter().skip(2).cloned().collect();
-                    let item = names_on_page
-                        .iter()
-                        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
-                        .or_else(|| {
-                            let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
-                            crate::picks::items_at(&catalog, &at, names.get()).into_iter().next()
-                        })
-                        .map(|s| s.id.clone());
-                    crate::picks::trace(&format!(
-                        "  ethereal color {} for {}",
-                        color.as_deref().unwrap_or("-"),
-                        item.as_deref().unwrap_or("an unknown item")
-                    ));
-                    if let Some(id) = item {
-                        let _ = set_ethereal_color(&ctx, &catalog, &assets, &id, color);
-                    }
-                    continue;
-                }
-                if press.labels.first().map(String::as_str) == Some("@kin") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
-                    }
-                    let op = press.labels.get(1).map(|s| s.trim()).unwrap_or("");
-                    let npc = press.labels.get(2).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-                    let names_on_page: Vec<String> = press.labels.iter().skip(3).cloned().collect();
-                    let item = names_on_page
-                        .iter()
-                        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
-                        .or_else(|| {
-                            let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
-                            crate::picks::items_at(&catalog, &at, names.get()).into_iter().next()
-                        })
-                        .map(|s| s.id.clone());
-                    crate::picks::trace(&format!(
-                        "  kinetic {op} ({npc}) for {}",
-                        item.as_deref().unwrap_or("hero")
-                    ));
-                    let _ = set_kinetic(&ctx, &catalog, &assets, item.as_deref(), &npc, op);
-                    continue;
-                }
-                if press.labels.first().map(String::as_str) == Some("@unequip") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
-                    }
-                    let names_on_page: Vec<String> = press.labels.iter().skip(1).cloned().collect();
-                    let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
-                    let mut ids: Vec<String> = crate::picks::items_at(&catalog, &at, names.get())
-                        .into_iter()
-                        .map(|s| s.id.clone())
-                        .collect();
-                    if ids.is_empty() {
-                        if let Some(s) = names_on_page
-                            .iter()
-                            .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
-                        {
-                            ids.push(s.id.clone());
+                match press.labels.first().map(String::as_str) {
+                    Some("@gem") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let color = press.labels.get(1).filter(|c| c.as_str() != "-").cloned().unwrap_or_default();
+                        let item = resolve_page_item(&catalog, &press, 2, names.get());
+                        crate::picks::trace(&format!(
+                            "  gem {} for {}",
+                            if color.is_empty() { "-" } else { &color },
+                            item.as_deref().unwrap_or("an unknown item")
+                        ));
+                        if let Some(id) = item {
+                            log_err("gem", set_gem(&ctx, &catalog, &assets, &id, &color));
                         }
                     }
-                    crate::picks::trace(&format!("  unequip {}", ids.join(", ")));
-                    if !ids.is_empty() {
-                        let _ = unequip_items(&ctx, &catalog, &assets, &ids, press.tick);
+                    Some("@eth") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let effect = press
+                            .labels
+                            .get(1)
+                            .filter(|s| s.as_str() != "-")
+                            .and_then(|s| s.trim().parse::<u32>().ok());
+                        let item = resolve_page_item(&catalog, &press, 2, names.get());
+                        crate::picks::trace(&format!(
+                            "  ethereal {} for {}",
+                            effect.map_or_else(|| "-".into(), |e| e.to_string()),
+                            item.as_deref().unwrap_or("an unknown item")
+                        ));
+                        if let Some(id) = item {
+                            log_err("ethereal", set_ethereal(&ctx, &catalog, &assets, &id, effect));
+                        }
                     }
-                    continue;
-                }
-                if press.labels.first().map(String::as_str) == Some("@persona") {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
+                    Some("@ethcol") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let color = press
+                            .labels
+                            .get(1)
+                            .filter(|s| s.as_str() != "-")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let item = resolve_page_item(&catalog, &press, 2, names.get());
+                        crate::picks::trace(&format!(
+                            "  ethereal color {} for {}",
+                            color.as_deref().unwrap_or("-"),
+                            item.as_deref().unwrap_or("an unknown item")
+                        ));
+                        if let Some(id) = item {
+                            log_err("ethereal color", set_ethereal_color(&ctx, &catalog, &assets, &id, color));
+                        }
                     }
-                    let hero = press.labels.get(1).cloned().unwrap_or_default();
-                    let want = match press.labels.get(2).map(|s| s.trim()) {
-                        Some("on") => Some(true),
-                        Some("off") => Some(false),
-                        _ => None,
-                    };
-                    crate::picks::trace(&format!("  persona {} for {hero}", match want { Some(true) => "on", Some(false) => "off", None => "switched" }));
-                    let _ = set_persona(&ctx, &catalog, &assets, &hero, want);
-                    continue;
-                }
-                let ids: Vec<String> = crate::picks::items_at(&catalog, &press, names.get()).iter().map(|s| s.id.clone()).collect();
-                let persona_pick = press.labels.iter().any(|l| l == "@persona=1");
-                crate::picks::trace(&format!("  items{}: {}", if persona_pick { " (persona)" } else { "" }, ids.join(", ")));
-                if !ids.is_empty() {
-                    let style = crate::styles::from_labels(&press.labels);
-                    crate::quick_equip::request(&catalog, &ids, style, persona_pick, press.tick);
-                    picks.push((ids, style, persona_pick));
-                    picks_tick = press.tick;
-                } else if let Some((npc, slot)) = default_item_slot(press.def).or_else(|| default_named(&press.labels, names.get())) {
-                    if !picks.is_empty() {
-                        let _ = wear(&ctx, &catalog, &assets, &std::mem::take(&mut picks), picks_tick);
+                    Some("@kin") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let op = press.labels.get(1).map(|s| s.trim()).unwrap_or("");
+                        let npc = press.labels.get(2).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+                        let item = resolve_page_item(&catalog, &press, 3, names.get());
+                        crate::picks::trace(&format!(
+                            "  kinetic {op} ({npc}) for {}",
+                            item.as_deref().unwrap_or("hero")
+                        ));
+                        log_err("kinetic", set_kinetic(&ctx, &catalog, &assets, item.as_deref(), &npc, op));
                     }
-                    crate::picks::trace(&format!("  default item {} of {npc}: «{slot}» back to it", press.def));
-                    let _ = unwear_slot(&ctx, &catalog, &assets, &npc, &slot, press.tick);
+                    Some("@unequip") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let ids = resolve_page_items(&catalog, &press, 1, names.get());
+                        crate::picks::trace(&format!("  unequip {}", ids.join(", ")));
+                        if !ids.is_empty() {
+                            log_err("unequip", unequip_items(&ctx, &catalog, &assets, &ids, press.tick));
+                        }
+                    }
+                    Some("@persona") => {
+                        flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                        let hero = press.labels.get(1).cloned().unwrap_or_default();
+                        let want = match press.labels.get(2).map(|s| s.trim()) {
+                            Some("on") => Some(true),
+                            Some("off") => Some(false),
+                            _ => None,
+                        };
+                        crate::picks::trace(&format!("  persona {} for {hero}", match want { Some(true) => "on", Some(false) => "off", None => "switched" }));
+                        log_err("persona", set_persona(&ctx, &catalog, &assets, &hero, want));
+                    }
+                    _ => {
+                        let ids: Vec<String> = crate::picks::items_at(&catalog, &press, names.get()).iter().map(|s| s.id.clone()).collect();
+                        let persona_pick = press.labels.iter().any(|l| l == "@persona=1");
+                        crate::picks::trace(&format!("  items{}: {}", if persona_pick { " (persona)" } else { "" }, ids.join(", ")));
+                        if !ids.is_empty() {
+                            let style = crate::styles::from_labels(&press.labels);
+                            crate::quick_equip::request(&catalog, &ids, style, persona_pick, press.tick);
+                            picks.push((ids, style, persona_pick));
+                            picks_tick = press.tick;
+                        } else if let Some((npc, slot)) = default_item_slot(press.def).or_else(|| default_named(&press.labels, names.get())) {
+                            flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
+                            crate::picks::trace(&format!("  default item {} of {npc}: «{slot}» back to it", press.def));
+                            log_err("unwear_slot", unwear_slot(&ctx, &catalog, &assets, &npc, &slot, press.tick));
+                        }
+                    }
                 }
             }
-            if !picks.is_empty() {
-                let _ = wear(&ctx, &catalog, &assets, &picks, picks_tick);
-            }
+            flush_picks(&ctx, &catalog, &assets, &mut picks, picks_tick);
         }
 
         if let Some(w) = &watcher {
@@ -298,11 +234,72 @@ fn default_named(labels: &[String], names: Option<&crate::sets::NameIndex>) -> O
     Some((npc, slot))
 }
 
-fn load_active_profile(cfg: &Config) -> Result<(Vec<Profile>, usize), ()> {
+fn log_err<T>(action: &str, res: Result<T, String>) {
+    if let Err(e) = res {
+        crate::picks::trace(&format!("  {action} failed: {e}"));
+    }
+}
+
+fn flush_picks(
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    assets: &std::path::Path,
+    picks: &mut Vec<(Vec<String>, Option<u32>, bool)>,
+    picks_tick: u64,
+) {
+    if !picks.is_empty() {
+        let batch = std::mem::take(picks);
+        log_err("wear", wear(ctx, catalog, assets, &batch, picks_tick));
+    }
+}
+
+/// Resolves a single catalog item id from trailing labels of an in-game action press.
+fn resolve_page_item(
+    catalog: &Catalog,
+    press: &crate::picks::Press,
+    skip: usize,
+    names: Option<&crate::sets::NameIndex>,
+) -> Option<String> {
+    let names_on_page: Vec<String> = press.labels.iter().skip(skip).cloned().collect();
+    names_on_page
+        .iter()
+        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
+        .or_else(|| {
+            let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
+            crate::picks::items_at(catalog, &at, names).into_iter().next()
+        })
+        .map(|s| s.id.clone())
+}
+
+/// Resolves one or more catalog item ids from trailing labels (prefers `items_at` for multi-piece matches).
+fn resolve_page_items(
+    catalog: &Catalog,
+    press: &crate::picks::Press,
+    skip: usize,
+    names: Option<&crate::sets::NameIndex>,
+) -> Vec<String> {
+    let names_on_page: Vec<String> = press.labels.iter().skip(skip).cloned().collect();
+    let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
+    let mut ids: Vec<String> = crate::picks::items_at(catalog, &at, names)
+        .into_iter()
+        .map(|s| s.id.clone())
+        .collect();
+    if ids.is_empty() {
+        if let Some(s) = names_on_page
+            .iter()
+            .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
+        {
+            ids.push(s.id.clone());
+        }
+    }
+    ids
+}
+
+fn load_active_profile(cfg: &Config) -> Result<(Vec<Profile>, usize), String> {
     let profiles = config::load_profiles();
     let index = cfg.active_profile.min(profiles.len().saturating_sub(1));
     if profiles.get(index).is_none() {
-        return Err(());
+        return Err("no active profile".into());
     }
     Ok((profiles, index))
 }
@@ -315,28 +312,51 @@ fn save_and_apply(
     profiles: &[Profile],
     index: usize,
     apply_tick: u64,
-) -> Result<(), ()> {
-    let mut plan = plan_for(cfg, catalog, assets, &profiles[index]);
+    trace_steps: bool,
+) -> Result<(), String> {
+    let mut plan = job::Plan::build(cfg, catalog, assets, &profiles[index], false);
     plan.apply_tick = apply_tick;
-    config::save_profiles(profiles).map_err(|_| ())?;
+    config::save_profiles(profiles).map_err(|e| format!("save profiles: {e}"))?;
+    let start = Instant::now();
+    if trace_steps {
+        crate::picks::trace("apply: preset saved, job started");
+    }
     let rx = job::spawn(plan, ctx.clone());
-    let ok = rx.iter().find_map(|m| match m {
-        job::Msg::Done(r) => Some(r.is_ok()),
-        job::Msg::Step(_) => None,
+    let done = rx.iter().find_map(|m| match m {
+        job::Msg::Done(r) => {
+            if trace_steps {
+                crate::picks::trace(&format!(
+                    "apply: done in {} ms: {}",
+                    start.elapsed().as_millis(),
+                    match &r { Ok(s) | Err(s) => s }
+                ));
+            }
+            Some(r)
+        }
+        job::Msg::Step(s) => {
+            if trace_steps {
+                crate::picks::trace(&format!("  {} ms  {s}", start.elapsed().as_millis()));
+            }
+            None
+        }
     });
     ctx.request_repaint();
-    if ok == Some(true) { Ok(()) } else { Err(()) }
+    match done {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(e),
+        None => Err("apply job closed without result".into()),
+    }
 }
 
 /// Takes the active preset's items of a hero's slot out (Dota's own default item in it
 /// again) and applies the preset. Ok(whether any was taken out).
-fn unwear_slot(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, npc: &str, slot: &str, apply_tick: u64) -> Result<bool, ()> {
+fn unwear_slot(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, npc: &str, slot: &str, apply_tick: u64) -> Result<bool, String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
-    let dir = crate::vpk::game_dir_from_exe(&cfg.dota_path).ok_or(())?;
-    let data = crate::gamedata::load(&dir).map_err(|_| ())?;
+    let dir = crate::vpk::game_dir_from_exe(&cfg.dota_path).ok_or_else(|| "game dir not found".to_string())?;
+    let data = crate::gamedata::load(&dir).map_err(|e| format!("gamedata load: {e}"))?;
     let of_slot = |s: &Skin| {
         s.slot.eq_ignore_ascii_case(slot)
             && s.hero_names().iter().any(|h| data.npcs.get(&crate::schema::norm(h)).is_some_and(|n| n.eq_ignore_ascii_case(npc)))
@@ -355,28 +375,28 @@ fn unwear_slot(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path,
         return Ok(false);
     }
     crate::quick_equip::request_default(&data, npc, slot, apply_tick);
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick)?;
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick, false)?;
     Ok(true)
 }
 
-/// Hero name as Dota shows it ("ANTI-MAGE") compared with the catalog's.
+/// Hero name as Dota shows it compared with the catalog's.
 fn same_hero(a: &str, b: &str) -> bool {
     let n = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
     !a.trim().is_empty() && n(a) == n(b)
 }
 
 /// Puts the hero's persona into the active preset (`want` true) or takes it out and applies.
-fn set_persona(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, hero: &str, want: Option<bool>) -> Result<bool, ()> {
+fn set_persona(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, hero: &str, want: Option<bool>) -> Result<bool, String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let personas: Vec<&Skin> = catalog
         .skins
         .iter()
         .filter(|s| s.slot == "persona_selector" && s.hero_names().iter().any(|h| same_hero(h, hero)))
         .collect();
-    let Some(first) = personas.first() else { return Err(()) };
+    let Some(first) = personas.first() else { return Err(format!("no persona found for {hero}")) };
     let (mut profiles, index) = load_active_profile(&cfg)?;
     let profile = &mut profiles[index];
     let worn = profile.skins.iter().any(|id| personas.iter().any(|p| &p.id == id));
@@ -389,15 +409,15 @@ fn set_persona(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path,
     } else {
         crate::picks::wear(profile, catalog, &[*first]);
     }
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0)?;
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0, false)?;
     Ok(on)
 }
 
 /// Gives the item (catalog id) the prismatic gem `color` in the active preset and applies.
-fn set_gem(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, color: &str) -> Result<(), ()> {
+fn set_gem(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, color: &str) -> Result<(), String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let (mut profiles, index) = load_active_profile(&cfg)?;
     let profile = &mut profiles[index];
@@ -406,19 +426,19 @@ fn set_gem(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id:
     } else {
         profile.gems.insert(id.to_string(), color.trim().to_string());
     }
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0)
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0, false)
 }
 
 /// Gives the item (catalog id) the ethereal gem `effect` in the active preset (`None`: remove) and applies.
-fn set_ethereal(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, effect: Option<u32>) -> Result<(), ()> {
+fn set_ethereal(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, effect: Option<u32>) -> Result<(), String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let gamedata = crate::vpk::game_dir_from_exe(&cfg.dota_path).and_then(|d| crate::gamedata::load(&d).ok());
     let (mut profiles, index) = load_active_profile(&cfg)?;
     let profile = &mut profiles[index];
-    let skin = catalog.skins.iter().find(|s| s.id == id);
+    let skin = catalog.get(id);
     match effect {
         Some(eff_id) => {
             let prev_color = profile
@@ -456,18 +476,18 @@ fn set_ethereal(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path
             }
         }
     }
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0)
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0, false)
 }
 
 /// Updates the tint colour of an item's active colourable ethereal gem and applies the preset.
-fn set_ethereal_color(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, color: Option<String>) -> Result<(), ()> {
+fn set_ethereal_color(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, id: &str, color: Option<String>) -> Result<(), String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let (mut profiles, index) = load_active_profile(&cfg)?;
     let profile = &mut profiles[index];
-    let skin_name = catalog.skins.iter().find(|s| s.id == id).map(|s| s.name.clone());
+    let skin_name = catalog.get(id).map(|s| s.name.clone());
     let pick = if profile.ethereal_gems.contains_key(id) {
         profile.ethereal_gems.get_mut(id)
     } else if let Some(ref name) = skin_name {
@@ -477,19 +497,19 @@ fn set_ethereal_color(ctx: &egui::Context, catalog: &Catalog, assets: &std::path
     };
     let Some(pick) = pick else { return Ok(()) };
     pick.color = color;
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0)
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0, false)
 }
 
 /// Applies a kinetic gem edit (`+id`, `-id`, `old:new`, or `-`) from Dota's item details page.
-fn set_kinetic(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, item_id: Option<&str>, npc: &str, op: &str) -> Result<(), ()> {
+fn set_kinetic(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, item_id: Option<&str>, npc: &str, op: &str) -> Result<(), String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let gamedata = crate::vpk::game_dir_from_exe(&cfg.dota_path).and_then(|d| crate::gamedata::load(&d).ok());
     let (mut profiles, index) = load_active_profile(&cfg)?;
     let profile = &mut profiles[index];
-    let skin = item_id.and_then(|id| catalog.skins.iter().find(|s| s.id == id));
+    let skin = item_id.and_then(|id| catalog.get(id));
 
     let hero_display = skin
         .and_then(|s| s.hero_names().into_iter().next().map(str::to_string))
@@ -574,15 +594,15 @@ fn set_kinetic(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path,
         add_id(profile, kid);
     }
 
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0)
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, 0, false)
 }
 
 /// Removes the given catalog item ids from the active preset, restores their default slots,
 /// and applies the updated preset live.
-fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, ids: &[String], apply_tick: u64) -> Result<bool, ()> {
+fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, ids: &[String], apply_tick: u64) -> Result<bool, String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let gamedata = crate::vpk::game_dir_from_exe(&cfg.dota_path).and_then(|d| crate::gamedata::load(&d).ok());
     let (mut profiles, index) = load_active_profile(&cfg)?;
@@ -623,48 +643,8 @@ fn unequip_items(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Pat
             crate::quick_equip::request_default(&data, npc, slot, apply_tick);
         }
     }
-    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick)?;
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick, false)?;
     Ok(true)
-}
-
-/// Install plan for a preset, as the launcher's «Apply» builds it.
-fn plan_for(config: &Config, catalog: &Catalog, assets: &std::path::Path, profile: &Profile) -> job::Plan {
-    let persona_extra = crate::catalog::persona_slot_skins(catalog, &profile.persona_items);
-    let mut all: Vec<&Skin> = catalog.skins.iter().filter(|s| profile.skins.contains(&s.id)).collect();
-    all.extend(persona_extra.iter());
-    // as the heroes look (a hero whose persona the preset has: its persona's items); its
-    // classic items' swaps stay for the menu's classic look
-    let chosen = crate::catalog::worn(all.clone());
-    let menu_only = crate::catalog::menu_only(&all, &chosen);
-    // the items the account wears: their files take the preset's too
-    let owned = crate::vpk::game_dir_from_exe(&config.dota_path).map(|d| crate::owned::equipped(&d)).unwrap_or_default();
-    let (overrides, schema_picks, unsupported) = crate::extract::plan(&all, catalog, &config.override_targets, &owned);
-    let mut general = crate::visuals::general_items(&chosen);
-    let mut hero_items = crate::visuals::hero_items(&chosen);
-    crate::visuals::with_siblings(&mut hero_items, catalog, &owned);
-    crate::visuals::with_styles(&mut general, &mut hero_items, &profile.styles);
-    job::Plan {
-        apply_tick: 0,
-        install: Install::new(&chosen, assets, config::resolve_mod_dir(config), config.pack_vpk),
-        overrides,
-        schema_picks,
-        unsupported,
-        general,
-        hero_items,
-
-        emblem: crate::emblem::from_preset(&chosen),
-        dota_exe: config.dota_path.clone(),
-        launch_args: config.launch_args.clone(),
-        restart: false,
-        memory_swap: config.memory_swap,
-        owned,
-        gems: crate::gems::chosen(catalog, &profile.gems),
-        kinetic_gems: crate::gems::chosen_kinetics(&chosen, &profile.kinetic_gems),
-        kinetic_item_gems: crate::gems::chosen_kinetic_items(&chosen, &profile.kinetic_gems),
-        ethereal_gems: crate::gems::chosen_ethereals(&chosen, &profile.ethereal_gems),
-        menu_only,
-        ability_effects: crate::ability_fx::chosen(catalog, &profile.ability_effects, &profile.styles),
-    }
 }
 
 /// Target `*_persona_1` slot for equipping a regular hero item onto a hero's
@@ -689,10 +669,10 @@ fn matching_persona_slot(data: &crate::gamedata::GameData, hero: &str, item: &Sk
 
 /// Puts items into the active preset and applies it in memory, blocking until
 /// done. Ok(false) = already worn.
-fn wear(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, picks: &[(Vec<String>, Option<u32>, bool)], apply_tick: u64) -> Result<bool, ()> {
+fn wear(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, picks: &[(Vec<String>, Option<u32>, bool)], apply_tick: u64) -> Result<bool, String> {
     let cfg = config::load_config();
     if !cfg.memory_swap {
-        return Err(());
+        return Err("memory_swap disabled".into());
     }
     let gamedata = crate::vpk::game_dir_from_exe(&cfg.dota_path).and_then(|d| crate::gamedata::load(&d).ok());
     let (mut profiles, index) = load_active_profile(&cfg)?;
@@ -815,24 +795,8 @@ fn wear(ctx: &egui::Context, catalog: &Catalog, assets: &std::path::Path, picks:
             }
         }
     }
-    let mut plan = plan_for(&cfg, catalog, assets, profile);
-    plan.apply_tick = apply_tick;
-    config::save_profiles(&profiles).map_err(|_| ())?;
-    let start = std::time::Instant::now();
-    crate::picks::trace("apply: preset saved, job started");
-    let rx = job::spawn(plan, ctx.clone());
-    let ok = rx.iter().find_map(|m| match m {
-        job::Msg::Done(r) => {
-            crate::picks::trace(&format!("apply: done in {} ms: {}", start.elapsed().as_millis(), match &r { Ok(s) | Err(s) => s }));
-            Some(r.is_ok())
-        }
-        job::Msg::Step(s) => {
-            crate::picks::trace(&format!("  {} ms  {s}", start.elapsed().as_millis()));
-            None
-        }
-    });
-    ctx.request_repaint();
-    if ok == Some(true) { Ok(true) } else { Err(()) }
+    save_and_apply(ctx, &cfg, catalog, assets, &profiles, index, apply_tick, true)?;
+    Ok(true)
 }
 
 /// The hotkey companion of older versions is gone: drop its Windows autostart

@@ -304,70 +304,7 @@ pub(super) fn s2_world_to_gltf(v: [f32; 3]) -> [f32; 3] {
     [v[1] * S2_SCALE, v[2] * S2_SCALE, v[0] * S2_SCALE]
 }
 
-pub(super) fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut out = [0.0; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
-        }
-    }
-    out
-}
-
-pub(super) fn quat_to_mat4(q: [f32; 4]) -> Mat4 {
-    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if len < 1e-6 {
-        return IDENTITY;
-    }
-    let (x, y, z, w) = (q[0] / len, q[1] / len, q[2] / len, q[3] / len);
-    [
-        1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),       2.0 * (x * z - w * y),       0.0,
-        2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),       0.0,
-        2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y), 0.0,
-        0.0,                         0.0,                         0.0,                         1.0,
-    ]
-}
-
-pub(super) fn transform_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
-    [
-        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-    ]
-}
-
-pub(super) fn transform_dir(m: &Mat4, d: [f32; 3]) -> [f32; 3] {
-    [
-        m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
-        m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
-        m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
-    ]
-}
-
-pub(super) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-pub(super) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-pub(super) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(super) fn len3(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
-
-pub(super) fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let l = len3(v).max(1e-6);
-    [v[0] / l, v[1] / l, v[2] / l]
-}
+pub(super) use crate::math::{cross, dot, len3, mul, normalize, quat_to_mat4, sub, transform_dir, transform_point};
 
 pub(super) fn rotate_around_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     let (c, s) = (angle.cos(), angle.sin());

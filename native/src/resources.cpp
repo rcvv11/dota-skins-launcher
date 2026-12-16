@@ -9,8 +9,8 @@ namespace dsl {
 void* g_ResourceSystem = nullptr;
 SRWLOCK g_loadedAsLock = SRWLOCK_INIT;
 std::unordered_map<std::string, std::string> g_loadedAs;
-volatile LONG g_loadedAsVersion = 0;
-volatile LONG g_substituted = 0;
+std::atomic<LONG> g_loadedAsVersion{0};
+std::atomic<LONG> g_substituted{0};
 DWORD g_mainThread = 0;
 
 SetResourceNameFn g_SetResourceName = nullptr;
@@ -34,7 +34,7 @@ std::set<std::string> g_notedPersona;
 
 using LoadEmbeddedMeshesFn = bool (*)(void* self, uint8_t* model, void* a3, void* a4, void* a5, void* a6);
 LoadEmbeddedMeshesFn g_OrigLoadEmbeddedMeshes = nullptr;
-volatile LONG g_meshCpuHooked = 0;
+std::atomic<LONG> g_meshCpuHooked{0};
 
 SRWLOCK g_cpuMeshLock = SRWLOCK_INIT;
 std::set<std::string> g_cpuMeshUpgraded;
@@ -112,7 +112,7 @@ void RememberRead(const char* fileName, const std::string& replacement) {
         changed = (it == g_loadedAs.end() || it->second != held);
         g_loadedAs[name] = std::move(held);
     }
-    if (changed) InterlockedIncrement(&g_loadedAsVersion);
+    if (changed) g_loadedAsVersion.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool ReadAsOther(const std::string& name) {
@@ -235,7 +235,7 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
             ResourceName other;
             if (g_SetResourceName(&other, use.c_str())) {
                 void* r = g_OrigFindOrRegister(rs, &other, flag);
-                if (r) { InterlockedIncrement(&g_substituted); return r; }
+                if (r) { g_substituted.fetch_add(1, std::memory_order_relaxed); return r; }
             }
         } else if (_strnicmp(cur, kOwnPrefix, kOwnPrefixLen) != 0 && !FindReplacementFile(cur, repl)) {
             std::string n = Normalize(cur);
@@ -246,7 +246,7 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
                 ResourceName other;
                 if (g_SetResourceName(&other, own.c_str())) {
                     void* r = g_OrigFindOrRegister(rs, &other, flag);
-                    if (r) { InterlockedIncrement(&g_substituted); return r; }
+                    if (r) { g_substituted.fetch_add(1, std::memory_order_relaxed); return r; }
                 }
             }
         }
@@ -485,7 +485,7 @@ bool SetupMeshHooks(HMODULE ms) {
               HasBytes(fn, 0x120, kFlagRead, sizeof(kFlagRead));
     if (ok && InstallHook(fn, reinterpret_cast<void*>(&HookedLoadEmbeddedMeshes),
                           reinterpret_cast<void**>(&g_OrigLoadEmbeddedMeshes))) {
-        InterlockedExchange(&g_meshCpuHooked, 1);
+        g_meshCpuHooked.store(1, std::memory_order_release);
         Log("[+] Hooked LoadEmbeddedMeshes at meshsystem.dll+0x%llX (CPU mesh)",
             static_cast<unsigned long long>(fn - reinterpret_cast<uint8_t*>(ms)));
         return true;

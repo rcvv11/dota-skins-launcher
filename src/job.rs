@@ -55,6 +55,60 @@ pub struct Plan {
     pub ability_effects: Vec<crate::ability_fx::AbilityEffectPick>,
 }
 
+impl Plan {
+    /// Builds an install/apply plan for the given preset profile.
+    pub fn build(
+        config: &crate::config::Config,
+        catalog: &crate::catalog::Catalog,
+        assets: &std::path::Path,
+        profile: &crate::config::Profile,
+        restart: bool,
+    ) -> Self {
+        let selected: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
+        let persona_extra = crate::catalog::persona_slot_skins(catalog, &profile.persona_items);
+        let mut all: Vec<&crate::catalog::Skin> = catalog
+            .skins
+            .iter()
+            .filter(|s| selected.contains(s.id.as_str()))
+            .collect();
+        all.extend(persona_extra.iter());
+        // Active hero view uses persona items when a persona is equipped;
+        // classic items stay for menu swaps.
+        let chosen = crate::catalog::worn(all.clone());
+        let menu_only = crate::catalog::menu_only(&all, &chosen);
+        let owned = vpk::game_dir_from_exe(&config.dota_path)
+            .map(|d| crate::owned::equipped(&d))
+            .unwrap_or_default();
+        let (overrides, schema_picks, unsupported) =
+            crate::extract::plan(&all, catalog, &config.override_targets, &owned);
+        let mut general = crate::visuals::general_items(&chosen);
+        let mut hero_items = crate::visuals::hero_items(&chosen);
+        crate::visuals::with_siblings(&mut hero_items, catalog, &owned);
+        crate::visuals::with_styles(&mut general, &mut hero_items, &profile.styles);
+        Self {
+            apply_tick: 0,
+            install: Install::new(&chosen, assets, crate::config::resolve_mod_dir(config), config.pack_vpk),
+            overrides,
+            schema_picks,
+            unsupported,
+            general,
+            hero_items,
+            emblem: crate::emblem::from_preset(&chosen),
+            dota_exe: config.dota_path.clone(),
+            launch_args: config.launch_args.clone(),
+            restart,
+            memory_swap: config.memory_swap,
+            owned,
+            gems: crate::gems::chosen(catalog, &profile.gems),
+            kinetic_gems: crate::gems::chosen_kinetics(&chosen, &profile.kinetic_gems),
+            kinetic_item_gems: crate::gems::chosen_kinetic_items(&chosen, &profile.kinetic_gems),
+            ethereal_gems: crate::gems::chosen_ethereals(&chosen, &profile.ethereal_gems),
+            menu_only,
+            ability_effects: crate::ability_fx::chosen(catalog, &profile.ability_effects, &profile.styles),
+        }
+    }
+}
+
 pub fn spawn(plan: Plan, ctx: egui::Context) -> Receiver<Msg> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()

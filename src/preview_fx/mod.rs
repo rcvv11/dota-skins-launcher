@@ -32,24 +32,8 @@ const MAX_EMITTER_PARTICLES: usize = 4096;
 /// Matches Source 2 `g_flToneMapScalarLinear` in `spritecard_pc_50_ps`.
 const S2_TONEMAP_SCALAR: f32 = 0.85;
 
-pub type Mat4 = [f32; 16];
-
-const IDENTITY: Mat4 = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-];
-
-/// Source 2 world basis (+X forward, +Y left, +Z up) -> glTF basis (+X right, +Y up, +Z forward),
-/// matching Source2Viewer-CLI's root bone rotation `(-0.5, -0.5, -0.5, 0.5)`:
-/// `gltf = (s2.y, s2.z, s2.x)`.
-const S2_TO_GLTF_ROT: Mat4 = [
-    0.0, 0.0, 1.0, 0.0,
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-];
+pub use crate::math::Mat4;
+use crate::math::{S2_TO_GLTF_ROT, srgb_to_linear};
 
 /// Lightweight item descriptor passed from the UI thread to the preview worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1152,16 +1136,6 @@ fn apply_screen_size_controls(
     *rad = rad.clamp(0.0, max_radius);
 }
 
-/// Exact sRGB -> Linear conversion from `spritecard_pc_50_vs` (`vs_camsprite_min.asm` L1158-1168).
-fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Exact Source 2 `m_vecColorScale` + `m_nColorBlendType` evaluation
 /// (`particles.dll` `0x18028ad90` + `FUN_18008ab70` + `0x18008ac60`),
 /// applied in `[0, 1]` space before `srgb_to_linear` and overbright.
@@ -1295,6 +1269,7 @@ fn push_trail_quad(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::IDENTITY;
 
     #[test]
     fn lookup_bone_matches_suffix_deterministically() {

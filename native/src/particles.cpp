@@ -59,7 +59,7 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     if (ok) {
         g_ih = o;
         if (!g_entityList) g_entityList = list;
-        InterlockedExchange(&g_itemHostsReady, 1);
+        g_itemHostsReady.store(1, std::memory_order_release);
     }
     // Hook Personas + NativeInventory first so SoCacheSubscribed is intercepted before GC connects,
     // avoiding a multi-second mid-session inventory injection stall on the main UI thread.
@@ -86,7 +86,7 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
 
 
 static std::vector<ItemHost> g_hosts;
-static LONG g_modelVersion = 0;
+static std::atomic<LONG> g_modelVersion{0};
 
 
 static std::string g_entityGemsJs = "{}";
@@ -241,7 +241,7 @@ static bool EnsureHostCpuMesh() {
     }
     if (upgraded) {
         if (g_tickScan) g_tickScan->modelsValid = false;
-        InterlockedIncrement(&g_modelVersion);
+        g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
         RefreshItemHosts(true);
     }
     return upgraded;
@@ -338,7 +338,7 @@ static DestroyParticleFn g_DestroyParticle = nullptr;
 static CreateParticleFn g_OrigCreateParticle = nullptr;
 static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc);
 static uint8_t* g_scriptCreate = nullptr;  // the scripts' CreateParticle (see HookedCreateParticle)
-static volatile LONG g_particlesReady = 0;
+static std::atomic<LONG> g_particlesReady{0};
 struct QuickParticle { void* manager; int32_t index; EntityRef owner; std::string name; };
 static std::vector<QuickParticle> g_quickParticles;
 void ClearQuickParticles(bool onlyPresetGlows) {
@@ -427,7 +427,7 @@ void ResolveParticles(const uint8_t* base, const Section& text, const Section& r
     Log("[%c] Match particle redirect: CGameParticleManager::vtable+0x48 %p%s",
         g_particleBindingHooked ? '+' : '-', (void*)byBinding,
         g_particleBindingHooked ? " hooked" : byBinding ? " NOT hooked" : " not found");
-    if (ok) InterlockedExchange(&g_particlesReady, 1);
+    if (ok) g_particlesReady.store(1, std::memory_order_release);
 }
 
 // --- Projectile & emblem attack effect hooks (+0x08 fx, +0x10 extra fx, +0x20 attacker, +0x35 isAttack) ---
@@ -440,7 +440,7 @@ static bool g_linearHooked = false;
 static void* volatile g_attackBinding = nullptr;  // the attack effect's resource, loaded
 static std::string g_attackBound;                 // which effect it is (main thread)
 static ULONGLONG g_attackChecked = 0;             // when it was last seen loaded (main thread)
-static volatile LONG g_attacksMarked = 0;
+static std::atomic<LONG> g_attacksMarked{0};
 
 static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
     void* origFx = nullptr;
@@ -457,7 +457,7 @@ static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
         uint32_t source = *(uint32_t*)(info + 0x20);
         if (source != 0xFFFFFFFF && (int)(source & 0x7FFF) == g_heroIndex) {
             *(void**)(info + 0x10) = fx;
-            if (InterlockedIncrement(&g_attacksMarked) == 1) Log("[*] Emblem: its attack effect is on your attacks");
+            if (g_attacksMarked.fetch_add(1, std::memory_order_acq_rel) == 0) Log("[*] Emblem: its attack effect is on your attacks");
         }
     }
     int32_t r = g_OrigCreateTracking(manager, info);
@@ -557,7 +557,7 @@ void AttackFxTick() {
 // Loads a resource now (a match: into its just-in-time manifest), true when it is resident
 static std::map<std::string, ULONGLONG> g_resourceRetry;  // interface thread only
 static std::set<std::string> g_worldResources;
-static volatile LONG g_blankWorldReady = 0;
+static std::atomic<LONG> g_blankWorldReady{0};
 static bool LoadNow(const std::string& res) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return false;
     ResourceName name;
@@ -834,7 +834,7 @@ static bool TellStyle(uint8_t* ent, const char* when) {
         mine = holder && (holderIndex >= 0x4000 || IsLocalHeroNpc(holder, holderIndex));
     }
     if (!mine) return false;
-    InterlockedIncrement(&g_modelVersion);
+    g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
     Log("[*] Item style (%s): entity %d item %d style %d -> %d", when, EntityIndexOf(ent), def, view[g_viewStyleOffset], want);
     if (!g_SetWearableStyle) {
         view[g_viewStyleOffset] = (uint8_t)want;
@@ -883,7 +883,7 @@ void MatchGlowTick() {
     const std::vector<ItemHost> hosts = g_hosts;  // resource callbacks may trigger another scan
     void* mgr = g_ParticleMgr();
     if (!mgr) return;
-    InterlockedExchange(&g_blankWorldReady, LoadNow(kNullParticle) ? 1 : 0);
+    g_blankWorldReady.store(LoadNow(kNullParticle) ? 1 : 0, std::memory_order_release);
     std::vector<GlowDef> defs;
     LONG version = 0;
     {
@@ -1505,7 +1505,7 @@ void LiveModelTick() {
             if (current == binding) continue;
             g_SkeletonSetModel((void*)s.node, binding);
             if (g_tickScan) g_tickScan->modelsValid = false;
-            InterlockedIncrement(&g_modelVersion);
+            g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
             Log("[*] Live body: entity %d %s -> %s", s.index, s.model.c_str(), s.desired.c_str());
             continue;
         }
@@ -1525,7 +1525,7 @@ void LiveModelTick() {
         if (current == binding) continue;
         g_SkeletonSetModel((void*)s.node, binding);
         if (g_tickScan) g_tickScan->modelsValid = false;
-        InterlockedIncrement(&g_modelVersion);
+        g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
         static std::set<std::string> logged;
         std::string key = s.model + ">" + s.desired + (s.wearable ? "#" + std::to_string(s.index) : std::string());
         if (logged.insert(key).second)
@@ -1553,9 +1553,9 @@ void OnParticlesMenuChanged(bool) {
     ReleaseCpuMeshBindings();
     g_resourceRetry.clear();
     g_worldResources.clear();
-    InterlockedExchange(&g_blankWorldReady, 0);
+    g_blankWorldReady.store(0, std::memory_order_release);
     g_hosts.clear();
-    InterlockedIncrement(&g_modelVersion);
+    g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
     g_itemHostsJs = "{}";
     g_entityGemsJs = "{}";
     g_itemHostsSent[kDash] = g_itemHostsSent[kHud] = "";

@@ -30,6 +30,11 @@ struct Done {
     image: Option<egui::ColorImage>,
 }
 
+enum WorkerMsg {
+    Source(String),
+    Done(Done),
+}
+
 struct Queue {
     jobs: Mutex<(Vec<Job>, bool)>, // (stack, shutdown)
     signal: Condvar,
@@ -37,7 +42,7 @@ struct Queue {
 
 pub struct IconLoader {
     queue: Arc<Queue>,
-    rx: Receiver<Done>,
+    rx: Receiver<WorkerMsg>,
     textures: HashMap<String, (egui::TextureHandle, u64)>,
     pending: HashSet<String>,
     missing: HashSet<String>,
@@ -53,20 +58,17 @@ impl IconLoader {
         });
         let (tx, rx) = mpsc::channel();
 
-        // Open the pak synchronously so the UI can report where icons come from.
-        let pak = game_dir.as_deref().map(IconPak::open);
-        let source = match &pak {
-            Some(Ok(p)) => crate::trf!("иконки из игры: {}", "icons from the game: {}", p.len()),
-            Some(Err(e)) => crate::trf!("иконки из игры недоступны ({e})", "icons from the game unavailable ({e})"),
-            None => crate::tr!("игра не найдена — превью из папки assets", "game not found, previews from the assets folder").to_string(),
+        let source = if game_dir.is_some() {
+            crate::tr!("загрузка иконок из игры…", "loading icons from the game…").to_string()
+        } else {
+            crate::tr!("игра не найдена — превью из папки assets", "game not found, previews from the assets folder").to_string()
         };
-        let pak = pak.and_then(Result::ok);
 
         let worker_queue = Arc::clone(&queue);
         let worker_ctx = ctx.clone();
         std::thread::Builder::new()
             .name("icon-loader".into())
-            .spawn(move || worker(worker_queue, tx, worker_ctx, pak))
+            .spawn(move || worker(worker_queue, tx, worker_ctx, game_dir))
             .ok();
 
         Self {
@@ -83,15 +85,20 @@ impl IconLoader {
     /// Call once per frame before drawing: uploads finished icons, evicts old ones.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        while let Ok(done) = self.rx.try_recv() {
-            self.pending.remove(&done.key);
-            match done.image {
-                Some(img) => {
-                    let tex = ctx.load_texture(&done.key, img, egui::TextureOptions::LINEAR);
-                    self.textures.insert(done.key, (tex, self.frame));
-                }
-                None => {
-                    self.missing.insert(done.key);
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::Source(s) => self.source = s,
+                WorkerMsg::Done(done) => {
+                    self.pending.remove(&done.key);
+                    match done.image {
+                        Some(img) => {
+                            let tex = ctx.load_texture(&done.key, img, egui::TextureOptions::LINEAR);
+                            self.textures.insert(done.key, (tex, self.frame));
+                        }
+                        None => {
+                            self.missing.insert(done.key);
+                        }
+                    }
                 }
             }
         }
@@ -157,7 +164,20 @@ impl Drop for IconLoader {
     }
 }
 
-fn worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, mut pak: Option<IconPak>) {
+fn worker(queue: Arc<Queue>, tx: Sender<WorkerMsg>, ctx: egui::Context, game_dir: Option<PathBuf>) {
+    let mut pak = if let Some(dir) = game_dir.as_deref() {
+        let res = IconPak::open(dir);
+        let msg = match &res {
+            Ok(p) => crate::trf!("иконки из игры: {}", "icons from the game: {}", p.len()),
+            Err(e) => crate::trf!("иконки из игры недоступны ({e})", "icons from the game unavailable ({e})"),
+        };
+        let _ = tx.send(WorkerMsg::Source(msg));
+        ctx.request_repaint();
+        res.ok()
+    } else {
+        None
+    };
+
     loop {
         let job = {
             let mut guard = queue.jobs.lock().unwrap_or_else(|p| p.into_inner());
@@ -192,7 +212,7 @@ fn worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, mut pak: Opti
                 .and_then(|bytes| decode(&bytes))
         });
 
-        if tx.send(Done { key: job.key, image }).is_err() {
+        if tx.send(WorkerMsg::Done(Done { key: job.key, image })).is_err() {
             return; // UI side is gone
         }
         ctx.request_repaint();

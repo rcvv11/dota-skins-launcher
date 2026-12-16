@@ -15,27 +15,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::kv3::Kv3;
-use crate::preview_fx::{Mat4, ModelRig};
+use crate::math::{Mat4, IDENTITY, S2_TO_GLTF_ROT};
+use crate::preview_fx::ModelRig;
 use crate::s2res::{self, PakIndex, ResourceBlocks};
 
 /// Source 2 inches -> glTF meters.
 const S2_SCALE: f32 = 0.0254;
-
-const IDENTITY: Mat4 = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-];
-
-/// Source 2 world basis (+X forward, +Y left, +Z up) -> glTF basis (+X right, +Y up, +Z forward):
-/// `v_gltf = (v_s2.y, v_s2.z, v_s2.x)`.
-const S2_TO_GLTF_ROT: Mat4 = [
-    0.0, 0.0, 1.0, 0.0,
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-];
 
 /// Inverse (transpose) of `S2_TO_GLTF_ROT`: `v_s2 = (v_gltf.z, v_gltf.x, v_gltf.y)`.
 const GLTF_TO_S2_ROT: Mat4 = [

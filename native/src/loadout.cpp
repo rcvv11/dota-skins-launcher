@@ -29,12 +29,12 @@ static EconItemSetViewFn g_OrigSetItemView = nullptr;
 static HeroLoadoutDataFn g_HeroLoadoutData = nullptr;
 static ItemViewCtorFn g_ItemViewCtor = nullptr;
 static ItemViewInitFn g_ItemViewInit = nullptr;
-static volatile LONG g_equippedSetGen = 0;
+static std::atomic<LONG> g_equippedSetGen{0};
 static LONG g_equippedSetClearedGen = -1;
 static int g_equippedSetClearedPhase = -1;
 static SRWLOCK g_itemViewsLock = SRWLOCK_INIT;
 static std::unordered_map<const void*, uint8_t> g_itemViewStyles;
-void InvalidateEquippedSetCache() { InterlockedIncrement(&g_equippedSetGen); }
+void InvalidateEquippedSetCache() { g_equippedSetGen.fetch_add(1, std::memory_order_acq_rel); }
 static uint8_t* g_inventoryManager = nullptr;
 static const int kInventoryOffset = 0x120;
 struct PersonaSlot {
@@ -405,8 +405,8 @@ static bool ReconcileQuick(const std::vector<WearItem>& loadout, const PersonaTa
         ClearQuickParticles(acknowledged && !timedOut);
     }
     if (outAcknowledged) *outAcknowledged = acknowledged;
-    if (acknowledged) InterlockedExchange(&g_refreshPending, 0);
-    else if (changed) InterlockedExchange(&g_refreshPending, 1);
+    if (acknowledged) g_refreshPending.store(0, std::memory_order_release);
+    else if (changed) g_refreshPending.store(1, std::memory_order_release);
     return changed;
 }
 
@@ -735,7 +735,7 @@ void PersonaPicked(const char* payload) {
         }
         if (removed) { InvalidateEquippedSetCache(); ClearQuickParticles(); MaybeSendQuick(g_inMenu ? kDash : kHud); }
         UpdatePersonaShown();
-        InterlockedIncrement(&g_personaVersion);
+        g_personaVersion.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
@@ -1281,7 +1281,7 @@ void QuickUnequipSlot(int hero, int slot, int prevDef, ULONGLONG at) {
             g_quickPicks[{hero, slot}] = std::move(pick);
             RebuildQuickAssets();
         }
-        InterlockedIncrement(&g_quickVersion);
+        g_quickVersion.fetch_add(1, std::memory_order_acq_rel);
     }
     InvalidateEquippedSetCache();
     ClearQuickParticles();

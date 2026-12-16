@@ -26,7 +26,7 @@ void SetHeroUnit(const std::string& unit) {
 }
 SkeletonSetModelFn g_SkeletonSetModel = nullptr;
 WorldScan* g_tickScan = nullptr;
-volatile LONG g_itemHostsReady = 0;
+std::atomic<LONG> g_itemHostsReady{0};
 int g_attrManagerOffset = -1;
 int g_attrItemOffset = -1;
 int g_viewDefOffset = -1;

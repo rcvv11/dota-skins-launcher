@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke};
 
-use crate::apply::{self, Install};
+use crate::apply;
 use crate::catalog::{self, Catalog, Skin};
 use crate::config::{self, Config, Profile};
 use crate::icons::IconLoader;
@@ -1005,55 +1005,13 @@ impl LauncherApp {
     }
 
     fn build_plan(&self, restart: bool) -> job::Plan {
-        let ids = self.selected_ids();
-        let profile = &self.profiles[self.active_index()];
-        let persona_extra = catalog::persona_slot_skins(&self.catalog, &profile.persona_items);
-        let mut all: Vec<&Skin> = self.catalog.skins.iter().filter(|s| ids.contains(&s.id)).collect();
-        all.extend(persona_extra.iter());
-        // as the heroes look (a hero whose persona the preset has: its persona's items); its
-        // classic items' swaps stay for the menu's classic look
-        let chosen = catalog::worn(all.clone());
-        let menu_only = catalog::menu_only(&all, &chosen);
-        // the items the account wears: their files take the preset's too
-        let owned = crate::vpk::game_dir_from_exe(&self.config.dota_path).map(|d| crate::owned::equipped(&d)).unwrap_or_default();
-        let (overrides, schema_picks, unsupported) =
-            crate::extract::plan(&all, &self.catalog, &self.config.override_targets, &owned);
-        let emblem = crate::emblem::from_preset(&chosen);
-        let mut general = crate::visuals::general_items(&chosen);
-        let mut hero_items = crate::visuals::hero_items(&chosen);
-        crate::visuals::with_siblings(&mut hero_items, &self.catalog, &owned);
-        crate::visuals::with_styles(&mut general, &mut hero_items, &self.profiles[self.active_index()].styles);
-        job::Plan {
-            apply_tick: 0,
-            install: Install::new(
-                &chosen,
-                &self.assets,
-                config::resolve_mod_dir(&self.config),
-                self.config.pack_vpk,
-            ),
-            overrides,
-            schema_picks,
-            unsupported,
-            general,
-            hero_items,
-
-            emblem,
-            dota_exe: self.config.dota_path.clone(),
-            launch_args: self.config.launch_args.clone(),
+        job::Plan::build(
+            &self.config,
+            &self.catalog,
+            &self.assets,
+            &self.profiles[self.active_index()],
             restart,
-            memory_swap: self.config.memory_swap,
-            owned,
-            gems: crate::gems::chosen(&self.catalog, &self.profiles[self.active_index()].gems),
-            kinetic_gems: crate::gems::chosen_kinetics(&chosen, &self.profiles[self.active_index()].kinetic_gems),
-            kinetic_item_gems: crate::gems::chosen_kinetic_items(&chosen, &self.profiles[self.active_index()].kinetic_gems),
-            ethereal_gems: crate::gems::chosen_ethereals(&chosen, &self.profiles[self.active_index()].ethereal_gems),
-            menu_only,
-            ability_effects: crate::ability_fx::chosen(
-                &self.catalog,
-                &self.profiles[self.active_index()].ability_effects,
-                &self.profiles[self.active_index()].styles,
-            ),
-        }
+        )
     }
 
     fn start_job(&mut self, ctx: &egui::Context, restart: bool) {
