@@ -140,8 +140,8 @@ fn children(text: &[u8], (open, close): (usize, usize)) -> Vec<(String, usize, u
     let mut out = Vec::new();
     let mut pos = open + 1;
     while pos < close {
-        let Some(child_open) = find_from(text, b"{", pos).filter(|&o| o < close) else { break };
-        let Some(child_close) = block_end(text, child_open) else { break };
+        let Some(child_open) = crate::vdf::next_open_brace(text, pos, close) else { break };
+        let Some(child_close) = block_end(text, child_open).filter(|&c| c < close) else { break };
         if let Some(key) = key_before(text, child_open) {
             out.push((key, child_open, child_close));
         }
@@ -228,7 +228,7 @@ impl Table {
     pub fn colors(&self) -> Vec<(String, String, String)> {
         let text: &[u8] = &self.text;
         let Some(at) = find_from(text, b"\n\t\"colors\"", 0) else { return Vec::new() };
-        let Some(open) = find_from(text, b"{", at) else { return Vec::new() };
+        let Some(open) = crate::vdf::next_open_brace(text, at, text.len()) else { return Vec::new() };
         let Some(close) = block_end(text, open) else { return Vec::new() };
         children(text, (open, close))
             .into_iter()
@@ -481,8 +481,8 @@ impl Table {
         // Blank out the nested blocks, then look for the key at the top level.
         let mut top = text[v_open + 1..v_close].to_vec();
         for (_, open, close) in children(text, (v_open, v_close)) {
-            for b in &mut top[open - v_open - 1..=close - v_open - 1] {
-                *b = b' ';
+            if let Some(slice) = top.get_mut(open - v_open - 1..=close - v_open - 1) {
+                slice.fill(b' ');
             }
         }
         // the chosen style's material group: a style-bound model_skin modifier (what the
@@ -1550,4 +1550,38 @@ fn variant_overrides(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_skin_ignores_braces_in_strings_and_comments() {
+        let raw = br#""items_game"
+{
+	"items"
+	{
+		"1234"
+		{
+			"name"		"Test Item"
+			"visuals"
+			{
+				"note"		"contains { open brace"
+				// { commented brace
+				"skin"		"2"
+				"asset_modifier0"
+				{
+					"type"		"particle"
+					"skin"		"9"
+				}
+			}
+		}
+	}
+}
+"#;
+        let table = Table::new(std::sync::Arc::from(raw.as_slice()));
+        let item = ItemRef { name: "Test Item".into(), index: Some(1234), style: 0 };
+        assert_eq!(table.visual_skin(&item), Some(2));
+    }
 }

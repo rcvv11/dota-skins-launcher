@@ -140,11 +140,8 @@ pub fn with_placeholders(text: &[u8], slots: &std::collections::HashSet<(String,
     {
         let mut pos = items_open + 1;
         while pos < items_close {
-            let Some(open) = find_from(text, b"{", pos) else { break };
-            if open >= items_close {
-                break;
-            }
-            let Some(close) = block_end(text, open) else { break };
+            let Some(open) = crate::vdf::next_open_brace(text, pos, items_close) else { break };
+            let Some(close) = block_end(text, open).filter(|&c| c < items_close) else { break };
             pos = close + 1;
             let block = &text[open..=close];
             if !has_scalar(block, b"prefab", b"default_item") {
@@ -236,7 +233,7 @@ fn table_heroes(text: &[u8]) -> Vec<(String, Vec<String>)> {
     let mut from = 0;
     while let Some(at) = find_from(text, b"\"used_by_heroes\"", from) {
         from = at + 1;
-        let Some(open) = find_from(text, b"{", at) else { break };
+        let Some(open) = crate::vdf::next_open_brace(text, at, text.len()) else { break };
         let Some(close) = block_end(text, open) else { break };
         let body = &text[open + 1..close];
         let mut pos = 0;
@@ -263,11 +260,8 @@ pub(crate) fn find_default_item(text: &[u8], npc: &str, slot: &str) -> Option<(u
     let items_close = block_end(text, items_open)?;
     let mut pos = items_open + 1;
     while pos < items_close {
-        let Some(open) = find_from(text, b"{", pos) else { break };
-        if open >= items_close {
-            break;
-        }
-        let Some(close) = block_end(text, open) else { break };
+        let Some(open) = crate::vdf::next_open_brace(text, pos, items_close) else { break };
+        let Some(close) = block_end(text, open).filter(|&c| c < items_close) else { break };
         let block = &text[open..=close];
         pos = close + 1;
         if !has_scalar(block, b"prefab", b"default_item") {
@@ -322,7 +316,7 @@ pub fn default_item_slot(text: &[u8], def: u32) -> Option<(String, String)> {
 /// The `{` that opens the table's `"items"` section.
 pub(crate) fn items_section(text: &[u8]) -> Option<usize> {
     let at = find_from(text, b"\"items\"", 0)?;
-    find_from(text, b"{", at)
+    crate::vdf::next_open_brace(text, at, text.len())
 }
 
 /// Whether the block has `"key"` followed by exactly `value`.
@@ -350,7 +344,7 @@ pub(crate) fn slot_of(block: &[u8]) -> Option<String> {
 /// The first hero a block is for.
 pub(crate) fn hero_of(block: &[u8]) -> Option<String> {
     let at = find_from(block, b"\"used_by_heroes\"", 0)?;
-    let open = find_from(block, b"{", at)?;
+    let open = crate::vdf::next_open_brace(block, at, block.len())?;
     let close = block_end(block, open)?;
     let body = &block[open + 1..close];
     let q = find_from(body, b"\"", 0)?;
@@ -400,11 +394,8 @@ pub fn skip_combine(text: &[u8], targets: &[(String, String)]) -> Vec<u8> {
     {
         let mut pos = items_open + 1;
         while pos < items_close {
-            let Some(open) = find_from(text, b"{", pos) else { break };
-            if open >= items_close {
-                break;
-            }
-            let Some(close) = block_end(text, open) else { break };
+            let Some(open) = crate::vdf::next_open_brace(text, pos, items_close) else { break };
+            let Some(close) = block_end(text, open).filter(|&c| c < items_close) else { break };
             pos = close + 1;
             let block = &text[open..=close];
             let slot = slot_of(block).unwrap_or_else(|| "weapon".into());
@@ -453,7 +444,7 @@ fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, usize
             l
         };
         let next = match find_from(block, b"\"visuals\"", 0)
-            .and_then(|at| find_from(block, b"{", at))
+            .and_then(|at| crate::vdf::next_open_brace(block, at, block.len()))
         {
             // right after the visuals' opening brace
             Some(v) => {

@@ -60,7 +60,7 @@ pub fn apply(
         }
         std::fs::create_dir_all(&p.folder).map_err(|e| format!("{}: {e}", p.folder.display()))?;
         crate::vpk::write_vpk(&pak, &files)?;
-        let _ = std::fs::write(&stamp_path, &stamp);
+        let _ = crate::config::atomic_write(&stamp_path, stamp.as_bytes());
     }
 
     let gameinfo = read_latin1(&p.gameinfo)?;
@@ -89,7 +89,7 @@ fn loaded_path() -> std::path::PathBuf {
 /// it is going to read.
 pub fn remember_loaded(dota_exe: &str) {
     let stamp = paths(dota_exe).ok().and_then(|p| std::fs::read_to_string(p.folder.join("stamp.txt")).ok());
-    let _ = std::fs::write(loaded_path(), stamp.unwrap_or_default());
+    let _ = crate::config::atomic_write(&loaded_path(), stamp.unwrap_or_default().as_bytes());
 }
 
 /// Whether the running Dota read the current table (its stand-ins) at its start.
@@ -180,15 +180,13 @@ fn to_latin1(text: &str) -> Vec<u8> {
 }
 
 fn write_latin1(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("launcher-tmp");
-    std::fs::write(&tmp, to_latin1(text))
-        .and_then(|_| std::fs::rename(&tmp, path))
+    crate::config::atomic_write(path, &to_latin1(text))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Position of the `}` closing the first `{` at or after `from`, ignoring quoted strings and `//` comments.
 fn block_end(text: &str, from: usize) -> Option<(usize, usize)> {
-    let open = from + text[from..].find('{')?;
+    let open = crate::vdf::next_open_brace(text.as_bytes(), from, text.len())?;
     let close = crate::schema::block_end(text.as_bytes(), open)?;
     Some((open, close))
 }
@@ -253,21 +251,32 @@ fn strip_branch(branch: &str) -> String {
     format!("{}{eol}\t{rest}", branch[..start].trim_end_matches(['\r', '\n', ' ', '\t']))
 }
 
-/// The signature list without our lines (they come after the DIGEST line).
+/// The signature list without our lines (they come after the DIGEST line,
+/// or anywhere in the file if no DIGEST line is present).
 fn strip_signatures(text: &str) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = text.lines().collect();
-    let Some(digest) = lines.iter().position(|l| l.starts_with("DIGEST:")) else { return text.to_string() };
+    let digest = lines.iter().position(|l| l.starts_with("DIGEST:"));
     let mut kept: Vec<&str> = lines
         .iter()
         .enumerate()
-        .filter(|(i, l)| *i <= digest || !l.starts_with(SIG_PREFIX))
+        .filter(|(i, l)| {
+            if let Some(d) = digest {
+                *i <= d || !l.starts_with(SIG_PREFIX)
+            } else {
+                !l.starts_with(SIG_PREFIX)
+            }
+        })
         .map(|(_, l)| *l)
         .collect();
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
     }
-    kept.join(eol) + eol
+    if kept.is_empty() {
+        String::new()
+    } else {
+        kept.join(eol) + eol
+    }
 }
 
 /// `...\gameinfo_branchspecific.gi~SHA1:<hex>;CRC:<hex>` (CRC little-endian).
@@ -346,5 +355,17 @@ mod tests {
         let mounted_crlf = insert_block(&branch_crlf, &patched_block).unwrap();
         assert!(mounted_crlf.contains("\r\n"));
         assert_eq!(strip_branch(&mounted_crlf), branch_crlf);
+    }
+
+    #[test]
+    fn strip_signatures_works_with_and_without_digest() {
+        let sig = format!("{SIG_PREFIX}SHA1:AABB;CRC:CCDD");
+        let with_digest = format!("header\r\nDIGEST:1234\r\n{sig}\r\n");
+        assert_eq!(strip_signatures(&with_digest), "header\r\nDIGEST:1234\r\n");
+
+        // Without DIGEST:, our signature line must still be stripped and trailing newline normalized.
+        let without_digest = format!("other_entry\r\n{sig}");
+        assert_eq!(strip_signatures(&without_digest), "other_entry\r\n");
+        assert_eq!(strip_signatures(&sig), "");
     }
 }

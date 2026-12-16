@@ -161,6 +161,45 @@ pub fn parse_loc_tokens<'a>(
     }
 }
 
+/// Index of the next `{` in `text[from..end]`, ignoring braces inside quoted strings
+/// (handling `\"` escapes) and `//` line comments.
+pub fn next_open_brace(text: &[u8], from: usize, end: usize) -> Option<usize> {
+    let limit = end.min(text.len());
+    let mut i = from;
+    let mut in_quote = false;
+    while i < limit {
+        let c = text[i];
+        if in_quote {
+            if c == b'\\' && i + 1 < limit {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_quote = true;
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < limit && text[i + 1] == b'/' {
+            i += 2;
+            while i < limit && text[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'{' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Index of the `}` that closes the `{` at `open`, ignoring braces inside
 /// quoted strings and `//` line comments.
 pub fn block_end(text: &[u8], open: usize) -> Option<usize> {
@@ -230,6 +269,9 @@ mod tests {
     fn block_end_ignores_quoted_and_commented_braces() {
         let s = b"{ \"a\" \"}\" // }\n \"b\" \"\\\"}\" } tail";
         assert_eq!(block_end(s, 0), Some(s.len() - 6));
+        let q = b"\"k\" \"has { brace\" // { comment\n\"real\" { }";
+        let open = next_open_brace(q, 0, q.len()).unwrap();
+        assert_eq!(&q[open..], b"{ }");
     }
 
     #[test]

@@ -362,7 +362,7 @@ fn find_top_section<'a>(table: &'a [u8], section: &str) -> Option<&'a [u8]> {
         if !line_ok {
             continue;
         }
-        let open = crate::schema::find_from(table, b"{", pos)?;
+        let open = crate::vdf::next_open_brace(table, pos, table.len())?;
         let close = crate::schema::block_end(table, open)?;
         return Some(&table[open + 1..close]);
     }

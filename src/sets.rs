@@ -92,7 +92,7 @@ const SET_TYPES: &[&str] = &["комплект", "набор", "set", "bundle"];
 
 /// Every default item of the table (`"prefab" "default_item"`): its hero, slot and names.
 fn default_items(table: &[u8], tokens: &HashMap<String, Vec<String>>) -> Vec<(String, String, Vec<String>)> {
-    use crate::schema::{block_end, find_from, has_scalar, hero_of, items_section, scalar, slot_of};
+    use crate::schema::{block_end, has_scalar, hero_of, items_section, scalar, slot_of};
     let mut out = Vec::new();
     let (Some(open_items), Some(close_items)) = (items_section(table), items_section(table).and_then(|o| block_end(table, o)))
     else {
@@ -100,11 +100,8 @@ fn default_items(table: &[u8], tokens: &HashMap<String, Vec<String>>) -> Vec<(St
     };
     let mut pos = open_items + 1;
     while pos < close_items {
-        let Some(open) = find_from(table, b"{", pos) else { break };
-        if open >= close_items {
-            break;
-        }
-        let Some(close) = block_end(table, open) else { break };
+        let Some(open) = crate::vdf::next_open_brace(table, pos, close_items) else { break };
+        let Some(close) = block_end(table, open).filter(|&c| c < close_items) else { break };
         pos = close + 1;
         let block = &table[open..=close];
         if !has_scalar(block, b"prefab", b"default_item") {
