@@ -142,6 +142,8 @@ extern "system" {
     fn GetCursorPos(pt: *mut POINT) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
+    fn IsWindow(hwnd: HWND) -> i32;
+    fn ChangeWindowMessageFilterEx(hwnd: HWND, msg: u32, action: u32, info: *mut c_void) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -153,6 +155,7 @@ extern "system" {
 struct TrayState {
     ctx: egui::Context,
     taskbar_created: u32,
+    activate_msg: u32,
     hicon: isize,
     own_icon: bool,
 }
@@ -283,6 +286,9 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
             std::ptr::null(),
         ) as usize;
         DestroyMenu(menu);
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
         PostMessageW(hwnd, 0, 0, 0);
 
         match cmd {
@@ -304,21 +310,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
         unsafe { PostQuitMessage(0) };
         return 0;
     }
-    if let Some(state) = TRAY_STATE.lock().ok().and_then(|g| g.clone()) {
+    if msg == WM_TRAY_QUIT {
+        let mut nid = fill_nid(hwnd, 0);
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    let state = TRAY_STATE.lock().ok().and_then(|g| g.clone());
+    if let Some(state) = state {
         if msg == WM_TRAY_ICON {
             let ev = (lparam as u32) & 0xFFFF;
             match ev {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(&state),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd, &state),
                 _ => {}
-            }
-            return 0;
-        }
-        if msg == WM_TRAY_QUIT {
-            let mut nid = fill_nid(hwnd, 0);
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &mut nid);
-                DestroyWindow(hwnd);
             }
             return 0;
         }
@@ -333,6 +340,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
         if state.taskbar_created != 0 && msg == state.taskbar_created {
             let mut nid = fill_nid(hwnd, state.hicon);
             unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) };
+            return 0;
+        }
+        if state.activate_msg != 0 && msg == state.activate_msg {
+            show_main_window(&state);
             return 0;
         }
     }
@@ -360,6 +371,7 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
         RegisterClassExW(&wc);
 
         let taskbar_msg = RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr());
+        let activate_msg = RegisterWindowMessageW(win::wide(win::ACTIVATE_MESSAGE).as_ptr());
         let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
         let (hicon, own_icon) = if loaded != 0 {
             (loaded, true)
@@ -371,6 +383,7 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
             if let Some(prev) = guard.replace(TrayState {
                 ctx,
                 taskbar_created: taskbar_msg,
+                activate_msg,
                 hicon,
                 own_icon,
             }) {
@@ -383,7 +396,7 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
-            win::wide("DotaSkinsTray").as_ptr(),
+            win::wide(win::TRAY_WINDOW_TITLE).as_ptr(),
             0,
             0,
             0,
@@ -404,6 +417,10 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
             }
             return;
         }
+        if activate_msg != 0 {
+            const MSGFLT_ALLOW: u32 = 1;
+            ChangeWindowMessageFilterEx(hwnd, activate_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
         out_hwnd.store(hwnd, Ordering::SeqCst);
         if shutdown_req.load(Ordering::SeqCst) {
             out_hwnd.store(0, Ordering::SeqCst);
@@ -420,5 +437,16 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
             DispatchMessageW(&msg);
         }
         out_hwnd.store(0, Ordering::SeqCst);
+        let mut del = fill_nid(hwnd, 0);
+        Shell_NotifyIconW(NIM_DELETE, &mut del);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        let taken = TRAY_STATE.lock().ok().and_then(|mut g| g.take());
+        if let Some(state) = taken {
+            if state.own_icon && state.hicon != 0 {
+                DestroyIcon(state.hicon);
+            }
+        }
     }
 }

@@ -78,6 +78,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Focus an existing instance before popping a UAC prompt.
+    if win::activate_existing_instance(WINDOW_TITLE) {
+        return Ok(());
+    }
+
     // changer.dll is injected into dota2.exe: the launcher runs as administrator from the start
     // (a debug build runs with the rights it was started with: for working on the UI)
     if !cfg!(debug_assertions) && !win::is_elevated() {

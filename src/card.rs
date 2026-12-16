@@ -805,6 +805,6 @@ pub fn remove_legacy_companion() {
         let _ = win::write_hkcu_string(RUN_KEY, "DotaSkinsCompanion", None);
     }
     if let Some(hwnd) = win::find_window("Dota Skins — пресеты") {
-        win::terminate_window_process(hwnd);
+        win::post_close_window(hwnd);
     }
 }

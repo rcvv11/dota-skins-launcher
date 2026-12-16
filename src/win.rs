@@ -44,7 +44,6 @@ extern "system" {
     fn Module32NextW(snap: isize, entry: *mut MODULEENTRY32W) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    fn TerminateProcess(h: isize, code: u32) -> i32;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     fn GetUserDefaultUILanguage() -> u16;
     fn GetTickCount64() -> u64;
@@ -66,6 +65,7 @@ extern "system" {
 extern "system" {
     fn GetCurrentProcess() -> isize;
     fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+    fn OpenMutexW(desired_access: u32, inherit: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
     fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> isize;
     fn FindNextChangeNotification(handle: isize) -> i32;
@@ -73,6 +73,7 @@ extern "system" {
     fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
     fn GlobalLock(hmem: isize) -> *const c_void;
     fn GlobalUnlock(hmem: isize) -> i32;
+    fn GlobalSize(hmem: isize) -> usize;
 }
 
 #[link(name = "shell32")]
@@ -97,13 +98,45 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// Quotes a single Windows command-line argument according to `CommandLineToArgvW` rules.
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Starts this exe again with the UAC prompt ("runas"). False when the user
 /// declined or it could not start.
 pub fn relaunch_elevated() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let args: Vec<String> = std::env::args()
         .skip(1)
-        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a })
+        .map(|a| quote_win_arg(&a))
         .collect();
     let (op, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&args.join(" ")));
     let dir = exe.parent().map(|d| wide(&d.to_string_lossy())).unwrap_or_else(|| wide(""));
@@ -134,23 +167,30 @@ pub fn open_folder(dir: &std::path::Path) {
     }
 }
 
+fn utf16_until_nul(units: &[u16]) -> String {
+    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..len])
+}
+
 /// Reads UTF-16 text from the Windows clipboard, if available.
 pub fn clipboard_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
+    const MAX_UNITS: usize = 4 * 1024 * 1024;
     unsafe {
         if OpenClipboard(0) == 0 {
             return None;
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         let text = if handle != 0 {
+            let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(MAX_UNITS);
             let ptr = GlobalLock(handle) as *const u16;
             if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < 4 * 1024 * 1024 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                let out = String::from_utf16_lossy(slice);
+                let out = if max_units == 0 {
+                    String::new()
+                } else {
+                    let slice = std::slice::from_raw_parts(ptr, max_units);
+                    utf16_until_nul(slice)
+                };
                 GlobalUnlock(handle);
                 Some(out)
             } else {
@@ -164,20 +204,15 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
-/// Ends the process that owns `hwnd` (never this process).
-pub fn terminate_window_process(hwnd: HWND) {
-    const PROCESS_TERMINATE: u32 = 0x0001;
+/// Politely asks `hwnd` to close via `WM_CLOSE` (never targets this process).
+pub fn post_close_window(hwnd: HWND) {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if pid == 0 || pid == std::process::id() {
         return;
     }
     unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h != 0 {
-            TerminateProcess(h, 0);
-            CloseHandle(h);
-        }
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
 }
 
@@ -190,6 +225,8 @@ extern "system" {
     fn IsWindowVisible(hwnd: HWND) -> i32;
     fn GetWindowTextW(hwnd: HWND, text: *mut u16, count: i32) -> i32;
     fn PostMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
@@ -201,24 +238,27 @@ extern "system" {
 /// Takes the launcher's named mutex for the life of the process. False when another
 static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Acquires a per-user mutex so only one launcher runs. Returns false if another
-/// launcher holds it: that one's window (`title`) is brought to the front instead.
-/// (Two launchers both put on every in-game pick and wrote the swap table twice.)
-pub fn single_instance(title: &str) -> bool {
-    const ERROR_ALREADY_EXISTS: u32 = 183;
+const INSTANCE_MUTEX_NAME: &str = "Local\\DotaSkinsLauncher";
+pub const TRAY_WINDOW_TITLE: &str = "DotaSkinsTray";
+pub const ACTIVATE_MESSAGE: &str = "DotaSkinsLauncherActivate";
+
+fn focus_window_by_title(title: &str) {
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
-    let name = wide("Local\\DotaSkinsLauncher");
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle == 0 {
-        // no answer (rights): better two launchers than none
-        return true;
+    // Notify the running (possibly elevated) instance via its tray window using a
+    // UIPI-whitelisted registered message, so Medium IL launches can restore High IL windows
+    // even when hidden in the system tray.
+    if let Some(tray_hwnd) = find_window(TRAY_WINDOW_TITLE) {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(tray_hwnd, &mut pid) };
+        if pid != 0 {
+            unsafe { AllowSetForegroundWindow(pid) };
+        }
+        let msg = unsafe { RegisterWindowMessageW(wide(ACTIVATE_MESSAGE).as_ptr()) };
+        if msg != 0 && unsafe { PostMessageW(tray_hwnd, msg, 0, 0) } != 0 {
+            return;
+        }
     }
-    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-        INSTANCE_MUTEX.store(handle, std::sync::atomic::Ordering::SeqCst);
-        return true;
-    }
-    unsafe { CloseHandle(handle); }
     if let Some(hwnd) = find_window(title) {
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
@@ -226,6 +266,49 @@ pub fn single_instance(title: &str) -> bool {
             SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// Checks whether another launcher instance already holds the named mutex
+/// (including an elevated instance, which yields `ERROR_ACCESS_DENIED`), without
+/// acquiring the mutex. If found, brings its window to the front and returns `true`.
+pub fn activate_existing_instance(title: &str) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    let name = wide(INSTANCE_MUTEX_NAME);
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle != 0 {
+        unsafe { CloseHandle(handle) };
+        focus_window_by_title(title);
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+        focus_window_by_title(title);
+        return true;
+    }
+    false
+}
+
+/// Acquires a per-user mutex so only one launcher runs. Returns false if another
+/// launcher holds it: that one's window (`title`) is brought to the front instead.
+/// (Two launchers both put on every in-game pick and wrote the swap table twice.)
+pub fn single_instance(title: &str) -> bool {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name = wide(INSTANCE_MUTEX_NAME);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle == 0 {
+        if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            focus_window_by_title(title);
+            return false;
+        }
+        return true;
+    }
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        INSTANCE_MUTEX.store(handle, std::sync::atomic::Ordering::SeqCst);
+        return true;
+    }
+    unsafe { CloseHandle(handle); }
+    focus_window_by_title(title);
     false
 }
 
@@ -548,10 +631,29 @@ pub fn is_module_loaded(pid: u32, module_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::MODULEENTRY32W;
+    use super::{quote_win_arg, utf16_until_nul, MODULEENTRY32W};
 
     #[test]
     fn module_entry_layout_matches_win64() {
         assert_eq!(std::mem::size_of::<MODULEENTRY32W>(), 1080);
+    }
+
+    #[test]
+    fn utf16_until_nul_stops_at_nul_or_end() {
+        assert_eq!(utf16_until_nul(&[]), "");
+        assert_eq!(utf16_until_nul(&[b'A' as u16, b'B' as u16, 0, b'C' as u16]), "AB");
+        // Missing NUL terminator must stop cleanly at the slice bound.
+        assert_eq!(utf16_until_nul(&[b'X' as u16, b'Y' as u16]), "XY");
+    }
+
+    #[test]
+    fn quote_win_arg_follows_command_line_to_argv_rules() {
+        assert_eq!(quote_win_arg(""), "\"\"");
+        assert_eq!(quote_win_arg("--preview"), "--preview");
+        assert_eq!(quote_win_arg("foo bar"), "\"foo bar\"");
+        assert_eq!(quote_win_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        assert_eq!(quote_win_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_win_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_win_arg("tab\there"), "\"tab\there\"");
     }
 }
