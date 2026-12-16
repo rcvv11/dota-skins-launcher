@@ -98,8 +98,7 @@ impl LauncherApp {
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
 
-        let idx = self.active_index();
-        let profile = &self.profiles[idx];
+        let profile = self.active_profile();
         let selected_set: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
         let is_hero_ctx = !hero_name.is_empty() && hero_name != NO_HERO;
 

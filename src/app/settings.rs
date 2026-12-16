@@ -126,7 +126,7 @@ impl LauncherApp {
             crate::trf!(
                 "Импортировано пресетов: {added} ({})",
                 "Imported presets: {added} ({})",
-                self.profiles[self.active_index()].name
+                self.active_profile().name
             ),
         );
     }
@@ -172,7 +172,7 @@ impl LauncherApp {
             let start = all.len().saturating_sub(lines);
             all[start..].join("\n")
         };
-        let profile = &self.profiles[self.active_index()];
+        let profile = self.active_profile();
         format!(
             "Dota Skins Launcher v{}\n\
              Mode: {}\n\
@@ -207,11 +207,11 @@ impl LauncherApp {
         let mut remount = false;
         let mut browse_dota = false;
         let mut browse_mod_dir = false;
-        self.refresh_fs_probes();
+        self.refresh_fs_probes(ctx);
         let dota_valid = self.fs_probe.dota_valid;
         let dll_found = self.fs_probe.dll_found;
         let catalog_len = self.catalog.skins.len();
-        let active_items = self.profiles[self.active_index()].skins.len();
+        let active_items = self.active_profile().skins.len();
 
         egui::CentralPanel::default().frame(page_frame()).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("settings_page").auto_shrink([false, false]).show(ui, |ui| {

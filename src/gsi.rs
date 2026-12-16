@@ -22,6 +22,8 @@ const STALE: Duration = Duration::from_secs(30);
 
 static OWN_SERVER: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
+static REMOTE_CACHE: Mutex<Option<(Instant, GameState)>> = Mutex::new(None);
+static REMOTE_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GameState {
@@ -105,9 +107,8 @@ pub fn start_server() {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) else {
         return; // another instance owns it
     };
-    OWN_SERVER.store(true, Ordering::SeqCst);
     let active = Arc::new(AtomicUsize::new(0));
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("gsi-server".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -127,8 +128,10 @@ pub fn start_server() {
                     active.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-        })
-        .ok();
+        });
+    if spawned.is_ok() {
+        let _ = OWN_SERVER.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
+    }
 }
 
 fn handle(mut stream: TcpStream) -> std::io::Result<()> {
@@ -210,6 +213,7 @@ fn read_http(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
 }
 
 /// Current game state, from our own server or from the instance that owns it.
+/// May perform a local TCP request (up to ~1.3 s) when another instance owns the port.
 pub fn query() -> GameState {
     let (age, payload) = if OWN_SERVER.load(Ordering::SeqCst) {
         match LAST.lock().ok().and_then(|g| g.clone()) {
@@ -223,6 +227,40 @@ pub fn query() -> GameState {
         (Some(age), Some(payload)) if age <= STALE => classify(&payload),
         _ => GameState::Unknown,
     }
+}
+
+/// Non-blocking variant for UI frames: reads in-process state directly when we own
+/// the server, or returns the latest cached remote state while refreshing on a
+/// background thread so the UI never stalls on TCP timeouts.
+pub fn query_nonblocking(ctx: &eframe::egui::Context) -> GameState {
+    if OWN_SERVER.load(Ordering::SeqCst) {
+        return query();
+    }
+    let cached = REMOTE_CACHE.lock().ok().and_then(|g| g.clone());
+    let needs_refresh = cached
+        .as_ref()
+        .map_or(true, |(at, _)| at.elapsed() >= Duration::from_secs(2));
+    if needs_refresh
+        && REMOTE_INFLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gsi-query".into())
+            .spawn(move || {
+                let state = query();
+                if let Ok(mut g) = REMOTE_CACHE.lock() {
+                    *g = Some((Instant::now(), state));
+                }
+                REMOTE_INFLIGHT.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            REMOTE_INFLIGHT.store(false, Ordering::Release);
+        }
+    }
+    cached.map_or(GameState::Unknown, |(_, s)| s)
 }
 
 fn ask_owner() -> Option<(Option<Duration>, Option<serde_json::Value>)> {

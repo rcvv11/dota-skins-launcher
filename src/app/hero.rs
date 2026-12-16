@@ -103,7 +103,6 @@ fn hero_title(hero: &str) -> &str {
 impl LauncherApp {
     pub(super) fn heroes_central(&mut self, ctx: &egui::Context, gl: Option<&Arc<eframe::glow::Context>>) {
         self.icons.begin_frame(ctx);
-        crate::ability_fx::load_in_background(self.config.dota_path.clone(),ctx.clone());
         if self.filters.hero.is_empty() {
             self.hero_picker(ctx);
         } else {
@@ -116,8 +115,8 @@ impl LauncherApp {
 
     fn hero_picker(&mut self, ctx: &egui::Context) {
         let selected = self.selected_ids();
-        let active_ab_fx = &self.profiles[self.active_index()].ability_effects;
-        let active_persona_items = &self.profiles[self.active_index()].persona_items;
+        let active_ab_fx = &self.active_profile().ability_effects;
+        let active_persona_items = &self.active_profile().persona_items;
         // hero -> (portrait, item count, equipped count); portraits come from single-hero items
         let mut heroes: std::collections::BTreeMap<String, (Option<String>, usize, usize)> =
             Default::default();
@@ -335,8 +334,7 @@ impl LauncherApp {
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
         let id_set: std::collections::HashSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
-        let idx = self.active_index();
-        let profile = &mut self.profiles[idx];
+        let profile = self.active_profile_mut();
         let before = profile.skins.len();
         profile.skins.retain(|id| !id_set.contains(id.as_str()));
         let removed = before.saturating_sub(profile.skins.len());
@@ -393,7 +391,7 @@ impl LauncherApp {
             .iter()
             .find(|s| s.slot == "persona_selector")
             .map(|s| s.name.clone());
-        let active_persona_items = self.profiles[self.active_index()].persona_items.clone();
+        let active_persona_items = self.active_profile().persona_items.clone();
         // `CanEquipFromSlotType` rules for visible Automaton/persona slots (e.g. Axe/Lich/Sven
         // allowing regular weapon/head/arms/taunt items on their persona).
         let persona_rules: std::collections::BTreeMap<String, Vec<crate::gamedata::SlotEquipRule>> =
@@ -491,10 +489,10 @@ impl LauncherApp {
         } else {
             Vec::new()
         };
-        let active_ability_fx = self.profiles[self.active_index()].ability_effects.clone();
-        let active_gems = self.profiles[self.active_index()].gems.clone();
-        let active_kinetics = self.profiles[self.active_index()].kinetic_gems.clone();
-        let active_ethereals = self.profiles[self.active_index()].ethereal_gems.clone();
+        let active_ability_fx = self.active_profile().ability_effects.clone();
+        let active_gems = self.active_profile().gems.clone();
+        let active_kinetics = self.active_profile().kinetic_gems.clone();
+        let active_ethereals = self.active_profile().ethereal_gems.clone();
         let cached_gd = crate::gamedata::cached();
         let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
         let gem_palette: &[crate::gems::GemColor] = cached_gd
@@ -607,7 +605,7 @@ impl LauncherApp {
         let mut ability_fx_events: Vec<(u32, Option<String>)> = Vec::new();
         let mut clear_all_ability_fx = false;
         let favorites = &self.config.favorites;
-        let active_styles = self.profiles[self.active_index()].styles.clone();
+        let active_styles = self.active_profile().styles.clone();
         let abilities = if hero==NO_HERO {Vec::new()} else {
             let worn:Vec<_>=skins.iter().copied()
                 .filter(|s|selected.contains(&s.id) || persona && s.slot=="persona_selector").collect();
@@ -1182,9 +1180,8 @@ impl LauncherApp {
             self.open_gems_dialog(id, tab);
         }
         if ev.clear_all_ability_fx {
-            let idx = self.active_index();
             let prefix = format!("{hero}|");
-            self.profiles[idx].ability_effects.retain(|k, _| !k.starts_with(&prefix));
+            self.active_profile_mut().ability_effects.retain(|k, _| !k.starts_with(&prefix));
             self.profiles_dirty = true;
             self.set_status(
                 StatusKind::Ok,
@@ -1196,7 +1193,6 @@ impl LauncherApp {
             );
         }
         for (slot, next) in ev.ability_fx_events {
-            let idx = self.active_index();
             let key = crate::ability_fx::key(hero, slot);
             match next {
                 Some(id) => {
@@ -1205,7 +1201,7 @@ impl LauncherApp {
                         .get(&id)
                         .map(|s| s.name.clone())
                         .unwrap_or_else(|| id.clone());
-                    self.profiles[idx].ability_effects.insert(key, id);
+                    self.active_profile_mut().ability_effects.insert(key, id);
                     self.set_status(
                         StatusKind::Ok,
                         crate::trf!(
@@ -1218,7 +1214,7 @@ impl LauncherApp {
                     );
                 }
                 None => {
-                    self.profiles[idx].ability_effects.remove(&key);
+                    self.active_profile_mut().ability_effects.remove(&key);
                     self.set_status(
                         StatusKind::Ok,
                         crate::trf!(

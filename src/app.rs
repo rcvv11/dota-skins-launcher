@@ -235,7 +235,6 @@ pub struct LauncherApp {
     filters: FilterState,
     status: (StatusKind, String),
     dota_running: Arc<AtomicBool>,
-    game_state: (Instant, gsi::GameState),
     job: Option<Receiver<job::Msg>>,
     modals: ModalState,
     profiles_dirty: bool,
@@ -432,7 +431,6 @@ impl LauncherApp {
             filters: FilterState::new(hero_filter),
             status,
             dota_running: dota::spawn_watcher(cc.egui_ctx.clone()),
-            game_state: (Instant::now() - Duration::from_secs(60), gsi::GameState::Unknown),
             job: None,
             modals: ModalState::default(),
             profiles_dirty: false,
@@ -693,22 +691,38 @@ impl LauncherApp {
         self.dota_running.load(Ordering::SeqCst)
     }
 
-    /// Cached GSI state, refreshed at most every 2 s.
-    fn game_state(&mut self) -> gsi::GameState {
-        if self.game_state.0.elapsed() > Duration::from_secs(2) {
-            self.game_state = (Instant::now(), gsi::query());
-        }
-        self.game_state.1.clone()
+    /// Non-blocking GSI state (in-process Mutex when we own the port, background-refreshed cache otherwise).
+    fn game_state(&self, ctx: &egui::Context) -> gsi::GameState {
+        gsi::query_nonblocking(ctx)
     }
 
     fn set_active(&mut self, i: usize) {
-        self.active = i;
-        self.config.active_profile = i;
+        self.ensure_profiles_non_empty();
+        let clamped = clamp_profile_index(i, self.profiles.len());
+        self.active = clamped;
+        self.config.active_profile = clamped;
         let _ = config::save_config(&self.config);
     }
 
-    fn refresh_fs_probes(&mut self) {
+    fn ensure_profiles_non_empty(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile {
+                name: crate::tr!("Основной", "Main").to_string(),
+                ..Default::default()
+            });
+            self.active = 0;
+            self.profiles_dirty = true;
+        } else if self.active >= self.profiles.len() {
+            self.active = self.profiles.len() - 1;
+        }
+    }
+
+    fn refresh_fs_probes(&mut self, ctx: &egui::Context) {
+        let had_dota = self.fs_probe.has_dota;
         self.fs_probe.refresh(&self.config.dota_path);
+        if !had_dota && self.fs_probe.has_dota {
+            crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
+        }
     }
 
     pub(crate) fn has_dota(&self) -> bool {
@@ -720,25 +734,47 @@ impl LauncherApp {
     }
 
     fn active_index(&self) -> usize {
-        self.active.min(self.profiles.len().saturating_sub(1))
+        clamp_profile_index(self.active, self.profiles.len())
+    }
+
+    pub(super) fn active_profile(&self) -> &Profile {
+        static FALLBACK: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+        self.profiles
+            .get(self.active_index())
+            .unwrap_or_else(|| FALLBACK.get_or_init(Profile::default))
+    }
+
+    pub(super) fn active_profile_mut(&mut self) -> &mut Profile {
+        self.ensure_profiles_non_empty();
+        let idx = self.active_index();
+        &mut self.profiles[idx]
+    }
+
+    fn active_profile_and_catalog_mut(&mut self) -> (&mut Profile, &Catalog) {
+        self.ensure_profiles_non_empty();
+        let idx = self.active_index();
+        (&mut self.profiles[idx], &self.catalog)
     }
 
     fn selected_ids(&self) -> BTreeSet<String> {
-        self.profiles[self.active_index()].skins.iter().cloned().collect()
+        self.active_profile().skins.iter().cloned().collect()
     }
 
     /// Puts a whole set on (replacing the items of the same slots), or takes it
     /// off when every piece is worn already.
     fn wear_set(&mut self, name: &str, members: &[String]) {
-        let idx = self.active_index();
-        let catalog = &self.catalog;
-        let profile = &mut self.profiles[idx];
-        if members.iter().all(|m| profile.skins.contains(m)) {
+        let (profile, catalog) = self.active_profile_and_catalog_mut();
+        let removed = if members.iter().all(|m| profile.skins.contains(m)) {
             profile.skins.retain(|id| !members.contains(id));
-            self.set_status(StatusKind::Ok, crate::trf!("Набор «{name}» снят", "Set “{name}” taken off"));
+            true
         } else {
             let items: Vec<&Skin> = catalog.skins.iter().filter(|s| members.contains(&s.id)).collect();
             crate::picks::wear(profile, catalog, &items);
+            false
+        };
+        if removed {
+            self.set_status(StatusKind::Ok, crate::trf!("Набор «{name}» снят", "Set “{name}” taken off"));
+        } else {
             self.set_status(StatusKind::Ok, crate::trf!("Надет набор «{name}»: предметов {}", "Set “{name}” put on: {} items", members.len()));
         }
         self.profiles_dirty = true;
@@ -746,26 +782,24 @@ impl LauncherApp {
 
     /// Adds or removes an item; adding replaces items of the same hero and slot.
     fn toggle_skin(&mut self, id: &str) {
-        let idx = self.active_index();
         self.profiles_dirty = true;
-        let list = &mut self.profiles[idx].skins;
-        if let Some(pos) = list.iter().position(|s| s == id) {
-            list.remove(pos);
+        let (profile, catalog) = self.active_profile_and_catalog_mut();
+        if let Some(pos) = profile.skins.iter().position(|s| s == id) {
+            profile.skins.remove(pos);
             return;
         }
 
         let mut replaced: Vec<String> = Vec::new();
-        if let Some(new_skin) = self.catalog.get(id) {
+        if let Some(new_skin) = catalog.get(id) {
             if catalog::is_persona_slot(&new_skin.slot) {
                 for h in new_skin.hero_names() {
-                    self.profiles[idx]
+                    profile
                         .persona_items
                         .remove(&catalog::persona_item_key(h, &new_skin.slot));
                 }
             }
-            let list = &mut self.profiles[idx].skins;
-            list.retain(|other_id| {
-                let other = self.catalog.get(other_id);
+            profile.skins.retain(|other_id| {
+                let other = catalog.get(other_id);
                 match other {
                     Some(o) if new_skin.conflicts_with(o) => {
                         replaced.push(o.name.clone());
@@ -775,7 +809,7 @@ impl LauncherApp {
                 }
             });
         }
-        self.profiles[idx].skins.push(id.to_string());
+        profile.skins.push(id.to_string());
 
         if !replaced.is_empty() {
             self.set_status(
@@ -788,18 +822,16 @@ impl LauncherApp {
     /// Equips or removes a regular hero item inside a persona slot (Automaton `CanEquipFromSlotType`),
     /// independently of the hero's classic loadout.
     fn toggle_persona_item(&mut self, hero: &str, persona_slot: &str, id: &str) {
-        let idx = self.active_index();
         self.profiles_dirty = true;
         let key = catalog::persona_item_key(hero, persona_slot);
-        let profile = &mut self.profiles[idx];
+        let (profile, catalog) = self.active_profile_and_catalog_mut();
         if profile.persona_items.get(&key).is_some_and(|cur| cur == id) {
             profile.persona_items.remove(&key);
             return;
         }
         // Clear any native item in the same persona slot from `profile.skins`.
         profile.skins.retain(|other_id| {
-            !self
-                .catalog
+            !catalog
                 .skins
                 .iter()
                 .any(|s| s.id == *other_id && s.slot == persona_slot && s.fits_hero(hero))
@@ -810,16 +842,15 @@ impl LauncherApp {
     /// Chosen style of an item (and of its set's worn pieces) in the active preset.
     fn set_style(&mut self, id: &str, style: u32) {
         let Some(skin) = self.catalog.get(id) else { return };
-        let idx = self.active_index();
-        let worn: Vec<String> = self
-            .catalog
+        let name = skin.name.clone();
+        let (profile, catalog) = self.active_profile_and_catalog_mut();
+        let worn: Vec<String> = catalog
             .skins
             .iter()
-            .filter(|s| self.profiles[idx].skins.contains(&s.id))
+            .filter(|s| profile.skins.contains(&s.id))
             .map(|s| s.name.clone())
             .collect();
-        let name = skin.name.clone();
-        crate::styles::set(&mut self.profiles[idx].styles, &name, style, &worn);
+        crate::styles::set(&mut profile.styles, &name, style, &worn);
         self.profiles_dirty = true;
         let styles = crate::styles::of(&name);
         if let Some(n) = styles.get(style as usize) {
@@ -844,8 +875,7 @@ impl LauncherApp {
             .filter(|s| !hero.is_empty() && hero != NO_HERO && s.hero == hero)
             .flat_map(|s| [s.id.clone(), s.name.clone()])
             .collect();
-        let idx = self.active_index();
-        let profile = &mut self.profiles[idx];
+        let profile = self.active_profile_mut();
         // Keep one active prismatic colour per hero so `gems::lines` always applies the latest pick.
         for k in &same_hero_keys {
             profile.gems.remove(k);
@@ -863,14 +893,12 @@ impl LauncherApp {
         if id.starts_with(crate::gems::HERO_KEY_PREFIX) {
             return;
         }
-        let idx = self.active_index();
-        if !self.profiles[idx].skins.iter().any(|s| s == id) {
+        if !self.active_profile().skins.iter().any(|s| s == id) {
             self.toggle_skin(id);
         }
     }
 
     fn toggle_kinetic_gem(&mut self, target_id: &str, hero_name: &str, kinetic_id: u32) {
-        let idx = self.active_index();
         let is_hero_ctx = !hero_name.is_empty() && hero_name != NO_HERO;
         // If this kinetic gem is already active anywhere on this hero, remove it cleanly.
         let mut removed = false;
@@ -884,7 +912,8 @@ impl LauncherApp {
         } else {
             Vec::new()
         };
-        let keys_to_check: Vec<String> = self.profiles[idx]
+        let profile = self.active_profile_mut();
+        let keys_to_check: Vec<String> = profile
             .kinetic_gems
             .keys()
             .filter(|k| {
@@ -896,19 +925,19 @@ impl LauncherApp {
             .cloned()
             .collect();
         for k in keys_to_check {
-            if let Some(list) = self.profiles[idx].kinetic_gems.get_mut(&k) {
+            if let Some(list) = profile.kinetic_gems.get_mut(&k) {
                 let before = list.len();
                 list.retain(|&id| id != kinetic_id);
                 if list.len() != before {
                     removed = true;
                 }
                 if list.is_empty() {
-                    self.profiles[idx].kinetic_gems.remove(&k);
+                    profile.kinetic_gems.remove(&k);
                 }
             }
         }
         if !removed {
-            let entry = self.profiles[idx]
+            let entry = profile
                 .kinetic_gems
                 .entry(target_id.to_string())
                 .or_default();
@@ -921,7 +950,6 @@ impl LauncherApp {
     }
 
     fn clear_kinetic_gems(&mut self, target_id: &str, hero_name: &str) {
-        let idx = self.active_index();
         let is_hero_ctx = !hero_name.is_empty() && hero_name != NO_HERO;
         let hero_skin_keys: std::collections::HashSet<String> = if is_hero_ctx {
             self.catalog
@@ -933,23 +961,24 @@ impl LauncherApp {
         } else {
             Default::default()
         };
-        let before = self.profiles[idx].kinetic_gems.len();
-        self.profiles[idx].kinetic_gems.retain(|k, _| {
+        let profile = self.active_profile_mut();
+        let before = profile.kinetic_gems.len();
+        profile.kinetic_gems.retain(|k, _| {
             k != target_id
                 && !(is_hero_ctx
                     && (crate::gems::parse_hero_key(k).is_some_and(|(h, _)| h == hero_name)
                         || hero_skin_keys.contains(k)))
         });
-        if self.profiles[idx].kinetic_gems.len() != before {
+        if profile.kinetic_gems.len() != before {
             self.profiles_dirty = true;
         }
     }
 
     fn set_ethereal_gem(&mut self, target_id: &str, effect: Option<u32>) {
-        let idx = self.active_index();
         match effect {
             Some(eff_id) => {
-                let prev_color = self.profiles[idx]
+                let prev_color = self
+                    .active_profile()
                     .ethereal_gems
                     .get(target_id)
                     .and_then(|p| p.color.clone());
@@ -973,7 +1002,7 @@ impl LauncherApp {
                 };
                 let keep_color = crate::gamedata::cached()
                     .is_some_and(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id).is_some_and(|e| e.colorable));
-                self.profiles[idx].ethereal_gems.insert(
+                self.active_profile_mut().ethereal_gems.insert(
                     target_id.to_string(),
                     config::EtherealPick {
                         effect: eff_id,
@@ -984,15 +1013,14 @@ impl LauncherApp {
                 self.ensure_item_selected(target_id);
             }
             None => {
-                self.profiles[idx].ethereal_gems.remove(target_id);
+                self.active_profile_mut().ethereal_gems.remove(target_id);
             }
         }
         self.profiles_dirty = true;
     }
 
     fn set_ethereal_color(&mut self, target_id: &str, color: Option<String>) {
-        let idx = self.active_index();
-        if let Some(pick) = self.profiles[idx].ethereal_gems.get_mut(target_id) {
+        if let Some(pick) = self.active_profile_mut().ethereal_gems.get_mut(target_id) {
             pick.color = color.filter(|s| !s.trim().is_empty());
             self.profiles_dirty = true;
         }
@@ -1009,6 +1037,8 @@ impl LauncherApp {
         self.hero_preview_input = None;
         self.catalog_error = error;
         self.icons = IconLoader::new(ctx, vpk::game_dir_from_exe(&self.config.dota_path));
+        crate::ability_fx::reset();
+        crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
         match self.catalog_error.clone() {
             Some(err) => self.set_status(StatusKind::Warn, crate::trf!("Перезагрузка: {err}", "Reload: {err}")),
             None => self.set_status(
@@ -1068,7 +1098,7 @@ impl LauncherApp {
             &self.config,
             &self.catalog,
             &self.assets,
-            &self.profiles[self.active_index()],
+            self.active_profile(),
             restart,
         )
     }
@@ -1101,8 +1131,7 @@ impl LauncherApp {
             self.start_job(ctx, false);
             return;
         }
-        self.game_state.0 = Instant::now() - Duration::from_secs(60);
-        let state = self.game_state();
+        let state = self.game_state(ctx);
         if state.safe_to_close() {
             self.start_job(ctx, true);
         } else if state == gsi::GameState::Unknown {
@@ -1369,7 +1398,7 @@ impl LauncherApp {
     fn side_panel(&mut self, ctx: &egui::Context) {
         let mut want_apply = false;
         let mut want_launch = false;
-        let selected_count = self.profiles[self.active_index()].skins.len();
+        let selected_count = self.active_profile().skins.len();
         let running = self.running();
         let busy = self.job.is_some();
 
@@ -1508,7 +1537,7 @@ impl LauncherApp {
         let color = self.status.0.color();
         let busy = self.job.is_some() || self.catalog_job.is_some();
         let game = if self.running() {
-            let gs = self.game_state();
+            let gs = self.game_state(ctx);
             let c = match gs {
                 gsi::GameState::InMatch(_) => theme::ACCENT_HI,
                 gsi::GameState::Unknown => theme::TEXT_FAINT,
@@ -1647,10 +1676,10 @@ impl LauncherApp {
 
         let cat = &self.catalog;
         let favorites = &self.config.favorites;
-        let active_styles = self.profiles[self.active_index()].styles.clone();
-        let active_gems = self.profiles[self.active_index()].gems.clone();
-        let active_kinetics = self.profiles[self.active_index()].kinetic_gems.clone();
-        let active_ethereals = self.profiles[self.active_index()].ethereal_gems.clone();
+        let active_styles = self.active_profile().styles.clone();
+        let active_gems = self.active_profile().gems.clone();
+        let active_kinetics = self.active_profile().kinetic_gems.clone();
+        let active_ethereals = self.active_profile().ethereal_gems.clone();
         let cached_gd = crate::gamedata::cached();
         let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
         let gem_palette: &[crate::gems::GemColor] = cached_gd
@@ -1811,7 +1840,7 @@ impl eframe::App for LauncherApp {
         if ctx.input(|i| i.focused) {
             crate::tray::set_window_hidden(false);
         }
-        self.refresh_fs_probes();
+        self.refresh_fs_probes(ctx);
         self.poll_job(ctx);
         self.first_start_setup(ctx);
         self.poll_catalog_job(ctx);
@@ -1971,8 +2000,7 @@ fn load_catalog_with_fallback() -> (PathBuf, Catalog, Option<String>) {
         Err(err) => {
             let seed_dir = config::app_dir().join("assets");
             let seed_file = seed_dir.join("catalog.json");
-            let seeded = std::fs::create_dir_all(&seed_dir).is_ok()
-                && std::fs::write(&seed_file, DEMO_CATALOG).is_ok();
+            let seeded = seed_demo_catalog(&seed_dir).is_ok();
 
             if !seeded {
                 return (assets, Catalog::default(), Some(err));
@@ -1989,6 +2017,53 @@ fn load_catalog_with_fallback() -> (PathBuf, Catalog, Option<String>) {
                 Err(seed_err) => (assets, Catalog::default(), Some(seed_err)),
             }
         }
+    }
+}
+
+fn clamp_profile_index(active: usize, len: usize) -> usize {
+    active.min(len.saturating_sub(1))
+}
+
+fn seed_demo_catalog(seed_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(seed_dir).map_err(|e| e.to_string())?;
+    let seed_file = seed_dir.join("catalog.json");
+    if seed_file.is_file() {
+        let backup = seed_dir.join("catalog.json.corrupt.bak");
+        let _ = std::fs::copy(&seed_file, &backup);
+    }
+    config::atomic_write(&seed_file, DEMO_CATALOG.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_profile_index_handles_empty_and_oob() {
+        assert_eq!(clamp_profile_index(0, 0), 0);
+        assert_eq!(clamp_profile_index(5, 0), 0);
+        assert_eq!(clamp_profile_index(5, 2), 1);
+        assert_eq!(clamp_profile_index(1, 3), 1);
+    }
+
+    #[test]
+    fn seed_demo_catalog_backs_up_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsl_seed_cat_test_{}_{}",
+            std::process::id(),
+            crate::win::tick_count_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cat = dir.join("catalog.json");
+        std::fs::write(&cat, b"{ broken json").unwrap();
+
+        seed_demo_catalog(&dir).unwrap();
+
+        assert_eq!(std::fs::read(dir.join("catalog.json.corrupt.bak")).unwrap(), b"{ broken json");
+        assert_eq!(std::fs::read_to_string(&cat).unwrap(), DEMO_CATALOG);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

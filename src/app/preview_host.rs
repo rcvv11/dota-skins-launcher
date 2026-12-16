@@ -3,7 +3,7 @@ use super::*;
 impl LauncherApp {
     /// Builds lightweight effect descriptors for worn skins (with chosen style & gems).
     pub(super) fn fx_items_for(&self, skins: &[&catalog::Skin], hero: Option<&str>) -> Vec<crate::preview_fx::PreviewFxItem> {
-        let profile = &self.profiles[self.active_index()];
+        let profile = self.active_profile();
         let mut out: Vec<crate::preview_fx::PreviewFxItem> = skins
             .iter()
             .map(|s| crate::preview_fx::PreviewFxItem {
@@ -90,7 +90,7 @@ impl LauncherApp {
         req: &PreviewRequest,
     ) -> Result<(String, Subject, Vec<String>, Vec<crate::preview_fx::PreviewFxItem>), String> {
         let selected = self.selected_ids();
-        let persona_items = &self.profiles[self.active_index()].persona_items;
+        let persona_items = &self.active_profile().persona_items;
         match req {
             PreviewRequest::Item(id) => {
                 let skin = self
@@ -197,7 +197,7 @@ impl LauncherApp {
         let persona = *persona;
         let forced = forced.clone();
         let selected = self.selected_ids();
-        let persona_items = &self.profiles[self.active_index()].persona_items;
+        let persona_items = &self.active_profile().persona_items;
         let Some(models) = self.catalog.outfit_with_persona(&hero, persona, &selected, persona_items, forced.as_deref()) else {
             return;
         };
@@ -219,7 +219,7 @@ impl LauncherApp {
             self.hero_preview_error=None;
             return;
         }
-        let profile=&self.profiles[self.active_index()];
+        let profile=self.active_profile();
         let unchanged=self.hero_preview_input.as_ref().is_some_and(|input|
             input.hero==self.filters.hero && input.persona==self.hero_persona
                 && input.dota_path==self.config.dota_path && input.profile==*profile

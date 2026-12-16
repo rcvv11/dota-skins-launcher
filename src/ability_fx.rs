@@ -80,7 +80,7 @@ pub fn chosen(
 
 /// Normalized hero display name -> ordered list of ability-effect slots.
 static INDEX: Mutex<Option<HashMap<String, Vec<SlotInfo>>>> = Mutex::new(None);
-static LOADED_FOR: Mutex<String> = Mutex::new(String::new());
+static LOADED_FOR: Mutex<Option<(String, Option<std::time::SystemTime>)>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct HeroAbility {
@@ -168,50 +168,48 @@ pub fn for_hero(hero: &str) -> Vec<SlotInfo> {
         .unwrap_or_default()
 }
 
+fn pak_mtime(dota_exe: &str) -> Option<std::time::SystemTime> {
+    let dir = crate::vpk::game_dir_from_exe(dota_exe)?;
+    std::fs::metadata(dir.join("pak01_dir.vpk")).and_then(|m| m.modified()).ok()
+}
+
+/// Clears cached attempt state so a subsequent `load_in_background` retries.
+pub fn reset() {
+    *LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Parses ability-effect options from the installed game in a background thread.
 pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
     if dota_exe.is_empty() {
         return;
     }
+    let key = (dota_exe.clone(), pak_mtime(&dota_exe));
     {
         let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
-        if *loaded == dota_exe {
+        if loaded.as_ref() == Some(&key) {
             return;
         }
-        *loaded = dota_exe.clone();
+        *loaded = Some(key);
     }
-    let exe_key = dota_exe.clone();
-    let spawned = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("ability-fx-index".into())
         .spawn(move || {
-            let reset_loaded = || {
-                let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
-                if *loaded == exe_key {
-                    loaded.clear();
-                }
-            };
-            let Some(game_dir) = crate::vpk::game_dir_from_exe(&exe_key) else {
-                reset_loaded();
+            let Some(game_dir) = crate::vpk::game_dir_from_exe(&dota_exe) else {
                 return;
             };
             let Ok(data) = crate::gamedata::load(&game_dir) else {
-                reset_loaded();
                 return;
             };
             let pak = crate::vpk::IconPak::open(&game_dir).ok();
             let built = build_index(&data, &game_dir, pak.as_ref());
-            *COSMETIC_ICONS.lock().unwrap_or_else(|e|e.into_inner())=Some(CosmeticIcons{
-                data,pak,cache:None,
+            *COSMETIC_ICONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(CosmeticIcons {
+                data,
+                pak,
+                cache: None,
             });
             *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
             ctx.request_repaint();
         });
-    if spawned.is_err() {
-        let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
-        if *loaded == dota_exe {
-            loaded.clear();
-        }
-    }
 }
 
 fn build_index(
