@@ -314,17 +314,27 @@ fn install_zip(
     send_progress(tx, ctx, crate::tr!("Установка...", "Installing..."));
     let dll_target = exe_dir.join(crate::inject::DLL_NAME);
     let dll_backup = old_backup_path(&dll_target);
-    let mut swapped_dll = false;
+    let mut swapped_dll: Option<bool> = None;
     if let Some(src_dll) = &new_dll {
-        replace_file(src_dll, &dll_target, &dll_backup)?;
-        swapped_dll = true;
+        if crate::dota::is_running() {
+            return Err(crate::tr!(
+                "Закройте Dota 2 перед автообновлением (changer.dll занят игрой)",
+                "Close Dota 2 before auto-updating (changer.dll is in use)"
+            )
+            .into());
+        }
+        let had_prev = replace_file(src_dll, &dll_target, &dll_backup)?;
+        swapped_dll = Some(had_prev);
     }
 
     let exe_backup = old_backup_path(&cur_exe);
     if let Err(err) = replace_file(&new_exe, &cur_exe, &exe_backup) {
-        if swapped_dll && dll_backup.exists() {
-            let _ = std::fs::remove_file(&dll_target);
-            let _ = std::fs::rename(&dll_backup, &dll_target);
+        if let Some(had_prev) = swapped_dll {
+            if had_prev && dll_backup.exists() {
+                let _ = crate::win::move_file_replace(&dll_backup, &dll_target);
+            } else if !had_prev {
+                let _ = std::fs::remove_file(&dll_target);
+            }
         }
         return Err(err);
     }
@@ -508,13 +518,12 @@ fn old_backup_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn replace_file(src: &Path, dst: &Path, backup: &Path) -> Result<(), String> {
-    if backup.exists() {
-        let _ = std::fs::remove_file(backup);
-    }
+/// Atomically swaps `src` into `dst`, moving an existing `dst` to `backup`.
+/// Returns `Ok(true)` if `dst` existed prior to replacement, `Ok(false)` if newly created.
+fn replace_file(src: &Path, dst: &Path, backup: &Path) -> Result<bool, String> {
     let had_dst = dst.exists();
     if had_dst {
-        std::fs::rename(dst, backup).map_err(|e| {
+        crate::win::move_file_replace(dst, backup).map_err(|e| {
             crate::trf!(
                 "Не удалось заменить {}: {e}",
                 "Failed to replace {}: {e}",
@@ -522,9 +531,9 @@ fn replace_file(src: &Path, dst: &Path, backup: &Path) -> Result<(), String> {
             )
         })?;
     }
-    if let Err(e) = std::fs::copy(src, dst) {
+    if let Err(e) = crate::win::move_file_replace(src, dst) {
         if had_dst && backup.exists() {
-            let _ = std::fs::rename(backup, dst);
+            let _ = crate::win::move_file_replace(backup, dst);
         }
         return Err(crate::trf!(
             "Не удалось записать {}: {e}",
@@ -532,7 +541,7 @@ fn replace_file(src: &Path, dst: &Path, backup: &Path) -> Result<(), String> {
             dst.file_name().and_then(|n| n.to_str()).unwrap_or("file")
         ));
     }
-    Ok(())
+    Ok(had_dst)
 }
 
 fn verify_pe(path: &Path, min_bytes: u64) -> Result<(), String> {
@@ -584,6 +593,10 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
 
     let ps_exe = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     if ps_exe.is_file() {
+        // Clear any partial output left by a failed tar.exe extraction before retrying.
+        let _ = std::fs::remove_dir_all(dest);
+        std::fs::create_dir_all(dest)
+            .map_err(|e| crate::trf!("Ошибка создания папки распаковки: {e}", "Failed to create extract folder: {e}"))?;
         let ps_ok = Command::new(&ps_exe)
             .args([
                 "-NoProfile",
@@ -645,8 +658,8 @@ pub(crate) fn parse_sha256_manifest(text: &str, zip_name: &str) -> Option<[u8; 3
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hex = parts.next()?;
-        let digest = parse_hex_32(hex)?;
+        let Some(hex) = parts.next() else { continue };
+        let Some(digest) = parse_hex_32(hex) else { continue };
         line_count += 1;
         if let Some(file) = parts.next() {
             let clean = file.trim_start_matches('*');
@@ -789,25 +802,102 @@ impl Sha256 {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            // SemVer 2.0.0: numeric identifiers always have lower precedence than non-numeric.
+            (PreIdent::Num(_), PreIdent::Text(_)) => Ordering::Less,
+            (PreIdent::Text(_), PreIdent::Num(_)) => Ordering::Greater,
+            (PreIdent::Text(a), PreIdent::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    core: Vec<u32>,
+    prerelease: Option<Vec<PreIdent>>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match self.core.cmp(&other.core) {
+            Ordering::Equal => match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                // Stable release has higher precedence than pre-release of the same core version.
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Parses a semver-like version string (`"v1.2.3"`, `"1.2.0-rc1"`, `"0.10"`) into
-/// numeric parts, stripping trailing zeroes so `1.2` compares equal to `1.2.0`.
-fn parse_version(raw: &str) -> Option<Vec<u32>> {
+/// numeric parts (trailing zeroes stripped) plus optional pre-release identifiers.
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
     let s = raw.trim().trim_start_matches(['v', 'V']);
-    let core = s.split(['-', '+']).next()?;
-    if core.is_empty() {
+    let without_build = s.split('+').next()?;
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    if core_str.is_empty() {
         return None;
     }
-    let mut parts: Vec<u32> = core
+    let mut core: Vec<u32> = core_str
         .split('.')
         .map(|p| p.parse::<u32>().ok())
         .collect::<Option<Vec<_>>>()?;
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
+    while core.len() > 1 && core.last() == Some(&0) {
+        core.pop();
     }
-    Some(parts)
+    let prerelease = match pre_str {
+        Some(p) => {
+            if p.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for part in p.split('.') {
+                if part.is_empty() {
+                    return None;
+                }
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    idents.push(PreIdent::Num(part.parse::<u64>().ok()?));
+                } else {
+                    idents.push(PreIdent::Text(part.to_ascii_lowercase()));
+                }
+            }
+            Some(idents)
+        }
+        None => None,
+    };
+    Some(ParsedVersion { core, prerelease })
 }
 
-/// True when `latest` represents a strictly newer numeric version than `current`.
+/// True when `latest` represents a strictly newer version than `current`.
 pub fn is_newer(current: &str, latest: &str) -> bool {
     match (parse_version(current), parse_version(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
@@ -854,7 +944,7 @@ mod tests {
     #[test]
     fn sha256_manifest_parsing() {
         let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let manifest = format!("{digest}  dota-skins-launcher-v1.5.0.zip\n");
+        let manifest = format!("Algorithm: SHA256\nnot-a-hash header\n{digest}  dota-skins-launcher-v1.5.0.zip\n");
         let parsed = parse_sha256_manifest(&manifest, "dota-skins-launcher-v1.5.0.zip").unwrap();
         assert_eq!(hex(&parsed), digest);
         assert!(parse_sha256_manifest("not-a-hash file.zip", "file.zip").is_none());
@@ -868,6 +958,11 @@ mod tests {
         assert!(is_newer("0.1.0", "v1.5.1"));
         assert!(!is_newer("1.2.0", "v1.2"));
         assert!(!is_newer("1.5.1", "v1.5.0"));
+        assert!(is_newer("1.2.0-rc1", "1.2.0"));
+        assert!(!is_newer("1.2.0", "1.2.0-rc1"));
+        assert!(is_newer("1.2.0-alpha", "1.2.0-beta"));
+        assert!(is_newer("1.2.0-rc.2", "1.2.0-rc.10"));
+        assert!(!is_newer("1.2.0+build1", "1.2.0+build2"));
     }
 
     fn build_minimal_zip_with_names(lh_name_str: &str, cd_name_str: &str, ver_made_by: u16, ext_attr: u32) -> Vec<u8> {
