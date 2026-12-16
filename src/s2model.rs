@@ -493,7 +493,7 @@ impl AnimationClip {
         // Source clips duplicate their first key at the last frame of a loop.
         let cycle = self.frames.len().saturating_sub(1).max(1);
         let frame = if time.is_finite() { (time.max(0.0)*self.fps).rem_euclid(cycle as f32) } else { 0.0 };
-        let first = frame.floor() as usize;
+        let first = (frame.floor() as usize).min(self.frames.len() - 1);
         let second = (first+1).min(self.frames.len()-1);
         let t = frame.fract();
         for i in 0..skeleton.names.len() {
@@ -1220,8 +1220,15 @@ fn decode_anim_segment(
         match dec_name {
             "CCompressedStaticFullVector3" | "CCompressedFullVector3" => {
                 for i in 0..num_elements {
-                    let o = (frame*num_elements+i) * 12;
-                    let (Some(x), Some(y), Some(z)) = (rd_f32(data, o), rd_f32(data, o + 4), rd_f32(data, o + 8)) else {
+                    let Some(o) = frame
+                        .checked_mul(num_elements)
+                        .and_then(|v| v.checked_add(i))
+                        .and_then(|v| v.checked_mul(12))
+                    else {
+                        break;
+                    };
+                    let (Some(o4), Some(o8)) = (o.checked_add(4), o.checked_add(8)) else { break };
+                    let (Some(x), Some(y), Some(z)) = (rd_f32(data, o), rd_f32(data, o4), rd_f32(data, o8)) else {
                         break;
                     };
                     if let Some(bi) = read_elem(i) {
@@ -1233,8 +1240,15 @@ fn decode_anim_segment(
             }
             "CCompressedStaticVector3" | "CCompressedAnimVector3" => {
                 for i in 0..num_elements {
-                    let o = (frame*num_elements+i) * 6;
-                    let (Some(x), Some(y), Some(z)) = (rd_u16(data, o), rd_u16(data, o + 2), rd_u16(data, o + 4)) else {
+                    let Some(o) = frame
+                        .checked_mul(num_elements)
+                        .and_then(|v| v.checked_add(i))
+                        .and_then(|v| v.checked_mul(6))
+                    else {
+                        break;
+                    };
+                    let (Some(o2), Some(o4)) = (o.checked_add(2), o.checked_add(4)) else { break };
+                    let (Some(x), Some(y), Some(z)) = (rd_u16(data, o), rd_u16(data, o2), rd_u16(data, o4)) else {
                         break;
                     };
                     let v = [f16_to_f32(x), f16_to_f32(y), f16_to_f32(z)];
@@ -1248,17 +1262,34 @@ fn decode_anim_segment(
             "CCompressedDeltaVector3" => {
                 // Every frame, including frame zero, adds a half-float delta to
                 // the shared full-precision base vector.
+                let Some(delta_base) = num_elements.checked_mul(12) else { return };
                 for i in 0..num_elements {
-                    let o = i * 12;
-                    let (Some(x), Some(y), Some(z)) = (rd_f32(data, o), rd_f32(data, o + 4), rd_f32(data, o + 8)) else {
+                    let Some(o) = i.checked_mul(12) else { break };
+                    let (Some(o4), Some(o8)) = (o.checked_add(4), o.checked_add(8)) else { break };
+                    let (Some(x), Some(y), Some(z)) = (rd_f32(data, o), rd_f32(data, o4), rd_f32(data, o8)) else {
                         break;
                     };
                     if let Some(bi) = read_elem(i) {
                         if x.is_finite() && y.is_finite() && z.is_finite() {
-                            let delta = num_elements*12+(frame*num_elements+i)*6;
-                            let dv: [f32;3] = std::array::from_fn(|k| rd_u16(data, delta+k*2).map(f16_to_f32).unwrap_or(0.0));
-                            let value: [f32;3] = std::array::from_fn(|k| [x,y,z][k]+dv[k]);
-                            if value.iter().all(|v| v.is_finite()) { skel.pose_pos[bi] = value; }
+                            let Some(delta) = frame
+                                .checked_mul(num_elements)
+                                .and_then(|v| v.checked_add(i))
+                                .and_then(|v| v.checked_mul(6))
+                                .and_then(|v| delta_base.checked_add(v))
+                            else {
+                                break;
+                            };
+                            let dv: [f32; 3] = std::array::from_fn(|k| {
+                                delta
+                                    .checked_add(k * 2)
+                                    .and_then(|off| rd_u16(data, off))
+                                    .map(f16_to_f32)
+                                    .unwrap_or(0.0)
+                            });
+                            let value: [f32; 3] = std::array::from_fn(|k| [x, y, z][k] + dv[k]);
+                            if value.iter().all(|v| v.is_finite()) {
+                                skel.pose_pos[bi] = value;
+                            }
                         }
                     }
                 }
@@ -1270,8 +1301,15 @@ fn decode_anim_segment(
         match dec_name {
             "CCompressedStaticQuaternion" | "CCompressedAnimQuaternion" => {
                 for i in 0..num_elements {
-                    let o = (frame*num_elements+i) * 6;
-                    let Some(s) = data.get(o..o + 6) else {
+                    let Some(o) = frame
+                        .checked_mul(num_elements)
+                        .and_then(|v| v.checked_add(i))
+                        .and_then(|v| v.checked_mul(6))
+                    else {
+                        break;
+                    };
+                    let Some(end) = o.checked_add(6) else { break };
+                    let Some(s) = data.get(o..end) else {
                         break;
                     };
                     let q = decode_quat48([s[0], s[1], s[2], s[3], s[4], s[5]]);
@@ -1284,12 +1322,21 @@ fn decode_anim_segment(
             }
             "CCompressedFullQuaternion" => {
                 for i in 0..num_elements {
-                    let o = (frame*num_elements+i) * 16;
+                    let Some(o) = frame
+                        .checked_mul(num_elements)
+                        .and_then(|v| v.checked_add(i))
+                        .and_then(|v| v.checked_mul(16))
+                    else {
+                        break;
+                    };
+                    let (Some(o4), Some(o8), Some(o12)) = (o.checked_add(4), o.checked_add(8), o.checked_add(12)) else {
+                        break;
+                    };
                     let (Some(x), Some(y), Some(z), Some(w)) = (
                         rd_f32(data, o),
-                        rd_f32(data, o + 4),
-                        rd_f32(data, o + 8),
-                        rd_f32(data, o + 12),
+                        rd_f32(data, o4),
+                        rd_f32(data, o8),
+                        rd_f32(data, o12),
                     ) else {
                         break;
                     };
@@ -1493,7 +1540,7 @@ fn parse_mbuf(data: &[u8]) -> Option<MeshBuffers> {
         }
 
         let dstart = (e + 16).checked_add(data_rel)?;
-        let raw = data.get(dstart..dstart + data_sz)?;
+        let raw = data.get(dstart..dstart.checked_add(data_sz)?)?;
         let decoded = decode_mbuf_bytes(raw, cnt, packed_stride, true)?;
         vbs.push(VertexBuf {
             count: cnt,
@@ -1512,7 +1559,7 @@ fn parse_mbuf(data: &[u8]) -> Option<MeshBuffers> {
         let data_rel = rd_u32(data, e + 16)? as usize;
         let data_sz = rd_u32(data, e + 20)? as usize;
         let dstart = (e + 16).checked_add(data_rel)?;
-        let raw = data.get(dstart..dstart + data_sz)?;
+        let raw = data.get(dstart..dstart.checked_add(data_sz)?)?;
         let decoded = decode_mbuf_bytes(raw, cnt, packed_stride, false)?;
         ibs.push(IndexBuf {
             count: cnt,
@@ -1558,15 +1605,21 @@ fn parse_mvtx_midx(res: &ResourceBlocks<'_>, em: &Kv3) -> Option<MeshBuffers> {
             }
 
             let is_comp = comp || raw.len() < cnt.saturating_mul(stride);
-            let Some(decoded) = decode_vertex_bytes(raw, cnt, stride, is_comp) else {
-                continue;
-            };
-            vbs.push(VertexBuf {
-                count: cnt,
-                stride,
-                attrs,
-                data: decoded,
-            });
+            // Keep slot indices stable even if one buffer fails to decode so `m_hBuffer` never shifts.
+            match decode_vertex_bytes(raw, cnt, stride, is_comp) {
+                Some(decoded) => vbs.push(VertexBuf {
+                    count: cnt,
+                    stride,
+                    attrs,
+                    data: decoded,
+                }),
+                None => vbs.push(VertexBuf {
+                    count: 0,
+                    stride,
+                    attrs,
+                    data: Vec::new(),
+                }),
+            }
         }
     }
 
@@ -1583,14 +1636,18 @@ fn parse_mvtx_midx(res: &ResourceBlocks<'_>, em: &Kv3) -> Option<MeshBuffers> {
                 .unwrap_or(&[]);
 
             let is_comp = comp || raw.len() < cnt.saturating_mul(stride);
-            let Some(decoded) = decode_index_bytes(raw, cnt, stride, is_comp) else {
-                continue;
-            };
-            ibs.push(IndexBuf {
-                count: cnt,
-                stride,
-                data: decoded,
-            });
+            match decode_index_bytes(raw, cnt, stride, is_comp) {
+                Some(decoded) => ibs.push(IndexBuf {
+                    count: cnt,
+                    stride,
+                    data: decoded,
+                }),
+                None => ibs.push(IndexBuf {
+                    count: 0,
+                    stride,
+                    data: Vec::new(),
+                }),
+            }
         }
     }
 
@@ -1602,18 +1659,41 @@ fn parse_mvtx_midx(res: &ResourceBlocks<'_>, em: &Kv3) -> Option<MeshBuffers> {
 fn decode_mbuf_bytes(raw: &[u8], count: usize, packed_stride: u32, vertex: bool) -> Option<Vec<u8>> {
     let stride = (packed_stride & 0x03ff_ffff) as usize;
     let want = count.checked_mul(stride)?;
-    if want > 128 * 1024 * 1024 || stride > 256 { return None; }
-    if raw.len() >= want { return raw.get(..want).map(<[u8]>::to_vec); }
-    let unzipped;
-    let raw = if packed_stride & 0x0800_0000 != 0 {
-        unzipped = s2res::zstd_decompress(raw, want)?;
-        unzipped.as_slice()
-    } else { raw };
-    if packed_stride & 0x0400_0000 != 0 {
-        return (raw.len() == want).then(|| raw.to_vec());
+    if want > 128 * 1024 * 1024 || stride > 256 {
+        return None;
     }
-    if vertex { decode_vertex_bytes(raw, count, stride, true) }
-    else { decode_index_bytes(raw, count, stride, true) }
+    if want == 0 {
+        return Some(Vec::new());
+    }
+    let zstd = (packed_stride & 0x0800_0000) != 0;
+    let no_meshopt = (packed_stride & 0x0400_0000) != 0;
+    if zstd {
+        let max_out = if no_meshopt { want } else { want.saturating_add(65536) };
+        let unzipped = s2res::zstd_decompress(raw, max_out)?;
+        if no_meshopt {
+            return (unzipped.len() == want).then_some(unzipped);
+        }
+        return if vertex {
+            decode_vertex_bytes(&unzipped, count, stride, true)
+        } else {
+            decode_index_bytes(&unzipped, count, stride, true)
+        };
+    }
+    if no_meshopt || raw.len() == want {
+        return raw.get(..want).map(<[u8]>::to_vec);
+    }
+    let decoded = if vertex {
+        decode_vertex_bytes(raw, count, stride, true)
+    } else {
+        decode_index_bytes(raw, count, stride, true)
+    };
+    if decoded.is_some() {
+        return decoded;
+    }
+    if raw.len() > want {
+        return raw.get(..want).map(<[u8]>::to_vec);
+    }
+    None
 }
 
 fn decode_vertex_bytes(raw: &[u8], count: usize, stride: usize, compressed: bool) -> Option<Vec<u8>> {
@@ -2012,27 +2092,39 @@ fn extract_mesh_drawcalls(
 }
 
 #[inline]
+fn attr_offset(bind_off: usize, vi: usize, stride: usize, attr_off: usize) -> Option<usize> {
+    vi.checked_mul(stride)?.checked_add(bind_off)?.checked_add(attr_off)
+}
+
+#[inline]
 fn read_pos(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize) -> Option<[f32; 3]> {
-    let o = bind_off + vi * vb.stride + a.offset;
+    let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
     match a.dxgi_format {
-        6 => Some([rd_f32(&vb.data, o)?, rd_f32(&vb.data, o + 4)?, rd_f32(&vb.data, o + 8)?]),
+        6 => Some([
+            rd_f32(&vb.data, o)?,
+            rd_f32(&vb.data, o.checked_add(4)?)?,
+            rd_f32(&vb.data, o.checked_add(8)?)?,
+        ]),
         _ => None,
     }
 }
 
 #[inline]
 fn read_uv(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize) -> Option<[f32; 2]> {
-    let o = bind_off + vi * vb.stride + a.offset;
+    let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
     match a.dxgi_format {
-        16 => Some([rd_f32(&vb.data, o)?, rd_f32(&vb.data, o + 4)?]),
-        34 => Some([f16_to_f32(rd_u16(&vb.data, o)?), f16_to_f32(rd_u16(&vb.data, o + 2)?)]),
+        16 => Some([rd_f32(&vb.data, o)?, rd_f32(&vb.data, o.checked_add(4)?)?]),
+        34 => Some([
+            f16_to_f32(rd_u16(&vb.data, o)?),
+            f16_to_f32(rd_u16(&vb.data, o.checked_add(2)?)?),
+        ]),
         35 => Some([
             rd_u16(&vb.data, o)? as f32 / 65535.0,
-            rd_u16(&vb.data, o + 2)? as f32 / 65535.0,
+            rd_u16(&vb.data, o.checked_add(2)?)? as f32 / 65535.0,
         ]),
         37 => Some([
             (rd_u16(&vb.data, o)? as i16 as f32 / 32767.0).max(-1.0),
-            (rd_u16(&vb.data, o + 2)? as i16 as f32 / 32767.0).max(-1.0),
+            (rd_u16(&vb.data, o.checked_add(2)?)? as i16 as f32 / 32767.0).max(-1.0),
         ]),
         _ => None,
     }
@@ -2040,8 +2132,8 @@ fn read_uv(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize) -> Option<
 
 #[inline]
 fn read_u8x4(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize) -> Option<[u8; 4]> {
-    let o = bind_off + vi * vb.stride + a.offset;
-    let s = vb.data.get(o..o + 4)?;
+    let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
+    let s = vb.data.get(o..o.checked_add(4)?)?;
     Some([s[0], s[1], s[2], s[3]])
 }
 
@@ -2053,15 +2145,15 @@ fn read_normal(
     vi: usize,
     compressed: bool,
 ) -> Option<[f32; 3]> {
-    let o = bind_off + vi * vb.stride + a.offset;
+    let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
     match a.dxgi_format {
         2 | 6 => Some(norm3([
             rd_f32(&vb.data, o)?,
-            rd_f32(&vb.data, o + 4)?,
-            rd_f32(&vb.data, o + 8)?,
+            rd_f32(&vb.data, o.checked_add(4)?)?,
+            rd_f32(&vb.data, o.checked_add(8)?)?,
         ])),
         28 => {
-            let s = vb.data.get(o..o + 4)?;
+            let s = vb.data.get(o..o.checked_add(4)?)?;
             if compressed {
                 Some(decompress_normal_rgba8([s[0], s[1], s[2], s[3]]))
             } else {
@@ -2101,11 +2193,16 @@ fn decode_signed_oct_pair(x: u8, y: u8) -> [f32; 3] {
 }
 
 fn read_tangent(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize, compressed: bool) -> Option<[f32; 4]> {
-    let o = bind_off + vi * vb.stride + a.offset;
+    let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
     match (a.dxgi_format, compressed) {
-        (2, false) => Some([rd_f32(&vb.data, o)?, rd_f32(&vb.data, o + 4)?, rd_f32(&vb.data, o + 8)?, rd_f32(&vb.data, o + 12)?]),
+        (2, false) => Some([
+            rd_f32(&vb.data, o)?,
+            rd_f32(&vb.data, o.checked_add(4)?)?,
+            rd_f32(&vb.data, o.checked_add(8)?)?,
+            rd_f32(&vb.data, o.checked_add(12)?)?,
+        ]),
         (28, true) => {
-            let b = vb.data.get(o..o + 4)?;
+            let b = vb.data.get(o..o.checked_add(4)?)?;
             let t = decode_signed_oct_pair(b[2], b[3]);
             Some([t[0], t[1], t[2], if b[3] < 128 { -1.0 } else { 1.0 }])
         }
@@ -2710,3 +2807,25 @@ fn read_cstr_at(buf: &[u8], pos: usize) -> Option<String> {
 }
 
 // ---------------------------------------------------------------- Tests
+
+#[cfg(test)]
+mod tests {
+    use super::decode_mbuf_bytes;
+
+    #[test]
+    fn decode_mbuf_decompresses_zstd_even_when_compressed_exceeds_want() {
+        // Minimal valid Zstd frame containing a 4-byte raw block [0xDE, 0xAD, 0xBE, 0xEF].
+        // Frame length is 13 bytes (> want = 4), so compression flags must be checked before raw.len() >= want.
+        let zstd_4b = [
+            0x28, 0xB5, 0x2F, 0xFD, // Zstd magic
+            0x20, 0x04, // FHD: single-segment, 1-byte FCS = 4
+            0x21, 0x00, 0x00, // final raw block of length 4: (4 << 3) | 1 = 0x21
+            0xDE, 0xAD, 0xBE, 0xEF,
+        ];
+        let packed_stride = 0x0800_0000 | 0x0400_0000 | 4u32;
+        assert_eq!(
+            decode_mbuf_bytes(&zstd_4b, 1, packed_stride, true),
+            Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+    }
+}

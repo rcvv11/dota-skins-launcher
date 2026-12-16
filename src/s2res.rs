@@ -449,10 +449,17 @@ fn parse_kv3_v0(blob: &[u8]) -> Option<Kv3> {
         let s = read_cstr(&payload, &mut pos)?;
         strings.push(s);
     }
-    read_v0_value(&payload, &mut pos, &strings, 0)
+    let mut nodes_left = MAX_KV3_NODES;
+    read_v0_value(&payload, &mut pos, &strings, 0, &mut nodes_left)
 }
 
-fn read_v0_value(buf: &[u8], pos: &mut usize, strings: &[String], depth: u32) -> Option<Kv3> {
+fn read_v0_value(
+    buf: &[u8],
+    pos: &mut usize,
+    strings: &[String],
+    depth: u32,
+    nodes_left: &mut usize,
+) -> Option<Kv3> {
     if depth > 64 {
         return None;
     }
@@ -460,12 +467,23 @@ fn read_v0_value(buf: &[u8], pos: &mut usize, strings: &[String], depth: u32) ->
     *pos += 1;
     let ty = raw_t & 0x7F;
     if (raw_t & 0x80) != 0 {
-        *pos += 1; // flag byte
+        *pos = pos.checked_add(1)?; // flag byte
     }
-    read_v0_payload(buf, pos, strings, ty, depth)
+    read_v0_payload(buf, pos, strings, ty, depth, nodes_left)
 }
 
-fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, depth: u32) -> Option<Kv3> {
+fn read_v0_payload(
+    buf: &[u8],
+    pos: &mut usize,
+    strings: &[String],
+    ty: u8,
+    depth: u32,
+    nodes_left: &mut usize,
+) -> Option<Kv3> {
+    if depth > 64 || *nodes_left == 0 {
+        return None;
+    }
+    *nodes_left -= 1;
     match ty {
         1 => Some(Kv3::Null),
         2 => {
@@ -500,7 +518,7 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         }
         7 => {
             let len = rd_u32(buf, *pos)? as usize;
-            let start = *pos + 4;
+            let start = pos.checked_add(4)?;
             let end = start.checked_add(len)?;
             let data = buf.get(start..end)?.to_vec();
             *pos = end;
@@ -508,19 +526,19 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
         }
         8 => {
             let len = rd_u32(buf, *pos)? as usize;
-            if len > MAX_KV3_ARRAY_LEN {
+            if len > MAX_KV3_ARRAY_LEN || len > *nodes_left {
                 return None;
             }
             *pos += 4;
             let mut arr = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
-                arr.push(read_v0_value(buf, pos, strings, depth + 1)?);
+                arr.push(read_v0_value(buf, pos, strings, depth + 1, nodes_left)?);
             }
             Some(Kv3::Arr(arr))
         }
         9 => {
             let len = rd_u32(buf, *pos)? as usize;
-            if len > MAX_KV3_ARRAY_LEN {
+            if len > MAX_KV3_ARRAY_LEN || len > *nodes_left {
                 return None;
             }
             *pos += 4;
@@ -533,14 +551,14 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
                 } else {
                     strings.get(kidx as usize).cloned().unwrap_or_default()
                 };
-                let val = read_v0_value(buf, pos, strings, depth + 1)?;
+                let val = read_v0_value(buf, pos, strings, depth + 1, nodes_left)?;
                 entries.push((key, val));
             }
             Some(Kv3::Obj(entries))
         }
         10 => {
             let len = rd_u32(buf, *pos)? as usize;
-            if len > MAX_KV3_ARRAY_LEN {
+            if len > MAX_KV3_ARRAY_LEN || len > *nodes_left {
                 return None;
             }
             *pos += 4;
@@ -548,14 +566,14 @@ fn read_v0_payload(buf: &[u8], pos: &mut usize, strings: &[String], ty: u8, dept
             *pos += 1;
             let et = raw_et & 0x7F;
             if (raw_et & 0x80) != 0 {
-                *pos += 1;
+                *pos = pos.checked_add(1)?;
             }
             if et == 1 && len > 65536 {
                 return None;
             }
             let mut arr = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
-                arr.push(read_v0_payload(buf, pos, strings, et, depth + 1)?);
+                arr.push(read_v0_payload(buf, pos, strings, et, depth + 1, nodes_left)?);
             }
             Some(Kv3::Arr(arr))
         }
@@ -622,6 +640,8 @@ impl<'a> LaneReader<'a> {
     }
 }
 
+const MAX_KV3_NODES: usize = 4_000_000;
+
 struct Kv3Reader<'a> {
     version: u8,
     main: LaneReader<'a>,
@@ -633,6 +653,7 @@ struct Kv3Reader<'a> {
     strings: Vec<String>,
     blocks: Vec<Vec<u8>>,
     block_idx: usize,
+    nodes_left: usize,
 }
 
 impl<'a> Kv3Reader<'a> {
@@ -669,9 +690,10 @@ impl<'a> Kv3Reader<'a> {
     }
 
     fn read_typed(&mut self, ty: u8, use_aux: bool, depth: u32) -> Option<Kv3> {
-        if depth > 64 {
+        if depth > 64 || self.nodes_left == 0 {
             return None;
         }
+        self.nodes_left -= 1;
         match ty {
             1 => Some(Kv3::Null),
             2 => {
@@ -710,7 +732,7 @@ impl<'a> Kv3Reader<'a> {
             }
             8 => {
                 let len = self.main.u32()? as usize;
-                if len > MAX_KV3_ARRAY_LEN {
+                if len > MAX_KV3_ARRAY_LEN || len > self.nodes_left {
                     return None;
                 }
                 let mut arr = Vec::with_capacity(len.min(4096));
@@ -727,7 +749,7 @@ impl<'a> Kv3Reader<'a> {
                 } else {
                     self.main.u32()? as usize
                 };
-                if len > MAX_KV3_ARRAY_LEN {
+                if len > MAX_KV3_ARRAY_LEN || len > self.nodes_left {
                     return None;
                 }
                 let mut entries = Vec::with_capacity(len.min(4096));
@@ -740,7 +762,7 @@ impl<'a> Kv3Reader<'a> {
             }
             10 => {
                 let len = self.main.u32()? as usize;
-                if len > MAX_KV3_ARRAY_LEN {
+                if len > MAX_KV3_ARRAY_LEN || len > self.nodes_left {
                     return None;
                 }
                 let et = self.next_type()?;
@@ -787,6 +809,9 @@ impl<'a> Kv3Reader<'a> {
             24 => {
                 let len = self.main.byte()? as usize;
                 let et = self.next_type()?;
+                if len > self.nodes_left {
+                    return None;
+                }
                 let mut arr = Vec::with_capacity(len);
                 for _ in 0..len {
                     arr.push(self.read_typed(et, use_aux, depth + 1)?);
@@ -797,6 +822,9 @@ impl<'a> Kv3Reader<'a> {
                 // v5 `ARRAY_TYPE_AUXILIARY_BUFFER`: length from main.bytes, elements from aux!
                 let len = self.main.byte()? as usize;
                 let et = self.next_type()?;
+                if len > self.nodes_left {
+                    return None;
+                }
                 let mut arr = Vec::with_capacity(len);
                 for _ in 0..len {
                     arr.push(self.read_typed(et, true, depth + 1)?);
@@ -1046,36 +1074,41 @@ fn parse_kv3_v1_to_4(blob: &[u8], version: u8) -> Option<Kv3> {
         (hlen, comp, fsz, cb, cs, ci, cd, usz, csz, bc, bt)
     };
 
-    let raw_end = (hdr_len + comp_size).min(blob.len());
+    let raw_end = hdr_len.checked_add(comp_size)?.min(blob.len());
     let raw_slice = blob.get(hdr_len..raw_end)?;
     let (dec_all, zstd_has_blocks): (Vec<u8>, bool) = match comp {
-        0 => (blob.get(hdr_len..hdr_len + uncomp_size)?.to_vec(), false),
+        0 => (blob.get(hdr_len..hdr_len.checked_add(uncomp_size)?)?.to_vec(), false),
         1 => (lz4_decompress(raw_slice, uncomp_size)?, false),
-        2 => (zstd_decompress(raw_slice, uncomp_size + block_total_uncomp)?, true),
+        2 => (zstd_decompress(raw_slice, uncomp_size.checked_add(block_total_uncomp)?)?, true),
         _ => return None,
     };
     let dec = dec_all.get(..uncomp_size)?;
 
     let mut off = 0usize;
-    let bytes = dec.get(off..off + count_bytes)?;
-    off += count_bytes;
+    let bytes_end = off.checked_add(count_bytes)?;
+    let bytes = dec.get(off..bytes_end)?;
+    off = bytes_end;
 
     let shorts = if version >= 4 {
-        off = align_up(off, 2);
-        let s = dec.get(off..off + count_shorts * 2)?;
-        off += count_shorts * 2;
+        off = align_up(off, 2)?;
+        let len = count_shorts.checked_mul(2)?;
+        let end = off.checked_add(len)?;
+        let s = dec.get(off..end)?;
+        off = end;
         s
     } else {
         &dec[0..0]
     };
 
-    off = align_up(off, 4);
-    let ints = dec.get(off..off + count_ints * 4)?;
-    off += count_ints * 4;
+    off = align_up(off, 4)?;
+    let ints_end = off.checked_add(count_ints.checked_mul(4)?)?;
+    let ints = dec.get(off..ints_end)?;
+    off = ints_end;
 
-    off = align_up(off, 8);
-    let doubles = dec.get(off..off + count_doubles * 8)?;
-    off += count_doubles * 8;
+    off = align_up(off, 8)?;
+    let doubles_end = off.checked_add(count_doubles.checked_mul(8)?)?;
+    let doubles = dec.get(off..doubles_end)?;
+    off = doubles_end;
 
     let mut main = LaneReader {
         bytes,
@@ -1106,28 +1139,31 @@ fn parse_kv3_v1_to_4(blob: &[u8], version: u8) -> Option<Kv3> {
         strings,
         blocks: Vec::new(),
         block_idx: 0,
+        nodes_left: MAX_KV3_NODES,
     };
     let mut root = reader.read_value(0)?;
 
     if version >= 2 && block_count > 0 && block_total_uncomp > 0 {
-        let tail = dec.get(off + reader.t_pos..).unwrap_or(&[]);
+        let tail = off.checked_add(reader.t_pos).and_then(|s| dec.get(s..)).unwrap_or(&[]);
         let raw_after = if comp == 0 {
-            blob.get(hdr_len + uncomp_size..).unwrap_or(&[])
+            hdr_len.checked_add(uncomp_size).and_then(|s| blob.get(s..)).unwrap_or(&[])
         } else {
             blob.get(raw_end..).unwrap_or(&[])
         };
-    let zstd_blk = zstd_has_blocks
-        .then(|| {
-            // In v2–v4 Zstd, blocks start right after `uncomp_size` (or after a 4-byte 0xFFEEDD00 marker).
-            if dec_all.len() >= uncomp_size + 4 + block_total_uncomp
-                && dec_all.get(uncomp_size..uncomp_size + 4) == Some(&[0x00, 0xDD, 0xEE, 0xFF])
-            {
-                dec_all.get(uncomp_size + 4..uncomp_size + 4 + block_total_uncomp)
-            } else {
-                dec_all.get(uncomp_size..uncomp_size + block_total_uncomp)
-            }
-        })
-        .flatten();
+        let zstd_blk = zstd_has_blocks
+            .then(|| {
+                // In v2–v4 Zstd, blocks start right after `uncomp_size` (or after a 4-byte 0xFFEEDD00 marker).
+                let marker_end = uncomp_size.checked_add(4)?;
+                if let Some(after_marker) = marker_end.checked_add(block_total_uncomp) {
+                    if dec_all.len() >= after_marker
+                        && dec_all.get(uncomp_size..marker_end) == Some(&[0x00, 0xDD, 0xEE, 0xFF])
+                    {
+                        return dec_all.get(marker_end..after_marker);
+                    }
+                }
+                dec_all.get(uncomp_size..uncomp_size.checked_add(block_total_uncomp)?)
+            })
+            .flatten();
         let mut blobs = extract_kv3_blocks(
             tail,
             block_count,
@@ -1172,54 +1208,56 @@ fn parse_kv3_v5(blob: &[u8]) -> Option<Kv3> {
 
     let (dec0, dec1, after_main_off) = match comp {
         0 => {
-            let s0 = blob.get(120..120 + uncomp0)?.to_vec();
-            let s1 = blob.get(120 + uncomp0..120 + uncomp0 + uncomp1)?.to_vec();
-            (s0, s1, 120 + uncomp0 + uncomp1)
+            let end0 = 120usize.checked_add(uncomp0)?;
+            let end1 = end0.checked_add(uncomp1)?;
+            let s0 = blob.get(120..end0)?.to_vec();
+            let s1 = blob.get(end0..end1)?.to_vec();
+            (s0, s1, end1)
         }
         1 => {
-            let c0 = blob.get(120..120 + comp0)?;
-            let c1 = blob.get(120 + comp0..120 + comp0 + comp1)?;
-            (
-                lz4_decompress(c0, uncomp0)?,
-                lz4_decompress(c1, uncomp1)?,
-                120 + comp0 + comp1,
-            )
+            let end0 = 120usize.checked_add(comp0)?;
+            let end1 = end0.checked_add(comp1)?;
+            let c0 = blob.get(120..end0)?;
+            let c1 = blob.get(end0..end1)?;
+            (lz4_decompress(c0, uncomp0)?, lz4_decompress(c1, uncomp1)?, end1)
         }
         2 => {
-            let c0 = blob.get(120..120 + comp0)?;
-            let c1 = blob.get(120 + comp0..120 + comp0 + comp1)?;
-            (
-                zstd_decompress(c0, uncomp0)?,
-                zstd_decompress(c1, uncomp1)?,
-                120 + comp0 + comp1,
-            )
+            let end0 = 120usize.checked_add(comp0)?;
+            let end1 = end0.checked_add(comp1)?;
+            let c0 = blob.get(120..end0)?;
+            let c1 = blob.get(end0..end1)?;
+            (zstd_decompress(c0, uncomp0)?, zstd_decompress(c1, uncomp1)?, end1)
         }
         _ => return None,
     };
 
     // Unpack Buffer 0 (auxiliary: strings + bytes0, shorts0, ints0, doubles0).
     let mut off0 = 0usize;
-    let raw_bytes0 = dec0.get(off0..off0 + count_bytes0)?;
-    off0 += count_bytes0;
+    let bytes0_end = off0.checked_add(count_bytes0)?;
+    let raw_bytes0 = dec0.get(off0..bytes0_end)?;
+    off0 = bytes0_end;
     let shorts0 = if count_shorts0 > 0 {
-        off0 = align_up(off0, 2);
-        let s = dec0.get(off0..off0 + count_shorts0 * 2)?;
-        off0 += count_shorts0 * 2;
+        off0 = align_up(off0, 2)?;
+        let end = off0.checked_add(count_shorts0.checked_mul(2)?)?;
+        let s = dec0.get(off0..end)?;
+        off0 = end;
         s
     } else {
         &dec0[0..0]
     };
     let ints0 = if count_ints0 > 0 {
-        off0 = align_up(off0, 4);
-        let s = dec0.get(off0..off0 + count_ints0 * 4)?;
-        off0 += count_ints0 * 4;
+        off0 = align_up(off0, 4)?;
+        let end = off0.checked_add(count_ints0.checked_mul(4)?)?;
+        let s = dec0.get(off0..end)?;
+        off0 = end;
         s
     } else {
         &dec0[0..0]
     };
     let doubles0 = if count_doubles0 > 0 {
-        off0 = align_up(off0, 8);
-        dec0.get(off0..off0 + count_doubles0 * 8)?
+        off0 = align_up(off0, 8)?;
+        let end = off0.checked_add(count_doubles0.checked_mul(8)?)?;
+        dec0.get(off0..end)?
     } else {
         &dec0[0..0]
     };
@@ -1244,35 +1282,41 @@ fn parse_kv3_v5(blob: &[u8]) -> Option<Kv3> {
 
     // Unpack Buffer 1 (main: obj_lens, bytes1, shorts1, ints1, doubles1, types, block_lengths).
     let mut off1 = 0usize;
-    let obj_lens = dec1.get(off1..off1 + num_objects * 4)?;
-    off1 += num_objects * 4;
-    let bytes1 = dec1.get(off1..off1 + count_bytes1)?;
-    off1 += count_bytes1;
+    let obj_end = off1.checked_add(num_objects.checked_mul(4)?)?;
+    let obj_lens = dec1.get(off1..obj_end)?;
+    off1 = obj_end;
+    let bytes1_end = off1.checked_add(count_bytes1)?;
+    let bytes1 = dec1.get(off1..bytes1_end)?;
+    off1 = bytes1_end;
     let shorts1 = if count_shorts1 > 0 {
-        off1 = align_up(off1, 2);
-        let s = dec1.get(off1..off1 + count_shorts1 * 2)?;
-        off1 += count_shorts1 * 2;
+        off1 = align_up(off1, 2)?;
+        let end = off1.checked_add(count_shorts1.checked_mul(2)?)?;
+        let s = dec1.get(off1..end)?;
+        off1 = end;
         s
     } else {
         &dec1[0..0]
     };
     let ints1 = if count_ints1 > 0 {
-        off1 = align_up(off1, 4);
-        let s = dec1.get(off1..off1 + count_ints1 * 4)?;
-        off1 += count_ints1 * 4;
+        off1 = align_up(off1, 4)?;
+        let end = off1.checked_add(count_ints1.checked_mul(4)?)?;
+        let s = dec1.get(off1..end)?;
+        off1 = end;
         s
     } else {
         &dec1[0..0]
     };
     let doubles1 = if count_doubles1 > 0 {
-        off1 = align_up(off1, 8);
-        let s = dec1.get(off1..off1 + count_doubles1 * 8)?;
-        off1 += count_doubles1 * 8;
+        off1 = align_up(off1, 8)?;
+        let end = off1.checked_add(count_doubles1.checked_mul(8)?)?;
+        let s = dec1.get(off1..end)?;
+        off1 = end;
         s
     } else {
         &dec1[0..0]
     };
-    let types = dec1.get(off1..off1 + types_len.min(dec1.len().saturating_sub(off1)))?;
+    let types_end = off1.checked_add(types_len.min(dec1.len().saturating_sub(off1)))?;
+    let types = dec1.get(off1..types_end)?;
 
     let main = LaneReader {
         bytes: bytes1,
@@ -1296,11 +1340,12 @@ fn parse_kv3_v5(blob: &[u8]) -> Option<Kv3> {
         strings,
         blocks: Vec::new(),
         block_idx: 0,
+        nodes_left: MAX_KV3_NODES,
     };
     let mut root = reader.read_value(0)?;
 
     if block_count > 0 && block_total_uncomp > 0 {
-        let tail = dec1.get(off1 + reader.t_pos..).unwrap_or(&[]);
+        let tail = off1.checked_add(reader.t_pos).and_then(|s| dec1.get(s..)).unwrap_or(&[]);
         let raw_after = blob.get(after_main_off..).unwrap_or(&[]);
         let mut blobs = extract_kv3_blocks(
             tail,
@@ -1697,14 +1742,16 @@ fn decode_vtex_top_mip<'a>(blob: &'a [u8]) -> Option<(usize, usize, Vec<u8>, Opt
     // Decode top mip into full-image RGBA8.
     let (img_w, img_h, rgba) = match format {
         FMT_PNG_RGBA8888 | FMT_PNG_DXT5 => {
-            let start = find_bytes(blob, b"\x89PNG\r\n\x1a\n")?;
-            let img = image::load_from_memory(&blob[start..]).ok()?.to_rgba8();
+            let data = blob.get(res.data_start..)?;
+            let start = find_bytes(data, b"\x89PNG\r\n\x1a\n")?;
+            let img = image::load_from_memory(&data[start..]).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             (w as usize, h as usize, img.into_raw())
         }
         FMT_JPEG_RGBA8888 | FMT_JPEG_DXT5 => {
-            let start = find_bytes(blob, &[0xFF, 0xD8, 0xFF])?;
-            let img = image::load_from_memory(&blob[start..]).ok()?.to_rgba8();
+            let data = blob.get(res.data_start..)?;
+            let start = find_bytes(data, &[0xFF, 0xD8, 0xFF])?;
+            let img = image::load_from_memory(&data[start..]).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             (w as usize, h as usize, img.into_raw())
         }
@@ -1857,8 +1904,8 @@ fn select_sheet_sequence(sequences: &[(i32, SpriteSheet)], want_seq: i32) -> Opt
 // ---------------------------------------------------------------- Binary helpers
 
 #[inline]
-fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) & !(a - 1)
+fn align_up(v: usize, a: usize) -> Option<usize> {
+    Some(v.checked_add(a - 1)? & !(a - 1))
 }
 
 #[inline]
@@ -1951,5 +1998,44 @@ mod tests {
         let mask: u64 = (1u64 << 63) | (1u64 << 37) | 1u64;
         assert_eq!(Kv3::UInt(mask).as_u64(), Some(mask));
         assert_eq!(Kv3::Int(0x1_0000_0001i64).as_u64(), Some(0x1_0000_0001u64));
+    }
+
+    #[test]
+    fn kv3_typed_array_respects_node_budget() {
+        // ty=24 (byte-length typed array) of len=200 of zero-byte ty=13 (true), with budget 50 -> None.
+        let mut reader = super::Kv3Reader {
+            version: 5,
+            main: super::LaneReader {
+                bytes: &[200],
+                b_pos: 0,
+                shorts: &[],
+                s_pos: 0,
+                ints: &[],
+                i_pos: 0,
+                doubles: &[],
+                d_pos: 0,
+            },
+            aux: None,
+            obj_lens: &[],
+            obj_pos: 0,
+            types: &[24, 13],
+            t_pos: 0,
+            strings: Vec::new(),
+            blocks: Vec::new(),
+            block_idx: 0,
+            nodes_left: 50,
+        };
+        assert!(reader.read_value(0).is_none());
+    }
+
+    #[test]
+    fn kv3_v0_respects_node_budget() {
+        // ty=10 (typed array), len=100, et=1 (Null) with budget 50 -> None.
+        let mut buf = vec![10u8];
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.push(1u8);
+        let mut pos = 0;
+        let mut budget = 50;
+        assert!(super::read_v0_value(&buf, &mut pos, &[], 0, &mut budget).is_none());
     }
 }
