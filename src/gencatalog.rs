@@ -10,13 +10,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ITEMS_URL: &str =
     "https://raw.githubusercontent.com/dotabuff/d2vpkr/master/dota/scripts/items/items_game.txt";
@@ -311,7 +308,8 @@ fn run(args: &Args) -> Result<String, String> {
     let catalog = OutCatalog { skins, hero_models };
     let json = serde_json::to_string_pretty(&catalog).map_err(|e| e.to_string())?;
     let target = args.out.join("catalog.json");
-    std::fs::write(&target, json).map_err(|e| format!("cannot write catalog: {e}"))?;
+    crate::config::atomic_write(&target, json.as_bytes())
+        .map_err(|e| format!("cannot write catalog: {e}"))?;
 
     let summary = format!(
         "wrote {} entries -> {}",
@@ -448,8 +446,8 @@ fn attach_previews(
                         }
                     }
                 }
+                std::thread::sleep(Duration::from_millis(300));
             }
-            std::thread::sleep(Duration::from_millis(300));
         }
 
         if chosen.is_none() {
@@ -533,56 +531,24 @@ fn download_to(url: &str, path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    // curl.exe first: Steam's limiter rejects some TLS fingerprints outright.
-    if let Ok(output) = std::process::Command::new("curl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-s", "-f", "-L", "--max-time", "60", "-o"])
-        .arg(path)
-        .arg(url)
-        .output()
-    {
-        if output.status.success() {
-            if std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(path);
-    }
-
     let mut buf = Vec::new();
     ureq::get(url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .timeout(Duration::from_secs(60))
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?
         .into_reader()
         .read_to_end(&mut buf)
         .map_err(|e| format!("read {url}: {e}"))?;
-    std::fs::write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))
+    if buf.is_empty() {
+        return Err(format!("GET {url}: empty body"));
+    }
+    crate::config::atomic_write(path, &buf).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Text GET: curl.exe first, ureq as the portable fallback.
 fn http_text(url: &str) -> Result<String, String> {
-    if let Ok(output) = std::process::Command::new("curl.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-s",
-            "-f",
-            "-L",
-            "--max-time",
-            "30",
-            "-A",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            url,
-        ])
-        .output()
-    {
-        if output.status.success() && !output.stdout.is_empty() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-    }
-
     ureq::get(url)
-        .set("User-Agent", "dota-skins-launcher/0.1")
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .timeout(Duration::from_secs(30))
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?
