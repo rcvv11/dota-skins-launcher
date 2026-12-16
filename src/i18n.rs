@@ -11,14 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetUserDefaultUILanguage() -> u16;
-}
-
 /// Whether Windows' interface language is Russian (primary language 0x19).
 pub fn system_is_russian() -> bool {
-    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x19
+    (crate::win::user_default_ui_language() & 0x3ff) == 0x19
 }
 
 /// Applies a language setting: "ru", "en" or "" (automatic).

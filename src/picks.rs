@@ -7,11 +7,6 @@ use crate::config::Profile;
 /// Presses older than this are not replayed.
 const MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetTickCount64() -> u64;
-}
-
 /// Puts the items into the preset, dropping whatever they conflict with
 /// (same hero and slot). Returns whether the preset changed.
 pub fn wear(profile: &mut Profile, catalog: &Catalog, items: &[&Skin]) -> bool {
@@ -63,7 +58,7 @@ pub fn trace(msg: &str) {
 
 /// Milliseconds since boot, the clock equips.txt is stamped with.
 pub fn now_ms() -> u64 {
-    unsafe { GetTickCount64() }
+    crate::win::tick_count_ms()
 }
 
 pub fn equips_path() -> std::path::PathBuf {

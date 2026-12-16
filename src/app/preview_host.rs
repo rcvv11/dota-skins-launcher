@@ -213,7 +213,7 @@ impl LauncherApp {
 
     /// Resolve the outfit only when its inputs change, not on animation frames.
     pub(super) fn sync_hero_preview(&mut self, ctx: &egui::Context, gl: Option<&Arc<eframe::glow::Context>>) {
-        if self.view!=View::Heroes || self.hero_filter.is_empty() || self.hero_filter==NO_HERO {
+        if self.view!=View::Heroes || self.filters.hero.is_empty() || self.filters.hero==NO_HERO {
             if let Some(mut old)=self.hero_preview.take() { old.destroy(gl); }
             self.hero_preview_input=None;
             self.hero_preview_error=None;
@@ -221,18 +221,18 @@ impl LauncherApp {
         }
         let profile=&self.profiles[self.active_index()];
         let unchanged=self.hero_preview_input.as_ref().is_some_and(|input|
-            input.hero==self.hero_filter && input.persona==self.hero_persona
+            input.hero==self.filters.hero && input.persona==self.hero_persona
                 && input.dota_path==self.config.dota_path && input.profile==*profile
                 && input.catalog_size==self.catalog.skins.len());
         if unchanged { return; }
         let same_install=self.hero_preview_input.as_ref().is_some_and(|input|input.dota_path==self.config.dota_path);
         self.hero_preview_input=Some(HeroPreviewInput {
-            hero:self.hero_filter.clone(),persona:self.hero_persona,dota_path:self.config.dota_path.clone(),
+            hero:self.filters.hero.clone(),persona:self.hero_persona,dota_path:self.config.dota_path.clone(),
             profile:profile.clone(),catalog_size:self.catalog.skins.len(),
         });
         let plan=crate::vpk::game_dir_from_exe(&self.config.dota_path)
             .ok_or_else(||crate::tr!("Укажите путь к Dota 2 в настройках", "Set the Dota 2 path in Settings").to_string())
-            .and_then(|dir|self.preview_plan(&PreviewRequest::Hero {hero:self.hero_filter.clone(),persona:self.hero_persona})
+            .and_then(|dir|self.preview_plan(&PreviewRequest::Hero {hero:self.filters.hero.clone(),persona:self.hero_persona})
                 .map(|plan|(dir.join("pak01_dir.vpk"),plan)));
         match plan {
             Ok((pak,(title,subject,models,fx_items))) => {

@@ -48,7 +48,7 @@ impl LauncherApp {
             match act {
                 PresetMenuAction::Rename => {
                     if let Some(p) = self.profiles.get(idx) {
-                        self.rename_preset = Some((idx, p.name.clone(), true));
+                        self.modals.rename_preset = Some((idx, p.name.clone(), true));
                     }
                 }
                 PresetMenuAction::Duplicate => self.duplicate_preset(idx),
@@ -56,8 +56,8 @@ impl LauncherApp {
                 PresetMenuAction::ImportFile => self.import_preset_file(),
                 PresetMenuAction::CopyClipboard => self.copy_preset_clipboard(ui.ctx(), idx),
                 PresetMenuAction::PasteClipboard => self.paste_preset_clipboard(),
-                PresetMenuAction::Clear => self.confirm_clear_preset = Some(idx),
-                PresetMenuAction::Delete => self.confirm_delete_preset = Some(idx),
+                PresetMenuAction::Clear => self.modals.confirm_clear_preset = Some(idx),
+                PresetMenuAction::Delete => self.modals.confirm_delete_preset = Some(idx),
             }
         }
     }
@@ -116,6 +116,7 @@ impl LauncherApp {
             if p.name.trim().is_empty() {
                 p.name = crate::trf!("Импорт {}", "Imported {}", self.profiles.len() + 1);
             }
+            p.normalize_keys(&self.catalog);
             self.profiles.push(p);
         }
         self.set_active(self.profiles.len().saturating_sub(1));
@@ -207,8 +208,8 @@ impl LauncherApp {
         let mut browse_dota = false;
         let mut browse_mod_dir = false;
         self.refresh_fs_probes();
-        let dota_valid = self.cached_dota_valid;
-        let dll_found = self.cached_dll_found;
+        let dota_valid = self.fs_probe.dota_valid;
+        let dll_found = self.fs_probe.dll_found;
         let catalog_len = self.catalog.skins.len();
         let active_items = self.profiles[self.active_index()].skins.len();
 
@@ -498,7 +499,7 @@ impl LauncherApp {
             self.reload_catalog(ctx);
         }
         if revert {
-            self.confirm_revert = true;
+            self.modals.confirm_revert = true;
         }
     }
 }

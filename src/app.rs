@@ -16,6 +16,7 @@ use crate::theme::{self, bold_font, Icon, Kind};
 use crate::{attach, dota, gsi, job, vpk};
 
 mod dialogs;
+mod gem_dialog;
 mod hero;
 mod preview_host;
 mod settings;
@@ -109,6 +110,120 @@ impl StatusKind {
     }
 }
 
+/// Auto-update check and download/install job state.
+struct UpdateState {
+    check: Option<Receiver<Option<crate::update::Release>>>,
+    available: Option<crate::update::Release>,
+    install: Option<Receiver<crate::update::InstallEvent>>,
+    install_msg: Option<String>,
+    dismissed: bool,
+}
+
+/// Cached filesystem checks (refreshed every 2s or on path change) to avoid per-frame `stat()`.
+struct FsProbeCache {
+    probed_at: Instant,
+    dota_path: String,
+    dota_valid: bool,
+    has_dota: bool,
+    dll_found: bool,
+}
+
+impl FsProbeCache {
+    fn new(dota_path: String, has_dota: bool) -> Self {
+        let dota_valid = Path::new(&dota_path).is_file();
+        let dll_found = crate::inject::find_dll().is_some();
+        Self {
+            probed_at: Instant::now(),
+            dota_path,
+            dota_valid,
+            has_dota,
+            dll_found,
+        }
+    }
+
+    fn refresh(&mut self, dota_path: &str) {
+        if self.dota_path != dota_path || self.probed_at.elapsed() >= Duration::from_secs(2) {
+            self.dota_path = dota_path.to_string();
+            self.dota_valid = Path::new(dota_path).is_file();
+            self.has_dota = vpk::game_dir_from_exe(dota_path).is_some();
+            self.dll_found = crate::inject::find_dll().is_some();
+            self.probed_at = Instant::now();
+        }
+    }
+}
+
+/// Active catalog / hero view filters and sort state.
+struct FilterState {
+    search: String,
+    hero: String,
+    slot: String,
+    rarity: Option<String>,
+    only_selected: bool,
+    only_favorites: bool,
+    sort: SortMode,
+}
+
+impl FilterState {
+    fn new(hero: String) -> Self {
+        Self {
+            search: String::new(),
+            hero,
+            slot: String::new(),
+            rarity: None,
+            only_selected: false,
+            only_favorites: false,
+            sort: SortMode::Default,
+        }
+    }
+
+    fn any_active(&self, include_search: bool) -> bool {
+        (include_search && !self.search.is_empty())
+            || !self.hero.is_empty()
+            || !self.slot.is_empty()
+            || self.rarity.is_some()
+            || self.only_selected
+            || self.only_favorites
+    }
+
+    fn clear(&mut self) {
+        self.search.clear();
+        self.hero.clear();
+        self.slot.clear();
+        self.rarity = None;
+        self.only_selected = false;
+        self.only_favorites = false;
+    }
+}
+
+/// Open modal dialogs and their transient UI drafts.
+struct ModalState {
+    confirm_restart: bool,
+    confirm_revert: bool,
+    files_window: Option<String>,
+    gem_window: Option<String>,
+    gem_tab: GemTab,
+    gem_search: String,
+    rename_preset: Option<(usize, String, bool)>,
+    confirm_clear_preset: Option<usize>,
+    confirm_delete_preset: Option<usize>,
+}
+
+impl Default for ModalState {
+    fn default() -> Self {
+        Self {
+            confirm_restart: false,
+            confirm_revert: false,
+            files_window: None,
+            gem_window: None,
+            gem_tab: GemTab::Ethereal,
+            gem_search: String::new(),
+            rename_preset: None,
+            confirm_clear_preset: None,
+            confirm_delete_preset: None,
+        }
+    }
+}
+
 pub struct LauncherApp {
     assets: PathBuf,
     catalog: Catalog,
@@ -117,18 +232,12 @@ pub struct LauncherApp {
     profiles: Vec<Profile>,
     active: usize,
     icons: IconLoader,
-    search: String,
-    hero_filter: String,
-    slot_filter: String,
-    rarity_filter: Option<String>,
-    only_selected: bool,
+    filters: FilterState,
     status: (StatusKind, String),
     dota_running: Arc<AtomicBool>,
     game_state: (Instant, gsi::GameState),
     job: Option<Receiver<job::Msg>>,
-    confirm_restart: bool,
-    /// The "revert everything" confirmation is open.
-    confirm_revert: bool,
+    modals: ModalState,
     profiles_dirty: bool,
     /// profiles.json write time after our own last load/save; a newer one
     /// means a preset changed on disk (e.g. «SELECT» in Dota).
@@ -144,16 +253,8 @@ pub struct LauncherApp {
     hero_preview_error: Option<String>,
     /// Preview to open on the next frame (needs the GL context).
     pending_preview: Option<PreviewRequest>,
-    only_favorites: bool,
-    sort: SortMode,
     /// Files attached by the user, per item id.
     custom: config::CustomFiles,
-    /// Item whose "own files" window is open.
-    files_window: Option<String>,
-    /// Item id (or `"hero:<Hero>"` / `"hero:<Hero>|<slot>"`) whose Gems picker window is open.
-    gem_window: Option<String>,
-    gem_tab: GemTab,
-    gem_search: String,
     /// Cached Dota 2 gem socket textures (`gem_color`, `gem_color_mask`, `gem_animation`, `gem_effect`)
     /// keyed by `dota_path`.
     gem_textures: Option<(String, Option<GemTextures>)>,
@@ -171,15 +272,7 @@ pub struct LauncherApp {
     /// Letters typed on the hero picker (type-to-find) and when the last one came.
     hero_typed: String,
     hero_typed_at: Instant,
-    /// Background GitHub Releases version check.
-    update_check: Option<Receiver<Option<crate::update::Release>>>,
-    /// Newer launcher release on GitHub, if found.
-    update_available: Option<crate::update::Release>,
-    /// Background auto-update download & binary swap job.
-    update_install: Option<Receiver<crate::update::InstallEvent>>,
-    update_install_msg: Option<String>,
-    /// User dismissed the update notice for this session.
-    update_dismissed: bool,
+    update: UpdateState,
     /// Windows system tray icon.
     tray: Option<crate::tray::Tray>,
     /// Hide the launcher into the tray once the current launch job succeeds.
@@ -188,18 +281,7 @@ pub struct LauncherApp {
     heroes_only_equipped: bool,
     /// Focus the top-bar search input on the next frame (Ctrl+F).
     focus_search: bool,
-    /// Preset rename dialog: (preset index, draft name, needs initial focus).
-    rename_preset: Option<(usize, String, bool)>,
-    /// Preset index awaiting "clear all items" confirmation.
-    confirm_clear_preset: Option<usize>,
-    /// Preset index awaiting "delete preset" confirmation.
-    confirm_delete_preset: Option<usize>,
-    /// Cached filesystem checks (refreshed every 2s or on path change) to avoid per-frame `stat()`.
-    fs_probe_at: Instant,
-    cached_dota_path: String,
-    cached_dota_valid: bool,
-    cached_has_dota: bool,
-    cached_dll_found: bool,
+    fs_probe: FsProbeCache,
     /// Throttles `profiles.json` mtime checks in `update()`.
     profiles_poll: Instant,
     /// Monotonic counter incremented when `self.catalog` is reloaded.
@@ -283,6 +365,7 @@ impl LauncherApp {
                 let before = p.skins.clone();
                 crate::picks::dedupe_slots(p, &catalog);
                 cleaned |= p.skins != before;
+                cleaned |= p.normalize_keys(&catalog);
             }
             if cleaned {
                 let _ = config::save_profiles(&profiles);
@@ -335,9 +418,7 @@ impl LauncherApp {
 
         let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone()));
 
-        let initial_dota_valid = Path::new(&config.dota_path).is_file();
-        let initial_dll_found = crate::inject::find_dll().is_some();
-        let initial_dota_path = config.dota_path.clone();
+        let fs_probe = FsProbeCache::new(config.dota_path.clone(), initial_has_dota);
         let initial_rarities = (0, present_rarities(&catalog));
 
         Self {
@@ -348,17 +429,12 @@ impl LauncherApp {
             profiles,
             active,
             icons,
-            search: String::new(),
-            hero_filter,
-            slot_filter: String::new(),
-            rarity_filter: None,
-            only_selected: false,
+            filters: FilterState::new(hero_filter),
             status,
             dota_running: dota::spawn_watcher(cc.egui_ctx.clone()),
             game_state: (Instant::now() - Duration::from_secs(60), gsi::GameState::Unknown),
             job: None,
-            confirm_restart: false,
-            confirm_revert: false,
+            modals: ModalState::default(),
             profiles_dirty: false,
             profiles_seen: config::profiles_modified(),
             view,
@@ -374,13 +450,7 @@ impl LauncherApp {
                 .skip_while(|a| a != "--preview")
                 .nth(1)
                 .map(PreviewRequest::Item),
-            only_favorites: false,
-            sort: SortMode::Default,
             custom,
-            files_window: None,
-            gem_window: None,
-            gem_tab: GemTab::Ethereal,
-            gem_search: String::new(),
             gem_textures: None,
             catalog_job: None,
 
@@ -390,23 +460,18 @@ impl LauncherApp {
             hero_sets: None,
             hero_typed: String::new(),
             hero_typed_at: Instant::now(),
-            update_check: Some(crate::update::spawn_check(cc.egui_ctx.clone())),
-            update_available: None,
-            update_install: None,
-            update_install_msg: None,
-            update_dismissed: false,
+            update: UpdateState {
+                check: Some(crate::update::spawn_check(cc.egui_ctx.clone())),
+                available: None,
+                install: None,
+                install_msg: None,
+                dismissed: false,
+            },
             tray,
             hide_after_job: false,
             heroes_only_equipped: false,
             focus_search: false,
-            rename_preset: None,
-            confirm_clear_preset: None,
-            confirm_delete_preset: None,
-            fs_probe_at: Instant::now(),
-            cached_dota_path: initial_dota_path,
-            cached_dota_valid: initial_dota_valid,
-            cached_has_dota: initial_has_dota,
-            cached_dll_found: initial_dll_found,
+            fs_probe,
             profiles_poll: Instant::now(),
             catalog_rev: 0,
             cached_rarities: initial_rarities,
@@ -427,7 +492,7 @@ impl LauncherApp {
                     }
                     let _ = config::save_config(&self.config);
                 }
-                CardAction::Files => self.files_window = Some(id),
+                CardAction::Files => self.modals.files_window = Some(id),
                 CardAction::Style(n) => self.set_style(&id, n),
                 CardAction::Gem => {
                     self.open_gems_dialog(id, None);
@@ -518,14 +583,14 @@ impl LauncherApp {
     }
 
     fn poll_update(&mut self) {
-        if let Some(rx) = &self.update_check {
+        if let Some(rx) = &self.update.check {
             match rx.try_recv() {
                 Ok(rel) => {
-                    self.update_available = rel;
-                    self.update_check = None;
+                    self.update.available = rel;
+                    self.update.check = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.update_check = None;
+                    self.update.check = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -533,11 +598,11 @@ impl LauncherApp {
         let mut restart_exe: Option<std::path::PathBuf> = None;
         let mut install_err: Option<String> = None;
         let mut clear_install = false;
-        if let Some(rx) = &self.update_install {
+        if let Some(rx) = &self.update.install {
             loop {
                 match rx.try_recv() {
                     Ok(crate::update::InstallEvent::Progress(msg)) => {
-                        self.update_install_msg = Some(msg);
+                        self.update.install_msg = Some(msg);
                     }
                     Ok(crate::update::InstallEvent::ReadyToRestart(exe)) => {
                         restart_exe = Some(exe);
@@ -558,8 +623,8 @@ impl LauncherApp {
             }
         }
         if clear_install {
-            self.update_install = None;
-            self.update_install_msg = None;
+            self.update.install = None;
+            self.update.install_msg = None;
         }
         if let Some(err) = install_err {
             self.set_status(StatusKind::Error, err);
@@ -643,17 +708,11 @@ impl LauncherApp {
     }
 
     fn refresh_fs_probes(&mut self) {
-        if self.cached_dota_path != self.config.dota_path || self.fs_probe_at.elapsed() >= Duration::from_secs(2) {
-            self.cached_dota_path = self.config.dota_path.clone();
-            self.cached_dota_valid = Path::new(&self.config.dota_path).is_file();
-            self.cached_has_dota = vpk::game_dir_from_exe(&self.config.dota_path).is_some();
-            self.cached_dll_found = crate::inject::find_dll().is_some();
-            self.fs_probe_at = Instant::now();
-        }
+        self.fs_probe.refresh(&self.config.dota_path);
     }
 
     pub(crate) fn has_dota(&self) -> bool {
-        self.cached_has_dota
+        self.fs_probe.has_dota
     }
 
     pub(crate) fn rarities(&self) -> &[String] {
@@ -1047,7 +1106,7 @@ impl LauncherApp {
         if state.safe_to_close() {
             self.start_job(ctx, true);
         } else if state == gsi::GameState::Unknown {
-            self.confirm_restart = true;
+            self.modals.confirm_restart = true;
         } else {
             self.set_status(
                 StatusKind::Warn,
@@ -1230,7 +1289,7 @@ impl LauncherApp {
                             };
                             let search_resp = theme::input_ex(
                                 ui,
-                                &mut self.search,
+                                &mut self.filters.search,
                                 hint,
                                 search_w,
                                 Some(Icon::Search),
@@ -1244,7 +1303,7 @@ impl LauncherApp {
                             self.focus_search = false;
                         }
 
-                        combo(ui, "hero_filter", crate::tr!("Все герои", "All heroes"), hero_w, &mut self.hero_filter, &heroes, |h| {
+                        combo(ui, "hero_filter", crate::tr!("Все герои", "All heroes"), hero_w, &mut self.filters.hero, &heroes, |h| {
                             if h == NO_HERO {
                                 crate::tr!("Без героя (общие)", "No hero (general)").to_string()
                             } else {
@@ -1252,18 +1311,12 @@ impl LauncherApp {
                             }
                         });
                         if self.view == View::Catalog {
-                            combo(ui, "slot_filter", crate::tr!("Все слоты", "All slots"), slot_w, &mut self.slot_filter, &slots, |s| {
+                            combo(ui, "slot_filter", crate::tr!("Все слоты", "All slots"), slot_w, &mut self.filters.slot, &slots, |s| {
                                 catalog::slot_label(s)
                             });
                         }
 
-                        let any_filter = (show_search && !self.search.is_empty())
-                            || !self.hero_filter.is_empty()
-                            || !self.slot_filter.is_empty()
-                            || self.rarity_filter.is_some()
-                            || self.only_selected
-                            || self.only_favorites
-                            || self.heroes_only_equipped;
+                        let any_filter = self.filters.any_active(show_search) || self.heroes_only_equipped;
                         let reset = |ui: &mut egui::Ui| {
                             if narrow {
                                 theme::icon_button(ui, Icon::Close, "")
@@ -1272,12 +1325,7 @@ impl LauncherApp {
                             }
                         };
                         if any_filter && reset(ui).on_hover_text(crate::tr!("Сбросить все фильтры", "Reset all filters")).clicked() {
-                            self.search.clear();
-                            self.hero_filter.clear();
-                            self.slot_filter.clear();
-                            self.rarity_filter = None;
-                            self.only_selected = false;
-                            self.only_favorites = false;
+                            self.filters.clear();
                             self.heroes_only_equipped = false;
                         }
                     }
@@ -1349,7 +1397,7 @@ impl LauncherApp {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let memory = self.config.memory_swap;
-                        let dll_found = self.cached_dll_found;
+                        let dll_found = self.fs_probe.dll_found;
                         // Subtle mode pill showing active swap mode; clicking opens Settings.
                         let (mode_icon, mode_text, mode_color) = if memory {
                             if dll_found {
@@ -1536,9 +1584,9 @@ impl LauncherApp {
     fn central(&mut self, ctx: &egui::Context) {
         let gem_textures = self.ensure_gem_textures(ctx);
         let selected = self.selected_ids();
-        let query = self.search.trim().to_lowercase();
-        let rarity = self.rarity_filter.clone();
-        let only_selected = self.only_selected;
+        let query = self.filters.search.trim().to_lowercase();
+        let rarity = self.filters.rarity.clone();
+        let only_selected = self.filters.only_selected;
 
         let mut events: Vec<(String, CardAction)> = Vec::new();
         let mut want_reload = false;
@@ -1556,13 +1604,13 @@ impl LauncherApp {
             .clone()
             .unwrap_or_else(|| crate::tr!("catalog.json пуст", "catalog.json is empty").to_string());
 
-        let sort = self.sort;
-        let only_fav = self.only_favorites;
+        let sort = self.filters.sort;
+        let only_fav = self.filters.only_favorites;
         let filter_key = CatalogFilterKey {
             catalog_rev: self.catalog_rev,
             query: query.clone(),
-            hero: self.hero_filter.clone(),
-            slot: self.slot_filter.clone(),
+            hero: self.filters.hero.clone(),
+            slot: self.filters.slot.clone(),
             rarity: rarity.clone(),
             only_selected,
             only_favorites: only_fav,
@@ -1572,8 +1620,8 @@ impl LauncherApp {
         };
         let cache_hit = self.catalog_cache.as_ref().is_some_and(|(k, _)| *k == filter_key);
         if !cache_hit {
-            let hero = &self.hero_filter;
-            let slot = &self.slot_filter;
+            let hero = &self.filters.hero;
+            let slot = &self.filters.slot;
             let favorites = &self.config.favorites;
             let mut filtered: Vec<(usize, &Skin)> = self
                 .catalog
@@ -1710,7 +1758,22 @@ impl LauncherApp {
                                         gem_palette,
                                         ethereal_list,
                                     );
-                                    let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), true);
+                                    let action = draw_card(
+                                        ui,
+                                        &CardDrawCtx {
+                                            skin,
+                                            is_selected,
+                                            is_fav,
+                                            tex: tex.as_ref(),
+                                            w: card_w,
+                                            can_3d,
+                                            styles,
+                                            style,
+                                            gem: &gem_badge,
+                                            gem_textures: gem_textures.as_ref(),
+                                            show_meta: true,
+                                        },
+                                    );
                                     if action != CardAction::None {
                                         events.push((skin.id.clone(), action));
                                     }
@@ -1723,16 +1786,16 @@ impl LauncherApp {
 
         self.handle_card_events(events);
         if toggle_only_fav {
-            self.only_favorites = !self.only_favorites;
+            self.filters.only_favorites = !self.filters.only_favorites;
         }
         if let Some(s) = new_sort {
-            self.sort = s;
+            self.filters.sort = s;
         }
         if let Some(r) = new_rarity {
-            self.rarity_filter = r;
+            self.filters.rarity = r;
         }
         if toggle_only_selected {
-            self.only_selected = !self.only_selected;
+            self.filters.only_selected = !self.filters.only_selected;
         }
         if want_open {
             self.open_assets_folder();
@@ -1797,8 +1860,8 @@ impl eframe::App for LauncherApp {
         }
 
         // Remember the hero for the next start.
-        if self.config.ui_hero != self.hero_filter {
-            self.config.ui_hero = self.hero_filter.clone();
+        if self.config.ui_hero != self.filters.hero {
+            self.config.ui_hero = self.filters.hero.clone();
             let _ = config::save_config(&self.config);
         }
 
@@ -1890,110 +1953,7 @@ fn same_item_table(dota_exe: &str) -> bool {
     let Some(dir) = crate::vpk::game_dir_from_exe(dota_exe) else { return false };
     let Ok(game) = crate::gamedata::raw_table(&dir) else { return false };
     let Ok(made) = std::fs::read(config::app_dir().join("cache").join("items_game.txt")) else { return false };
-    catalog_items_hash(&game) == catalog_items_hash(&made)
-}
-
-fn catalog_items_hash(raw: &[u8]) -> u64 {
-    const KEEP: [&[u8]; 6] = [
-        b"\"name\"",
-        b"\"prefab\"",
-        b"\"item_slot\"",
-        b"\"item_rarity\"",
-        b"\"model_player\"",
-        b"\"image_inventory\"",
-    ];
-    const SKIP_PREFABS: [&[u8]; 7] = [
-        b"sticker",
-        b"player_card",
-        b"league",
-        b"ticket",
-        b"fantasy",
-        b"autograph",
-        b"pennant",
-    ];
-    let mut h: u64 = 0xcbf29ce484222325;
-    let feed = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(0x100000001b3);
-        }
-        *h ^= 0xff;
-        *h = h.wrapping_mul(0x100000001b3);
-    };
-
-    let mut section: u8 = 0; // 1 = items, 2 = attribute_controlled_attached_particles
-    let mut depth: usize = 0;
-    let mut cur_id: Option<&[u8]> = None;
-    let mut fields: [Option<&[u8]>; 6] = [None; 6];
-    let flush_item = |h: &mut u64, cur_id: &mut Option<&[u8]>, fields: &mut [Option<&[u8]>; 6]| {
-        if let Some(id) = cur_id.take() {
-            let skip = fields[1].is_some_and(|prefab| {
-                SKIP_PREFABS.iter().any(|pat| prefab.windows(pat.len()).any(|w| w.eq_ignore_ascii_case(pat)))
-            });
-            if !skip {
-                feed(h, id);
-                for f in fields.iter().flatten() {
-                    feed(h, f);
-                }
-            }
-        }
-        *fields = [None; 6];
-    };
-
-    for raw_line in raw.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let s = line.trim_ascii();
-        if s.is_empty() || s.starts_with(b"//") {
-            continue;
-        }
-        if section == 0 {
-            if line == b"\t\"items\"" {
-                section = 1;
-                depth = 0;
-            } else if line == b"\t\"attribute_controlled_attached_particles\"" {
-                section = 2;
-                depth = 0;
-            }
-            continue;
-        }
-        if s == b"{" {
-            depth += 1;
-            continue;
-        }
-        if s == b"}" {
-            if depth == 0 {
-                section = 0;
-                continue;
-            }
-            depth -= 1;
-            if section == 1 && depth == 1 {
-                flush_item(&mut h, &mut cur_id, &mut fields);
-            }
-            if depth == 0 {
-                if section == 1 {
-                    flush_item(&mut h, &mut cur_id, &mut fields);
-                }
-                section = 0;
-            }
-            continue;
-        }
-        if section == 1 {
-            if depth == 1 && line.starts_with(b"\t\t\"") && s.ends_with(b"\"") {
-                flush_item(&mut h, &mut cur_id, &mut fields);
-                cur_id = Some(s);
-            } else if depth == 2 && cur_id.is_some() {
-                for (i, k) in KEEP.iter().enumerate() {
-                    if s.starts_with(k) {
-                        fields[i] = Some(s);
-                        break;
-                    }
-                }
-            }
-        } else if section == 2 && depth == 1 && s.starts_with(b"\"") && s.ends_with(b"\"") {
-            feed(&mut h, s);
-        }
-    }
-    h
+    catalog::items_hash(&game) == catalog::items_hash(&made)
 }
 
 /// Tries every candidate location; if nothing exists, seeds the demo catalog

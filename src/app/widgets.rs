@@ -1056,23 +1056,36 @@ pub(super) fn gem_color_tile(
     resp
 }
 
+pub(super) struct CardDrawCtx<'a> {
+    pub(super) skin: &'a Skin,
+    pub(super) is_selected: bool,
+    pub(super) is_fav: bool,
+    pub(super) tex: Option<&'a egui::TextureHandle>,
+    pub(super) w: f32,
+    pub(super) can_3d: bool,
+    pub(super) styles: &'a [String],
+    pub(super) style: u32,
+    pub(super) gem: &'a CardGemBadge,
+    pub(super) gem_textures: Option<&'a GemTextures>,
+    pub(super) show_meta: bool,
+}
+
 /// One item card. Clicking the card toggles it; the "3D" badge opens the preview,
 /// the star toggles favourite, right click opens a menu.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_card(
-    ui: &mut egui::Ui,
-    skin: &Skin,
-    is_selected: bool,
-    is_fav: bool,
-    tex: Option<&egui::TextureHandle>,
-    w: f32,
-    can_3d: bool,
-    styles: &[String],
-    style: u32,
-    gem: &CardGemBadge,
-    gem_textures: Option<&GemTextures>,
-    show_meta: bool,
-) -> CardAction {
+pub(super) fn draw_card(ui: &mut egui::Ui, c: &CardDrawCtx<'_>) -> CardAction {
+    let CardDrawCtx {
+        skin,
+        is_selected,
+        is_fav,
+        tex,
+        w,
+        can_3d,
+        styles,
+        style,
+        gem,
+        gem_textures,
+        show_meta,
+    } = *c;
     let card_h = if show_meta { CARD_H } else { CARD_H_COMPACT };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, card_h), Sense::click());
     if !ui.is_rect_visible(rect) {

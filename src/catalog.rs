@@ -560,3 +560,108 @@ pub fn slot_label(slot: &str) -> String {
     }
     s
 }
+
+/// Stable FNV-1a hash of catalog-relevant definitions in `items_game.txt`.
+/// Ignores non-catalog metadata (prices, dates, stickers/tickets/leagues).
+pub fn items_hash(raw: &[u8]) -> u64 {
+    const KEEP: [&[u8]; 6] = [
+        b"\"name\"",
+        b"\"prefab\"",
+        b"\"item_slot\"",
+        b"\"item_rarity\"",
+        b"\"model_player\"",
+        b"\"image_inventory\"",
+    ];
+    const SKIP_PREFABS: [&[u8]; 7] = [
+        b"sticker",
+        b"player_card",
+        b"league",
+        b"ticket",
+        b"fantasy",
+        b"autograph",
+        b"pennant",
+    ];
+    let mut h: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+
+    let mut section: u8 = 0; // 1 = items, 2 = attribute_controlled_attached_particles
+    let mut depth: usize = 0;
+    let mut cur_id: Option<&[u8]> = None;
+    let mut fields: [Option<&[u8]>; 6] = [None; 6];
+    let flush_item = |h: &mut u64, cur_id: &mut Option<&[u8]>, fields: &mut [Option<&[u8]>; 6]| {
+        if let Some(id) = cur_id.take() {
+            let skip = fields[1].is_some_and(|prefab| {
+                SKIP_PREFABS.iter().any(|pat| prefab.windows(pat.len()).any(|w| w.eq_ignore_ascii_case(pat)))
+            });
+            if !skip {
+                feed(h, id);
+                for f in fields.iter().flatten() {
+                    feed(h, f);
+                }
+            }
+        }
+        *fields = [None; 6];
+    };
+
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let s = line.trim_ascii();
+        if s.is_empty() || s.starts_with(b"//") {
+            continue;
+        }
+        if section == 0 {
+            if line == b"\t\"items\"" {
+                section = 1;
+                depth = 0;
+            } else if line == b"\t\"attribute_controlled_attached_particles\"" {
+                section = 2;
+                depth = 0;
+            }
+            continue;
+        }
+        if s == b"{" {
+            depth += 1;
+            continue;
+        }
+        if s == b"}" {
+            if depth == 0 {
+                section = 0;
+                continue;
+            }
+            depth -= 1;
+            if section == 1 && depth == 1 {
+                flush_item(&mut h, &mut cur_id, &mut fields);
+            }
+            if depth == 0 {
+                if section == 1 {
+                    flush_item(&mut h, &mut cur_id, &mut fields);
+                }
+                section = 0;
+            }
+            continue;
+        }
+        if section == 1 {
+            if depth == 1 && line.starts_with(b"\t\t\"") && s.ends_with(b"\"") {
+                flush_item(&mut h, &mut cur_id, &mut fields);
+                cur_id = Some(s);
+            } else if depth == 2 && cur_id.is_some() {
+                for (i, k) in KEEP.iter().enumerate() {
+                    if s.starts_with(k) {
+                        fields[i] = Some(s);
+                        break;
+                    }
+                }
+            }
+        } else if section == 2 && depth == 1 && s.starts_with(b"\"") && s.ends_with(b"\"") {
+            feed(&mut h, s);
+        }
+    }
+    h
+}

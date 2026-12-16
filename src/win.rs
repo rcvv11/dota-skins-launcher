@@ -21,14 +21,39 @@ struct PROCESSENTRY32W {
     szExeFile: [u16; 260],
 }
 
+#[repr(C)]
+struct MODULEENTRY32W {
+    dwSize: u32,
+    th32ModuleID: u32,
+    th32ProcessID: u32,
+    GlblcntUsage: u32,
+    ProccntUsage: u32,
+    modBaseAddr: *mut u8,
+    modBaseSize: u32,
+    hModule: isize,
+    szModule: [u16; 256],
+    szExePath: [u16; 260],
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
     fn Process32FirstW(snap: isize, entry: *mut PROCESSENTRY32W) -> i32;
     fn Process32NextW(snap: isize, entry: *mut PROCESSENTRY32W) -> i32;
+    fn Module32FirstW(snap: isize, entry: *mut MODULEENTRY32W) -> i32;
+    fn Module32NextW(snap: isize, entry: *mut MODULEENTRY32W) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn TerminateProcess(h: isize, code: u32) -> i32;
+    fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    fn GetUserDefaultUILanguage() -> u16;
+    fn GetTickCount64() -> u64;
+    fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -431,5 +456,102 @@ pub fn wait_for_process_exit(pid: u32) -> bool {
         let _ = WaitForSingleObject(h, INFINITE);
         CloseHandle(h);
         true
+    }
+}
+
+/// Atomically replaces `dst` with `src` using `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
+pub fn move_file_replace(src: &std::path::Path, dst: &std::path::Path) -> Result<(), std::io::Error> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let wide_path = |p: &std::path::Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let s = wide_path(src);
+    let d = wide_path(dst);
+    let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0 };
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Returns the user's default Windows UI language identifier (`LANGID`).
+pub fn user_default_ui_language() -> u16 {
+    unsafe { GetUserDefaultUILanguage() }
+}
+
+/// Milliseconds elapsed since system boot (`GetTickCount64`).
+pub fn tick_count_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// Returns the Windows `System32` directory path, if available.
+pub fn system_directory() -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+/// Fills `buf` with cryptographically strong random bytes via CNG (`BCryptGenRandom`).
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let Ok(len) = u32::try_from(buf.len()) else { return false };
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+
+/// Checks via a Toolhelp module snapshot whether `module_name` is loaded in `pid`.
+pub fn is_module_loaded(pid: u32, module_name: &str) -> bool {
+    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+    const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+    const ERROR_BAD_LENGTH: u32 = 24;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    unsafe {
+        let mut snap = INVALID_HANDLE_VALUE;
+        for _ in 0..8 {
+            snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            if snap != INVALID_HANDLE_VALUE {
+                break;
+            }
+            if GetLastError() != ERROR_BAD_LENGTH {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut me: MODULEENTRY32W = std::mem::zeroed();
+        me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        let mut found = false;
+        if Module32FirstW(snap, &mut me) != 0 {
+            loop {
+                let len = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
+                let name = String::from_utf16_lossy(&me.szModule[..len]);
+                if name.eq_ignore_ascii_case(module_name) {
+                    found = true;
+                    break;
+                }
+                if Module32NextW(snap, &mut me) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MODULEENTRY32W;
+
+    #[test]
+    fn module_entry_layout_matches_win64() {
+        assert_eq!(std::mem::size_of::<MODULEENTRY32W>(), 1080);
     }
 }

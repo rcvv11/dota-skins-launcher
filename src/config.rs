@@ -116,9 +116,84 @@ pub struct Profile {
     #[serde(default)]
     pub ability_effects: std::collections::BTreeMap<String, String>,
     /// Regular hero items equipped into a persona slot via `CanEquipFromSlotType`
-    /// (`"{hero}|{persona_slot}"` -> catalog item id, e.g. `"Axe|weapon_persona_1"`).
+    /// (`"{hero}|{persona_slot}"` -> catalog item id).
     #[serde(default)]
     pub persona_items: std::collections::BTreeMap<String, String>,
+}
+
+impl Profile {
+    /// Migrates legacy item-name keys in `gems`, `kinetic_gems`, and `ethereal_gems`
+    /// to canonical `skin.id` keys using `catalog`. Preserves `"hero:..."` keys and
+    /// gives precedence to already-migrated `skin.id` entries.
+    pub fn normalize_keys(&mut self, catalog: &crate::catalog::Catalog) -> bool {
+        if catalog.skins.is_empty() {
+            return false;
+        }
+        let worn: std::collections::HashSet<&str> = self.skins.iter().map(String::as_str).collect();
+        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for s in &catalog.skins {
+            let prefer = worn.contains(s.id.as_str());
+            by_name
+                .entry(s.name.as_str())
+                .and_modify(|existing| {
+                    if prefer && !worn.contains(*existing) {
+                        *existing = s.id.as_str();
+                    }
+                })
+                .or_insert(s.id.as_str());
+        }
+        let resolve = |key: &str| -> Option<String> {
+            if key.starts_with("hero:") || catalog.get(key).is_some() {
+                return None;
+            }
+            by_name.get(key).filter(|&&id| id != key).map(|&id| id.to_string())
+        };
+
+        let mut changed = false;
+
+        let gem_moves: Vec<(String, String)> = self
+            .gems
+            .keys()
+            .filter_map(|k| resolve(k).map(|id| (k.clone(), id)))
+            .collect();
+        for (old, id) in gem_moves {
+            if let Some(val) = self.gems.remove(&old) {
+                self.gems.entry(id).or_insert(val);
+                changed = true;
+            }
+        }
+
+        let eth_moves: Vec<(String, String)> = self
+            .ethereal_gems
+            .keys()
+            .filter_map(|k| resolve(k).map(|id| (k.clone(), id)))
+            .collect();
+        for (old, id) in eth_moves {
+            if let Some(val) = self.ethereal_gems.remove(&old) {
+                self.ethereal_gems.entry(id).or_insert(val);
+                changed = true;
+            }
+        }
+
+        let kin_moves: Vec<(String, String)> = self
+            .kinetic_gems
+            .keys()
+            .filter_map(|k| resolve(k).map(|id| (k.clone(), id)))
+            .collect();
+        for (old, id) in kin_moves {
+            if let Some(vals) = self.kinetic_gems.remove(&old) {
+                let dst = self.kinetic_gems.entry(id).or_default();
+                for v in vals {
+                    if !dst.contains(&v) {
+                        dst.push(v);
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        changed
+    }
 }
 
 /// %APPDATA%\dota-skins
@@ -238,15 +313,7 @@ pub fn save_profiles(profiles: &[Profile]) -> Result<(), String> {
 /// Atomically replaces `path` via write -> sync_all -> MoveFileExW(MOVEFILE_REPLACE_EXISTING).
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -256,20 +323,7 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
 
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-    };
-    let src = wide(&tmp);
-    let dst = wide(path);
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) != 0
-    };
-    if !ok {
-        let err = std::io::Error::last_os_error();
+    if let Err(err) = crate::win::move_file_replace(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err.to_string());
     }
@@ -454,5 +508,41 @@ mod tests {
         assert_eq!(last_quoted("\"path\"\t\t\"\""), None);
         assert_eq!(last_quoted("\"buildid\"\t\t\"\""), None);
         assert_eq!(last_quoted("\"onlykey\""), None);
+    }
+
+    #[test]
+    fn profile_normalize_keys_migrates_legacy_names_and_preserves_hero_keys() {
+        use super::{EtherealPick, EtherealTarget, Profile};
+        use crate::catalog::{Catalog, Skin};
+
+        let mut catalog = Catalog::default();
+        catalog.skins.push(Skin {
+            id: "1001".into(),
+            name: "Item Alpha".into(),
+            hero: "Hero A".into(),
+            slot: "weapon".into(),
+            index: Some(1001),
+            ..Skin::default()
+        });
+        catalog.rebuild_index();
+
+        let mut p = Profile::default();
+        p.skins.push("1001".into());
+        p.gems.insert("Item Alpha".into(), "ColorOne".into());
+        p.ethereal_gems.insert(
+            "Item Alpha".into(),
+            EtherealPick { effect: 42, color: None, target: EtherealTarget::Item },
+        );
+        p.kinetic_gems.insert("Item Alpha".into(), vec![7, 8]);
+        p.kinetic_gems.insert("1001".into(), vec![8, 9]);
+        p.kinetic_gems.insert("hero:Hero A".into(), vec![10]);
+
+        assert!(p.normalize_keys(&catalog));
+        assert_eq!(p.gems.get("1001").map(String::as_str), Some("ColorOne"));
+        assert!(!p.gems.contains_key("Item Alpha"));
+        assert_eq!(p.ethereal_gems.get("1001").map(|e| e.effect), Some(42));
+        assert_eq!(p.kinetic_gems.get("1001"), Some(&vec![8, 9, 7]));
+        assert_eq!(p.kinetic_gems.get("hero:Hero A"), Some(&vec![10]));
+        assert!(!p.normalize_keys(&catalog));
     }
 }

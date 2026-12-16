@@ -56,16 +56,6 @@ struct ApiRelease {
     assets: Vec<ApiAsset>,
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
-}
-
-#[link(name = "bcrypt")]
-extern "system" {
-    fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
-}
-
 /// Removes `.old` backup binaries left behind by a previous self-update.
 pub fn cleanup_old_files() {
     let Ok(exe) = std::env::current_exe() else { return };
@@ -363,17 +353,8 @@ fn create_private_stage_dir(parent: &Path) -> Result<PathBuf, String> {
 }
 
 fn random_hex_16() -> String {
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     let mut bytes = [0u8; 16];
-    let ok = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            bytes.as_mut_ptr(),
-            bytes.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        ) == 0
-    };
-    if !ok {
+    if !crate::win::random_bytes(&mut bytes) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -390,12 +371,8 @@ fn random_hex_16() -> String {
 }
 
 fn system32_dir() -> Result<PathBuf, String> {
-    let mut buf = [0u16; 260];
-    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 || (len as usize) >= buf.len() {
-        return Err(crate::tr!("Не удалось определить папку System32", "Failed to locate System32").into());
-    }
-    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    crate::win::system_directory()
+        .ok_or_else(|| crate::tr!("Не удалось определить папку System32", "Failed to locate System32").into())
 }
 
 /// Validates both Central Directory and Local File Headers before extraction:

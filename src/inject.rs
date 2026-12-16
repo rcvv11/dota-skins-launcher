@@ -113,24 +113,6 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 const WAIT_OBJECT_0: u32 = 0;
-const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
-const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
-const ERROR_BAD_LENGTH: u32 = 24;
-const INVALID_HANDLE_VALUE: isize = -1;
-
-#[repr(C)]
-struct MODULEENTRY32W {
-    dwSize: u32,
-    th32ModuleID: u32,
-    th32ProcessID: u32,
-    GlblcntUsage: u32,
-    ProccntUsage: u32,
-    modBaseAddr: *mut u8,
-    modBaseSize: u32,
-    hModule: isize,
-    szModule: [u16; 256],
-    szExePath: [u16; 260],
-}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -150,9 +132,6 @@ extern "system" {
         tid: *mut u32,
     ) -> isize;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
-    fn Module32FirstW(snap: isize, me: *mut MODULEENTRY32W) -> i32;
-    fn Module32NextW(snap: isize, me: *mut MODULEENTRY32W) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetLastError() -> u32;
 }
@@ -162,43 +141,6 @@ struct Handle(isize);
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
-    }
-}
-
-/// Checks via module snapshot whether `dll_name` is actually loaded in `pid`.
-/// Avoids x64 `GetExitCodeThread` 32-bit truncation of 64-bit `HMODULE` handles.
-fn is_module_loaded(pid: u32, dll_name: &str) -> bool {
-    unsafe {
-        let mut snap = INVALID_HANDLE_VALUE;
-        for _ in 0..8 {
-            snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-            if snap != INVALID_HANDLE_VALUE {
-                break;
-            }
-            if GetLastError() != ERROR_BAD_LENGTH {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if snap == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let _snap = Handle(snap);
-        let mut me: MODULEENTRY32W = std::mem::zeroed();
-        me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        if Module32FirstW(snap, &mut me) == 0 {
-            return false;
-        }
-        loop {
-            let len = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
-            let name = String::from_utf16_lossy(&me.szModule[..len]);
-            if name.eq_ignore_ascii_case(dll_name) {
-                return true;
-            }
-            if Module32NextW(snap, &mut me) == 0 {
-                return false;
-            }
-        }
     }
 }
 
@@ -246,7 +188,7 @@ pub fn inject(pid: u32, dll: &Path) -> Result<(), String> {
                 safe_to_free = false;
                 return Err(crate::tr!("dota2.exe не загрузила DLL за 15 с", "dota2.exe did not load the DLL in 15 s").into());
             }
-            if !is_module_loaded(pid, dll_name) {
+            if !win::is_module_loaded(pid, dll_name) {
                 return Err(crate::trf!("dota2.exe не смогла загрузить {}", "dota2.exe could not load {}", dll.display()));
             }
             Ok(())
@@ -278,21 +220,11 @@ pub fn launch_and_inject(dota_exe: &str, args: &str, step: &dyn Fn(&str)) -> Res
 /// only inject if `changer.dll` is not already loaded (e.g. Dota was started without the launcher).
 pub fn apply_to_running() -> Result<String, String> {
     let pid = *win::find_processes("dota2.exe").first().ok_or(crate::tr!("dota2.exe уже не запущена", "dota2.exe is no longer running"))?;
-    if !is_module_loaded(pid, DLL_NAME) {
+    if !win::is_module_loaded(pid, DLL_NAME) {
         let dll = find_dll().ok_or_else(|| crate::trf!("не найден {DLL_NAME} рядом с лаунчером", "{DLL_NAME} not found next to the launcher"))?;
         inject(pid, &dll)?;
     }
     Ok(crate::tr!("Применено без перезапуска: модели, которые уже загружены, сменятся со следующей загрузки \
         героя (например, в следующем матче)", "Applied without a restart: models already loaded change on the hero's next load (the next match, say)")
         .into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::MODULEENTRY32W;
-
-    #[test]
-    fn module_entry_layout_matches_win64() {
-        assert_eq!(std::mem::size_of::<MODULEENTRY32W>(), 1080);
-    }
 }

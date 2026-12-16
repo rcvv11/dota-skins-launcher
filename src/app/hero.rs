@@ -104,10 +104,10 @@ impl LauncherApp {
     pub(super) fn heroes_central(&mut self, ctx: &egui::Context, gl: Option<&Arc<eframe::glow::Context>>) {
         self.icons.begin_frame(ctx);
         crate::ability_fx::load_in_background(self.config.dota_path.clone(),ctx.clone());
-        if self.hero_filter.is_empty() {
+        if self.filters.hero.is_empty() {
             self.hero_picker(ctx);
         } else {
-            let hero = self.hero_filter.clone();
+            let hero = self.filters.hero.clone();
             self.hero_slots(ctx, &hero, gl);
         }
     }
@@ -320,7 +320,7 @@ impl LauncherApp {
             self.clear_hero_items(&h);
         }
         if let Some(h) = picked {
-            self.hero_filter = h;
+            self.filters.hero = h;
             self.hero_slot = None;
         }
     }
@@ -378,7 +378,7 @@ impl LauncherApp {
     fn hero_slots(&mut self, ctx: &egui::Context, hero: &str, gl: Option<&Arc<eframe::glow::Context>>) {
         let gem_textures = self.ensure_gem_textures(ctx);
         let selected = self.selected_ids();
-        let rarity = self.rarity_filter.clone();
+        let rarity = self.filters.rarity.clone();
 
         let all_skins: Vec<&Skin> = self.catalog.skins.iter().filter(|s| belongs(s, hero)).collect();
         let has_persona = all_skins.iter().any(|s| is_persona_slot(&s.slot));
@@ -484,7 +484,7 @@ impl LauncherApp {
                     if !has_any {
                         return None;
                     }
-                    sort_skins(&mut list, self.sort);
+                    sort_skins(&mut list, self.filters.sort);
                     Some((info, list))
                 })
                 .collect()
@@ -582,7 +582,7 @@ impl LauncherApp {
             .into_iter()
             .filter(|s| rarity.as_ref().map_or(true, |r| s.rarity == *r))
             .collect();
-        let sort = self.sort;
+        let sort = self.filters.sort;
         sort_skins(&mut options, sort);
         let current = equipped(&active_slot).map(|s| s.id.clone());
         let rarities = self.rarities().to_vec();
@@ -975,7 +975,22 @@ impl LauncherApp {
                                             gem_palette,
                                             ethereal_list,
                                         );
-                                        let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), false);
+                                        let action = draw_card(
+                                            ui,
+                                            &CardDrawCtx {
+                                                skin,
+                                                is_selected,
+                                                is_fav,
+                                                tex: tex.as_ref(),
+                                                w: card_w,
+                                                can_3d,
+                                                styles,
+                                                style,
+                                                gem: &gem_badge,
+                                                gem_textures: gem_textures.as_ref(),
+                                                show_meta: false,
+                                            },
+                                        );
                                         match action {
                                             CardAction::Toggle => {
                                                 let next = if is_selected { None } else { Some(skin.id.clone()) };
@@ -1004,7 +1019,22 @@ impl LauncherApp {
                                     let visible = ui.is_rect_visible(Rect::from_min_size(probe.min, egui::vec2(card_w, CARD_H_COMPACT)));
                                     let tex = if visible { icons.get(&card.id, card.icon.as_deref(), None) } else { None };
                                     let no_gem = CardGemBadge::default();
-                                    let action = draw_card(ui, card, set_worn(members), false, tex.as_ref(), card_w, false, &[], 0, &no_gem, gem_textures.as_ref(), false);
+                                    let action = draw_card(
+                                        ui,
+                                        &CardDrawCtx {
+                                            skin: card,
+                                            is_selected: set_worn(members),
+                                            is_fav: false,
+                                            tex: tex.as_ref(),
+                                            w: card_w,
+                                            can_3d: false,
+                                            styles: &[],
+                                            style: 0,
+                                            gem: &no_gem,
+                                            gem_textures: gem_textures.as_ref(),
+                                            show_meta: false,
+                                        },
+                                    );
                                     if action == CardAction::Toggle {
                                         set_events.push((card.name.clone(), members.clone()));
                                     }
@@ -1057,7 +1087,22 @@ impl LauncherApp {
                                     gem_palette,
                                     ethereal_list,
                                 );
-                                let action = draw_card(ui, skin, is_selected, is_fav, tex.as_ref(), card_w, can_3d, styles, style, &gem_badge, gem_textures.as_ref(), false);
+                                let action = draw_card(
+                                    ui,
+                                    &CardDrawCtx {
+                                        skin,
+                                        is_selected,
+                                        is_fav,
+                                        tex: tex.as_ref(),
+                                        w: card_w,
+                                        can_3d,
+                                        styles,
+                                        style,
+                                        gem: &gem_badge,
+                                        gem_textures: gem_textures.as_ref(),
+                                        show_meta: false,
+                                    },
+                                );
                                 match action {
                                     CardAction::Toggle if is_cross => {
                                         persona_toggles.push((active_slot.clone(), skin.id.clone()));
@@ -1070,59 +1115,73 @@ impl LauncherApp {
                         ui.add_space(CARD_GAP);
                     }
             };
-            let mut draw_model = |ui: &mut egui::Ui, height: f32| {
-                let width=ui.available_width();
-                if let Some(preview)=hero_preview.as_mut() {
-                    preview.show_inline(ui,gl,egui::vec2(width,height));
-                } else {
-                    let (rect,_)=ui.allocate_exact_size(egui::vec2(width,height),Sense::hover());
-                    ui.painter().rect_filled(rect,Rounding::same(theme::R_MD),theme::BG_DEEP);
-                    let message=hero_preview_error.unwrap_or(crate::tr!("Модель героя недоступна", "Hero model unavailable"));
-                    let text=theme::galley(ui,message,egui::FontId::proportional(12.5),theme::TEXT_DIM,(width-32.0).max(1.0));
-                    ui.painter().galley(rect.center()-text.size()*0.5,text,theme::TEXT_DIM);
-                }
-            };
             let width=ui.available_width();
             if hero!=NO_HERO && width>=760.0 {
                 let height=(ui.available_height()-8.0).max(1.0);
                 let model_width=(width*0.36).clamp(280.0,430.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x=16.0;
-                    ui.allocate_ui_with_layout(egui::vec2(model_width,height),egui::Layout::top_down(egui::Align::Min),|ui|draw_model(ui,height));
+                    ui.allocate_ui_with_layout(egui::vec2(model_width,height),egui::Layout::top_down(egui::Align::Min),|ui| {
+                        draw_hero_model_pane(ui, hero_preview.as_mut(), hero_preview_error, gl, height);
+                    });
                     ui.allocate_ui_with_layout(egui::vec2(width-model_width-16.0,height),egui::Layout::top_down(egui::Align::Min),|ui| {
                         egui::ScrollArea::vertical().id_salt("hero_slots_page").auto_shrink([false,false]).show(ui,&mut draw_items);
                     });
                 });
             } else {
                 egui::ScrollArea::vertical().id_salt("hero_slots_page").auto_shrink([false,false]).show(ui,|ui| {
-                    if hero!=NO_HERO { draw_model(ui,340.0);ui.add_space(16.0); }
+                    if hero!=NO_HERO {
+                        draw_hero_model_pane(ui, hero_preview.as_mut(), hero_preview_error, gl, 340.0);
+                        ui.add_space(16.0);
+                    }
                     draw_items(ui);
                 });
             }
         });
 
-        if back {
-            self.hero_filter.clear();
+        self.apply_hero_slot_events(
+            hero,
+            HeroSlotEvents {
+                back,
+                switch_persona,
+                new_slot,
+                new_rarity,
+                clear_hero,
+                open_gem_req,
+                clear_all_ability_fx,
+                ability_fx_events,
+                toggles,
+                persona_toggles,
+                set_events,
+                events,
+                new_sort,
+            },
+        );
+    }
+
+    fn apply_hero_slot_events(&mut self, hero: &str, ev: HeroSlotEvents) {
+        if ev.back {
+            self.filters.hero.clear();
             self.hero_slot = None;
             self.hero_persona = false;
         }
-        if let Some(p) = switch_persona {
+        if let Some(p) = ev.switch_persona {
             self.hero_persona = p;
             self.hero_slot = None;
         }
-        if let Some(s) = new_slot {
+        if let Some(s) = ev.new_slot {
             self.hero_slot = Some(s);
         }
-        if let Some(r) = new_rarity {
-            self.rarity_filter = r;
+        if let Some(r) = ev.new_rarity {
+            self.filters.rarity = r;
         }
-        if clear_hero {
+        if ev.clear_hero {
             self.clear_hero_items(hero);
         }
-        if let Some((id, tab)) = open_gem_req {
+        if let Some((id, tab)) = ev.open_gem_req {
             self.open_gems_dialog(id, tab);
         }
-        if clear_all_ability_fx {
+        if ev.clear_all_ability_fx {
             let idx = self.active_index();
             let prefix = format!("{hero}|");
             self.profiles[idx].ability_effects.retain(|k, _| !k.starts_with(&prefix));
@@ -1136,16 +1195,14 @@ impl LauncherApp {
                 ),
             );
         }
-        for (slot, next) in ability_fx_events {
+        for (slot, next) in ev.ability_fx_events {
             let idx = self.active_index();
             let key = crate::ability_fx::key(hero, slot);
             match next {
                 Some(id) => {
                     let name = self
                         .catalog
-                        .skins
-                        .iter()
-                        .find(|s| s.id == id)
+                        .get(&id)
                         .map(|s| s.name.clone())
                         .unwrap_or_else(|| id.clone());
                     self.profiles[idx].ability_effects.insert(key, id);
@@ -1175,20 +1232,54 @@ impl LauncherApp {
             }
             self.profiles_dirty = true;
         }
-        for id in toggles {
+        for id in ev.toggles {
             self.toggle_skin(&id);
         }
-        for (slot, id) in persona_toggles {
+        for (slot, id) in ev.persona_toggles {
             self.toggle_persona_item(hero, &slot, &id);
         }
-        for (name, members) in set_events {
+        for (name, members) in ev.set_events {
             self.wear_set(&name, &members);
         }
-        self.handle_card_events(events);
-        if let Some(s) = new_sort {
-            self.sort = s;
+        self.handle_card_events(ev.events);
+        if let Some(s) = ev.new_sort {
+            self.filters.sort = s;
         }
+    }
+}
 
+struct HeroSlotEvents {
+    back: bool,
+    switch_persona: Option<bool>,
+    new_slot: Option<String>,
+    new_rarity: Option<Option<String>>,
+    clear_hero: bool,
+    open_gem_req: Option<(String, Option<GemTab>)>,
+    clear_all_ability_fx: bool,
+    ability_fx_events: Vec<(u32, Option<String>)>,
+    toggles: Vec<String>,
+    persona_toggles: Vec<(String, String)>,
+    set_events: Vec<(String, Vec<String>)>,
+    events: Vec<(String, CardAction)>,
+    new_sort: Option<SortMode>,
+}
+
+fn draw_hero_model_pane(
+    ui: &mut egui::Ui,
+    hero_preview: Option<&mut Preview>,
+    hero_preview_error: Option<&str>,
+    gl: Option<&Arc<eframe::glow::Context>>,
+    height: f32,
+) {
+    let width = ui.available_width();
+    if let Some(preview) = hero_preview {
+        preview.show_inline(ui, gl, egui::vec2(width, height));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        ui.painter().rect_filled(rect, Rounding::same(theme::R_MD), theme::BG_DEEP);
+        let message = hero_preview_error.unwrap_or(crate::tr!("Модель героя недоступна", "Hero model unavailable"));
+        let text = theme::galley(ui, message, egui::FontId::proportional(12.5), theme::TEXT_DIM, (width - 32.0).max(1.0));
+        ui.painter().galley(rect.center() - text.size() * 0.5, text, theme::TEXT_DIM);
     }
 }
 
