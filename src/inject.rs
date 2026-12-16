@@ -20,14 +20,28 @@ pub fn log_path() -> PathBuf {
     crate::config::app_dir().join("model_swap.log")
 }
 
-/// changer.dll next to the launcher (or in dist\ / native\ of the repo).
+/// Finds `changer.dll`. Release builds only load from the launcher's own directory;
+/// debug builds also search repo output directories.
 pub fn find_dll() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
-        .skip(1)
-        .take(4)
-        .flat_map(|d| [d.join(DLL_NAME), d.join("dist").join(DLL_NAME), d.join("native").join(DLL_NAME)])
-        .find(|p| p.is_file())
+    #[cfg(not(debug_assertions))]
+    {
+        let p = exe.parent()?.join(DLL_NAME);
+        p.is_file().then_some(p)
+    }
+    #[cfg(debug_assertions)]
+    {
+        exe.ancestors()
+            .skip(1)
+            .take(4)
+            .flat_map(|d| [
+                d.join(DLL_NAME),
+                d.join("dist").join(DLL_NAME),
+                d.join("target").join(DLL_NAME),
+                d.join("native").join(DLL_NAME),
+            ])
+            .find(|p| p.is_file())
+    }
 }
 
 /// `x.vmdl_c` -> `x.vmdl`: the DLL keys rules by the source path.
@@ -132,6 +146,7 @@ extern "system" {
         tid: *mut u32,
     ) -> isize;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn GetExitCodeThread(h: isize, exit_code: *mut u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetLastError() -> u32;
 }
@@ -146,7 +161,8 @@ impl Drop for Handle {
 
 /// Loads `dll` into process `pid` with a remote `LoadLibraryW` call.
 pub fn inject(pid: u32, dll: &Path) -> Result<(), String> {
-    let path = win::wide(&dll.to_string_lossy());
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let bytes = path.len() * 2;
     let dll_name = dll.file_name().and_then(|n| n.to_str()).unwrap_or(DLL_NAME);
     unsafe {
@@ -174,6 +190,9 @@ pub fn inject(pid: u32, dll: &Path) -> Result<(), String> {
                 return Err(crate::trf!("WriteProcessMemory: ошибка {}", "WriteProcessMemory: error {}", GetLastError()));
             }
             let kernel32 = GetModuleHandleW(win::wide("kernel32.dll").as_ptr());
+            if kernel32 == 0 {
+                return Err(crate::tr!("kernel32.dll не найдена", "kernel32.dll not found").into());
+            }
             let load_library = GetProcAddress(kernel32, b"LoadLibraryW\0".as_ptr());
             if load_library.is_null() {
                 return Err(crate::tr!("LoadLibraryW не найдена", "LoadLibraryW not found").into());
@@ -188,7 +207,16 @@ pub fn inject(pid: u32, dll: &Path) -> Result<(), String> {
                 safe_to_free = false;
                 return Err(crate::tr!("dota2.exe не загрузила DLL за 15 с", "dota2.exe did not load the DLL in 15 s").into());
             }
+            let mut exit_code = 0u32;
+            let got_exit = GetExitCodeThread(thread.0, &mut exit_code) != 0;
             if !win::is_module_loaded(pid, dll_name) {
+                if got_exit && exit_code == 0 {
+                    return Err(crate::trf!(
+                        "dota2.exe не смогла загрузить {} (LoadLibraryW вернула 0)",
+                        "dota2.exe could not load {} (LoadLibraryW returned 0)",
+                        dll.display()
+                    ));
+                }
                 return Err(crate::trf!("dota2.exe не смогла загрузить {}", "dota2.exe could not load {}", dll.display()));
             }
             Ok(())
