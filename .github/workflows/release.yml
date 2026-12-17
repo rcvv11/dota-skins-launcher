@@ -43,9 +43,10 @@ jobs:
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
           (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$v`"" | Set-Content Cargo.toml
-          $lock = Get-Content -Raw Cargo.lock
+          $lockPath = (Resolve-Path Cargo.lock).ProviderPath
+          $lock = [System.IO.File]::ReadAllText($lockPath)
           $lock = [regex]::Replace($lock, '(?m)(name = "dota-skins-launcher"\r?\nversion = ")[^"]*(")', "`${1}$v`$2")
-          Set-Content -NoNewline Cargo.lock $lock
+          [System.IO.File]::WriteAllText($lockPath, $lock, [System.Text.UTF8Encoding]::new($false))
 
       - name: Тесты
         shell: pwsh
@@ -70,7 +71,7 @@ jobs:
           Copy-Item dist\dota-skins-launcher.exe, dist\changer.dll pack\$name\
           Compress-Archive -Path pack\$name -DestinationPath "$name.zip" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "$name.zip").Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content -NoNewline -Encoding Ascii "$name.zip.sha256"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).ProviderPath "$name.zip.sha256"), "$hash  $name.zip", [System.Text.Encoding]::ASCII)
           Add-Content $env:GITHUB_ENV "ZIP=$name.zip"
           Add-Content $env:GITHUB_ENV "SHA=$name.zip.sha256"
 
