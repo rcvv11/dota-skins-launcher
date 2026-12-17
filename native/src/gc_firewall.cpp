@@ -1,9 +1,11 @@
 #include "inventory_internal.h"
+#include "econ_item_state.h"
 #include "gc_proto.h"
 #include "offsets.h"
 
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dsl {
@@ -21,10 +23,7 @@ bool HasEquippedVirtualAt(uint32_t heroClass, uint32_t slot) {
     if (heroClass == 0 || slot >= off::loadout::kMaxSlots) return false;
     SharedLock lock(g_invLock);
     for (const auto& kv : g_virtualItems) {
-        uint8_t* item = kv.second;
-        if ((ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) &&
-            ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(heroClass) &&
-            ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(slot)) {
+        if (IsEconItemEquippedAt(kv.second, static_cast<uint16_t>(heroClass), static_cast<uint16_t>(slot))) {
             return true;
         }
     }
@@ -48,56 +47,52 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
     bool anyQuick = false;
 
     // 1. Handle unequips (both slot-clear item_id=0 and item-id unequip with class=0 / slot=0xFFFF).
+    struct ClearedItem {
+        uint32_t def = 0;
+        uint8_t* item = nullptr;
+        std::vector<std::pair<uint16_t, uint16_t>> prevSlots;
+    };
     for (const auto& ch : changes) {
         const bool slotClear = IsEmptyItemId(ch.itemId) && ch.newClass > 0 && ch.newSlot < off::loadout::kMaxSlots;
         const bool idClear = IsVirtualItemId(ch.itemId) && (ch.newClass == 0 || ch.newSlot >= off::loadout::kMaxSlots);
         if (!slotClear && !idClear) continue;
 
-        uint8_t* item = nullptr;
-        uint32_t def = 0;
-        uint16_t prevClass = 0;
-        uint16_t prevSlot = 0xFFFFu;
+        std::vector<ClearedItem> cleared;
         {
             UniqueLock lock(g_invLock);
             if (slotClear) {
+                const auto wantClass = static_cast<uint16_t>(ch.newClass);
+                const auto wantSlot = static_cast<uint16_t>(ch.newSlot);
                 for (const auto& kv : g_virtualItems) {
-                    uint8_t* cand = kv.second;
-                    if ((ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & 0x01u) &&
-                        ReadAt<uint16_t>(cand, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(ch.newClass) &&
-                        ReadAt<uint16_t>(cand, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(ch.newSlot)) {
-                        item = cand;
-                        def = kv.first;
-                        prevClass = static_cast<uint16_t>(ch.newClass);
-                        prevSlot = static_cast<uint16_t>(ch.newSlot);
-                        WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags,
-                                         ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & ~0x01u);
-                        WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, 0);
-                        WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
-                        break;
+                    if (UnequipEconItemSlot(kv.second, wantClass, wantSlot)) {
+                        cleared.push_back({kv.first, kv.second, {{wantClass, wantSlot}}});
                     }
                 }
             } else {
-                def = VirtualItemDef(ch.itemId);
+                const uint32_t def = VirtualItemDef(ch.itemId);
                 auto it = g_virtualItems.find(def);
                 if (it != g_virtualItems.end()) {
-                    item = it->second;
-                    prevClass = ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass);
-                    prevSlot = ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot);
-                    WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & ~0x01u);
-                    WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, 0);
-                    WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
+                    auto prevSlots = ReadEconItemAllEquipped(it->second);
+                    ClearEconItemEquipped(it->second);
+                    cleared.push_back({def, it->second, std::move(prevSlots)});
                 }
             }
         }
-        if (item) NotifyItemUpdated(inv, def, item);
-        if (def && prevClass > 0 && prevSlot < off::loadout::kMaxSlots &&
-            !equippingSlots.count({prevClass, prevSlot})) {
-            const ULONGLONG itemTick = NextPickTick();
-            QuickUnequipSlot(static_cast<int>(prevClass), static_cast<int>(prevSlot), static_cast<int>(def), itemTick);
-            std::string payload = std::to_string(def) + "|@unequip";
-            pendingPicks.emplace_back(std::move(payload), itemTick);
-            Log("[*] Native unequip: item %u (hero %u slot %u)", def, prevClass, prevSlot);
+        for (const auto& cl : cleared) {
+            if (cl.item) NotifyItemUpdated(inv, cl.def, cl.item);
+            bool recorded = false;
+            for (const auto& ps : cl.prevSlots) {
+                if (ps.first == 0 || ps.second >= off::loadout::kMaxSlots) continue;
+                if (equippingSlots.count({ps.first, ps.second})) continue;
+                const ULONGLONG itemTick = NextPickTick();
+                QuickUnequipSlot(static_cast<int>(ps.first), static_cast<int>(ps.second), static_cast<int>(cl.def), itemTick);
+                if (!recorded) {
+                    std::string payload = std::to_string(cl.def) + "|@unequip";
+                    pendingPicks.emplace_back(std::move(payload), itemTick);
+                    recorded = true;
+                }
+                Log("[*] Native unequip: item %u (hero %u slot %u)", cl.def, ps.first, ps.second);
+            }
         }
     }
 
@@ -107,26 +102,18 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
         const uint32_t def = FindDefInTypeCache(inv, ch.itemId);
         if (!def) continue;
 
-        uint8_t* displaced = nullptr;
-        uint32_t displacedDef = 0;
+        std::vector<std::pair<uint32_t, uint8_t*>> displaced;
         uint8_t* target = nullptr;
         uint8_t style = (ch.styleIndex != 0xFFu) ? static_cast<uint8_t>(ch.styleIndex) : 0;
 
         {
             UniqueLock lock(g_invLock);
+            const auto wantClass = static_cast<uint16_t>(ch.newClass);
+            const auto wantSlot = static_cast<uint16_t>(ch.newSlot);
             for (const auto& kv : g_virtualItems) {
-                uint8_t* cand = kv.second;
                 if (kv.first == def) continue;
-                if ((ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & 0x01u) &&
-                    ReadAt<uint16_t>(cand, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(ch.newClass) &&
-                    ReadAt<uint16_t>(cand, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(ch.newSlot)) {
-                    WriteAt<uint8_t>(cand, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(cand, off::inventory::kEconItemBitFlags) & ~0x01u);
-                    WriteAt<uint16_t>(cand, off::inventory::kEconItemEqClass, 0);
-                    WriteAt<uint16_t>(cand, off::inventory::kEconItemEqSlot, 0xFFFFu);
-                    displaced = cand;
-                    displacedDef = kv.first;
-                    break;
+                if (UnequipEconItemSlot(kv.second, wantClass, wantSlot)) {
+                    displaced.emplace_back(kv.first, kv.second);
                 }
             }
             if (IsVirtualItemId(ch.itemId)) {
@@ -137,14 +124,11 @@ void HandleVirtualEquipBatch(const std::vector<EquipChange>& changes) {
                         WriteAt<uint8_t>(target, off::inventory::kEconItemStyle, static_cast<uint8_t>(ch.styleIndex));
                     }
                     style = ReadAt<uint8_t>(target, off::inventory::kEconItemStyle);
-                    WriteAt<uint8_t>(target, off::inventory::kEconItemBitFlags,
-                                     ReadAt<uint8_t>(target, off::inventory::kEconItemBitFlags) | 0x01u);
-                    WriteAt<uint16_t>(target, off::inventory::kEconItemEqClass, static_cast<uint16_t>(ch.newClass));
-                    WriteAt<uint16_t>(target, off::inventory::kEconItemEqSlot, static_cast<uint16_t>(ch.newSlot));
+                    EquipEconItemSlot(target, wantClass, wantSlot, Tier0Alloc, Tier0Free);
                 }
             }
         }
-        if (displaced) NotifyItemUpdated(inv, displacedDef, displaced);
+        for (const auto& d : displaced) NotifyItemUpdated(inv, d.first, d.second);
         if (target) NotifyItemUpdated(inv, def, target);
 
         const ULONGLONG itemTick = NextPickTick();
@@ -177,9 +161,7 @@ void HandleVirtualSetStyle(uint64_t itemId, uint32_t styleIndex) {
         if (it != g_virtualItems.end()) {
             item = it->second;
             WriteAt<uint8_t>(item, off::inventory::kEconItemStyle, style);
-            equipped = (ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) != 0;
-            eqClass = ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass);
-            eqSlot = ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot);
+            equipped = ReadEconItemEquipped(item, eqClass, eqSlot);
         }
     }
     if (item) NotifyItemUpdated(inv, def, item);
@@ -237,15 +219,14 @@ bool HookedBSendMessage(void* gcClient, uint32_t unMsgType, const uint8_t* pubDa
                 EquipChange single;
                 if (DecodeAdjustEquip(body, bodyLen, single)) changes.push_back(single);
             }
-            bool hasVirtual = false;
+            bool anyVirtualId = ProtoContainsVirtualId(hdr, hdrLen) || ProtoContainsVirtualId(body, bodyLen);
             for (const auto& ch : changes) {
-                if (IsVirtualItemId(ch.itemId) ||
-                    (IsEmptyItemId(ch.itemId) && HasEquippedVirtualAt(ch.newClass, ch.newSlot))) {
-                    hasVirtual = true;
+                if (IsVirtualItemId(ch.itemId)) {
+                    anyVirtualId = true;
                     break;
                 }
             }
-            if (hasVirtual || ProtoContainsVirtualId(hdr, hdrLen) || ProtoContainsVirtualId(body, bodyLen)) {
+            if (anyVirtualId) {
                 if (!changes.empty()) HandleVirtualEquipBatch(changes);
                 if (waitHandled) {
                     *waitHandled = true;
@@ -253,11 +234,74 @@ bool HookedBSendMessage(void* gcClient, uint32_t unMsgType, const uint8_t* pubDa
                 }
                 return true;
             }
-            // If equipping a real item into a slot holding a virtual item, clear the virtual item locally too.
+
+            // Packet has no virtual IDs: clear any virtual or preset item occupying the affected slots,
+            // and still forward to GC whenever a real item is equipped/unequipped.
+            std::vector<EquipChange> virtualClears;
+            struct PresetUnequip {
+                uint32_t def;
+                uint16_t hero;
+                uint16_t slot;
+            };
+            std::vector<PresetUnequip> presetUnequips;
+            bool anyRealAction = false;
+            uint8_t* inv = LocalPlayerInventory();
+
             for (const auto& ch : changes) {
-                if (!IsEmptyItemId(ch.itemId) && !IsVirtualItemId(ch.itemId) &&
-                    HasEquippedVirtualAt(ch.newClass, ch.newSlot)) {
-                    HandleVirtualEquipBatch({EquipChange{0, ch.newClass, ch.newSlot, 0xFFu}});
+                const bool validSlot = ch.newClass > 0 && ch.newSlot < off::loadout::kMaxSlots;
+                if (IsEmptyItemId(ch.itemId)) {
+                    if (!validSlot) continue;
+                    if (HasEquippedVirtualAt(ch.newClass, ch.newSlot)) {
+                        virtualClears.push_back(ch);
+                        if (GetRealEquippedItemDef(static_cast<int>(ch.newClass), static_cast<int>(ch.newSlot)) != 0) {
+                            anyRealAction = true;
+                        }
+                    } else {
+                        anyRealAction = true;
+                        if (uint32_t presetDef = PresetEquippedDefAt(ch.newClass, ch.newSlot)) {
+                            presetUnequips.push_back({presetDef, static_cast<uint16_t>(ch.newClass), static_cast<uint16_t>(ch.newSlot)});
+                        }
+                    }
+                } else {
+                    anyRealAction = true;
+                    if (validSlot) {
+                        if (HasEquippedVirtualAt(ch.newClass, ch.newSlot)) {
+                            virtualClears.push_back(EquipChange{0, ch.newClass, ch.newSlot, 0xFFu});
+                        } else if (uint32_t presetDef = PresetEquippedDefAt(ch.newClass, ch.newSlot)) {
+                            uint32_t realDef = FindDefInTypeCache(inv, ch.itemId);
+                            if (presetDef != realDef) {
+                                presetUnequips.push_back({presetDef, static_cast<uint16_t>(ch.newClass), static_cast<uint16_t>(ch.newSlot)});
+                            }
+                        }
+                    } else {
+                        uint32_t realDef = FindDefInTypeCache(inv, ch.itemId);
+                        uint16_t pClass = 0, pSlot = 0xFFFFu;
+                        if (realDef && PresetSlotForDef(realDef, pClass, pSlot)) {
+                            presetUnequips.push_back({realDef, pClass, pSlot});
+                        }
+                    }
+                }
+            }
+
+            if (!presetUnequips.empty()) {
+                std::vector<std::pair<std::string, ULONGLONG>> pendingPicks;
+                pendingPicks.reserve(presetUnequips.size());
+                for (const auto& u : presetUnequips) {
+                    const ULONGLONG tick = NextPickTick();
+                    QuickUnequipSlot(static_cast<int>(u.hero), static_cast<int>(u.slot), static_cast<int>(u.def), tick);
+                    pendingPicks.emplace_back(std::to_string(u.def) + "|@unequip", tick);
+                    Log("[*] Preset unequip: item %u (hero %u slot %u)", u.def, u.hero, u.slot);
+                }
+                RecordPicksBatch(pendingPicks);
+            }
+            if (!virtualClears.empty()) {
+                HandleVirtualEquipBatch(virtualClears);
+                if (!anyRealAction) {
+                    if (waitHandled) {
+                        *waitHandled = true;
+                        return false;
+                    }
+                    return true;
                 }
             }
         } else if (msgId == kMsgClientToGCSetItemStyle) {

@@ -1263,6 +1263,7 @@ void QuickUnequipSlot(int hero, int slot, int prevDef, ULONGLONG at) {
     QuickDef qdef;
     qdef.hero = hero;
     qdef.restoreAccount = true;
+    bool prevBody = false;
     {
         SharedLock lock(g_quickLock);
         auto it = g_quickDefs.find(prevDef);
@@ -1272,6 +1273,7 @@ void QuickUnequipSlot(int hero, int slot, int prevDef, ULONGLONG at) {
                     qdef.npc = d.npc;
                     qdef.slot = d.slot;
                     qdef.assets = d.assets;
+                    prevBody = d.body;
                     break;
                 }
             }
@@ -1284,6 +1286,7 @@ void QuickUnequipSlot(int hero, int slot, int prevDef, ULONGLONG at) {
         pick.item = std::move(qdef);
         pick.slot = slot;
         pick.at = at ? at : GetTickCount64();
+        pick.rebuildScene = prevBody;
         pick.previousDef = prevDef;
         {
             UniqueLock lock(g_quickLock);

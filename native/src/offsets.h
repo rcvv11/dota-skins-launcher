@@ -95,6 +95,11 @@ inline size_t kEconItemQuantity           = 0x36;   // uint16 m_unQuantity
 inline size_t kEconItemInlineAttr         = 0x38;   // uint16 m_usInlineAttrDef (0xFFFF = unused)
 inline size_t kEconItemInlineVal          = 0x40;   // uint64 m_ulInlineAttrValue
 inline size_t kEconItemCustom             = 0x48;   // void* m_pCustomData
+inline size_t kCustomEqVec                = 0x20;   // CUtlVector<EquippedInstance_t> inside CEconItemCustomData
+inline constexpr size_t kUtlVecCount      = 0x00;   // int32 m_Size
+inline constexpr size_t kUtlVecData       = 0x08;   // T* m_pElements
+inline constexpr size_t kUtlVecCap        = 0x10;   // int32 m_nAllocationCount
+inline constexpr size_t kUtlVecFlags      = 0x14;   // uint32 m_nGrowSize + external-buffer bits (0xC0000000)
 
 inline size_t kInvOwnerSoid               = 0x08;   // SOID_t { uint64 id; uint16 pad; uint16 type; }
 inline size_t kInvOwnerType               = 0x12;   // uint16 SOID type

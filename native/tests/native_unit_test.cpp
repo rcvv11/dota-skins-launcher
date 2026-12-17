@@ -1,4 +1,5 @@
 #include "common.h"
+#include "econ_item_state.h"
 #include "gc_proto.h"
 #include "state.h"
 
@@ -477,6 +478,117 @@ void TestLoadConfig() {
     }
 }
 
+void TestEconItemEquippedState() {
+    static int s_allocs = 0;
+    static int s_frees = 0;
+    auto testAlloc = +[](size_t n) -> void* {
+        s_allocs++;
+        return std::malloc(n);
+    };
+    auto testFree = +[](void* p) {
+        if (p) s_frees++;
+        std::free(p);
+    };
+
+    // 1. Inline CEconItem (m_pCustomData == nullptr).
+    alignas(8) uint8_t inlineItem[0x50] = {};
+    dsl::WriteAt<uint16_t>(inlineItem, dsl::off::inventory::kEconItemEqSlot, 0xFFFFu);
+    uint16_t eqClass = 0, eqSlot = 0;
+    EXPECT(!dsl::ReadEconItemEquipped(inlineItem, eqClass, eqSlot));
+    EXPECT(!dsl::IsEconItemEquippedAt(inlineItem, 21, 9));
+    EXPECT(dsl::ReadEconItemAllEquipped(inlineItem).empty());
+
+    EXPECT(dsl::EquipEconItemSlot(inlineItem, 21, 9, testAlloc, testFree));
+    EXPECT(dsl::IsEconItemEquippedAt(inlineItem, 21, 9));
+    EXPECT(dsl::ReadEconItemEquipped(inlineItem, eqClass, eqSlot) && eqClass == 21 && eqSlot == 9);
+    EXPECT(!dsl::UnequipEconItemSlot(inlineItem, 21, 3));
+    EXPECT(dsl::IsEconItemEquippedAt(inlineItem, 21, 9));
+    EXPECT(dsl::UnequipEconItemSlot(inlineItem, 21, 9));
+    EXPECT(!dsl::IsEconItemEquippedAt(inlineItem, 21, 9));
+    EXPECT(dsl::ReadAt<uint16_t>(inlineItem, dsl::off::inventory::kEconItemEqSlot) == 0xFFFFu);
+
+    EXPECT(dsl::SetEconItemEquipped(inlineItem, true, 5, 2, testAlloc, testFree));
+    EXPECT(dsl::IsEconItemEquippedAt(inlineItem, 5, 2));
+    EXPECT(dsl::ClearEconItemEquipped(inlineItem));
+    EXPECT(!dsl::IsEconItemEquippedAt(inlineItem, 5, 2));
+    EXPECT(!dsl::ClearEconItemEquipped(inlineItem));
+
+    // 2. Socketed CEconItem (m_pCustomData != nullptr): engine reads m_vecEquippedStates and ignores inline bits.
+    alignas(8) uint8_t customItem[0x50] = {};
+    alignas(8) uint8_t customData[0x38] = {};
+    uint8_t* vec = customData + dsl::off::inventory::kCustomEqVec;
+    dsl::WriteAt<uint8_t*>(customItem, dsl::off::inventory::kEconItemCustom, customData);
+    dsl::WriteAt<uint32_t>(vec, dsl::off::inventory::kUtlVecFlags, 1u);
+
+    // Pre-populate custom vector as ParseMempoolFn does for an initially equipped socketed item.
+    uint8_t* initBuf = static_cast<uint8_t*>(testAlloc(4));
+    dsl::WriteAt<uint16_t>(initBuf, 0, 21);
+    dsl::WriteAt<uint16_t>(initBuf, 2, 9);
+    dsl::WriteAt<int32_t>(vec, dsl::off::inventory::kUtlVecCount, 1);
+    dsl::WriteAt<uint8_t*>(vec, dsl::off::inventory::kUtlVecData, initBuf);
+    dsl::WriteAt<int32_t>(vec, dsl::off::inventory::kUtlVecCap, 1);
+
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 21, 9));
+    EXPECT(dsl::ReadEconItemEquipped(customItem, eqClass, eqSlot) && eqClass == 21 && eqSlot == 9);
+
+    // Unequipping clears m_vecEquippedStates.count (fixing stuck equipped state on socketed items).
+    EXPECT(dsl::UnequipEconItemSlot(customItem, 21, 9));
+    EXPECT(!dsl::IsEconItemEquippedAt(customItem, 21, 9));
+    EXPECT(dsl::ReadAt<int32_t>(vec, dsl::off::inventory::kUtlVecCount) == 0);
+    EXPECT(dsl::ReadEconItemAllEquipped(customItem).empty());
+
+    // Re-equipping reuses capacity, duplicate equip is idempotent, and adding a 2nd slot grows & frees old buffer.
+    EXPECT(dsl::EquipEconItemSlot(customItem, 21, 9, testAlloc, testFree));
+    EXPECT(dsl::EquipEconItemSlot(customItem, 21, 9, testAlloc, testFree));
+    EXPECT(dsl::ReadAt<int32_t>(vec, dsl::off::inventory::kUtlVecCount) == 1);
+    EXPECT(dsl::EquipEconItemSlot(customItem, 21, 12, testAlloc, testFree));
+    EXPECT(dsl::ReadAt<int32_t>(vec, dsl::off::inventory::kUtlVecCount) == 2);
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 21, 9));
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 21, 12));
+    EXPECT((dsl::ReadAt<uint8_t>(customItem, dsl::off::inventory::kEconItemBitFlags) & 0x01u) == 0);
+
+    // Removing one slot keeps the other intact.
+    EXPECT(dsl::UnequipEconItemSlot(customItem, 21, 9));
+    EXPECT(!dsl::IsEconItemEquippedAt(customItem, 21, 9));
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 21, 12));
+
+    // SetEconItemEquipped replaces multi-slot state cleanly and supports unequipping.
+    EXPECT(dsl::SetEconItemEquipped(customItem, true, 7, 1, testAlloc, testFree));
+    auto allSlots = dsl::ReadEconItemAllEquipped(customItem);
+    EXPECT(allSlots.size() == 1 && allSlots[0].first == 7 && allSlots[0].second == 1);
+    EXPECT(dsl::SetEconItemEquipped(customItem, false, 0, 0xFFFFu, testAlloc, testFree));
+    EXPECT(dsl::ReadEconItemAllEquipped(customItem).empty());
+
+    // Free final owned buffer as ~CEconItemCustomData would.
+    testFree(dsl::ReadAt<uint8_t*>(vec, dsl::off::inventory::kUtlVecData));
+
+    // 3. Socketed item starting unequipped (data == nullptr, cap == 0) + external buffer flag safety.
+    alignas(8) uint8_t emptyCustom[0x38] = {};
+    uint8_t* emptyVec = emptyCustom + dsl::off::inventory::kCustomEqVec;
+    dsl::WriteAt<uint8_t*>(customItem, dsl::off::inventory::kEconItemCustom, emptyCustom);
+    dsl::WriteAt<uint32_t>(emptyVec, dsl::off::inventory::kUtlVecFlags, 1u);
+    EXPECT(!dsl::IsEconItemEquippedAt(customItem, 14, 0));
+    EXPECT(dsl::EquipEconItemSlot(customItem, 14, 0, testAlloc, testFree));
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 14, 0));
+    EXPECT((dsl::ReadAt<uint32_t>(emptyVec, dsl::off::inventory::kUtlVecFlags) & 0xC0000000u) == 0);
+    testFree(dsl::ReadAt<uint8_t*>(emptyVec, dsl::off::inventory::kUtlVecData));
+
+    // Growing an external (non-owned) buffer must not free the external storage and must clear external bits.
+    uint8_t stackStorage[4] = {};
+    dsl::WriteAt<uint16_t>(stackStorage, 0, 3);
+    dsl::WriteAt<uint16_t>(stackStorage, 2, 1);
+    dsl::WriteAt<int32_t>(emptyVec, dsl::off::inventory::kUtlVecCount, 1);
+    dsl::WriteAt<uint8_t*>(emptyVec, dsl::off::inventory::kUtlVecData, stackStorage);
+    dsl::WriteAt<int32_t>(emptyVec, dsl::off::inventory::kUtlVecCap, 1);
+    dsl::WriteAt<uint32_t>(emptyVec, dsl::off::inventory::kUtlVecFlags, 0x40000001u);
+    EXPECT(dsl::EquipEconItemSlot(customItem, 3, 2, testAlloc, testFree));
+    EXPECT(dsl::IsEconItemEquippedAt(customItem, 3, 1) && dsl::IsEconItemEquippedAt(customItem, 3, 2));
+    EXPECT((dsl::ReadAt<uint32_t>(emptyVec, dsl::off::inventory::kUtlVecFlags) & 0xC0000000u) == 0);
+    testFree(dsl::ReadAt<uint8_t*>(emptyVec, dsl::off::inventory::kUtlVecData));
+
+    EXPECT(s_allocs == s_frees);
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +601,7 @@ int main() {
     TestSrwLockGuards();
     TestPeScanBounds();
     TestLoadConfig();
+    TestEconItemEquippedState();
     if (g_failed) {
         fprintf(stderr, "%d native unit test(s) failed\n", g_failed);
         return 1;

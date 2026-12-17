@@ -24,8 +24,12 @@ extern std::unordered_map<uint32_t, uint8_t*> g_virtualItems;
 
 // Helpers defined in inventory.cpp used by gc_firewall.cpp.
 uint8_t* LocalPlayerInventory();
+void* Tier0Alloc(size_t size);
+void Tier0Free(void* ptr);
 bool IsPersonaSlotForDef(int hero, int slot, uint32_t def);
 uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId);
+uint32_t PresetEquippedDefAt(uint32_t heroClass, uint32_t slot);
+bool PresetSlotForDef(uint32_t def, uint16_t& outClass, uint16_t& outSlot);
 void NotifyItemUpdated(uint8_t* inv, uint32_t def, uint8_t* item);
 
 // Hooks defined in gc_firewall.cpp.

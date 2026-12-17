@@ -1,4 +1,5 @@
 #include "inventory_internal.h"
+#include "econ_item_state.h"
 #include "gc_proto.h"
 #include "hook.h"
 #include "offsets.h"
@@ -127,13 +128,6 @@ std::atomic<LONG> g_lastSkipGlowsVer{-1};
 std::atomic<LONG> g_lastSkipPersonaVer{-1};
 std::atomic<LONG> g_lastSkipQuickVer{-1};
 
-void* Tier0Alloc(size_t size) {
-    if (!g_pMemAlloc || !*g_pMemAlloc) return nullptr;
-    void* mgr = *g_pMemAlloc;
-    using AllocFn = void* (*)(void*, size_t);
-    return reinterpret_cast<AllocFn>((*reinterpret_cast<void***>(mgr))[1])(mgr, size);
-}
-
 bool SameSoid(const uint8_t* inv, const void* soid) {
     if (!inv || !soid) return false;
     return ReadAt<uint64_t>(soid, 0) == ReadAt<uint64_t>(inv, off::inventory::kInvOwnerSoid) &&
@@ -222,6 +216,45 @@ std::unordered_map<uint32_t, DesiredEquip> BuildDesiredPresetMap() {
 uint8_t* LocalPlayerInventory() {
     uint8_t* mgr = GetInventoryManager();
     return mgr ? (mgr + off::inventory::kLocalInvOffset) : nullptr;
+}
+
+void* Tier0Alloc(size_t size) {
+    if (!g_pMemAlloc || !*g_pMemAlloc) return nullptr;
+    void* mgr = *g_pMemAlloc;
+    using AllocFn = void* (*)(void*, size_t);
+    return reinterpret_cast<AllocFn>((*reinterpret_cast<void***>(mgr))[1])(mgr, size);
+}
+
+void Tier0Free(void* ptr) {
+    if (!ptr || !g_pMemAlloc || !*g_pMemAlloc) return;
+    void* mgr = *g_pMemAlloc;
+    using FreeFn = void (*)(void*, void*);
+    reinterpret_cast<FreeFn>((*reinterpret_cast<void***>(mgr))[3])(mgr, ptr);
+}
+
+uint32_t PresetEquippedDefAt(uint32_t heroClass, uint32_t slot) {
+    if (heroClass == 0 || slot >= off::loadout::kMaxSlots) return 0;
+    const auto desired = BuildDesiredPresetMap();
+    for (const auto& kv : desired) {
+        if (kv.second.equipped &&
+            kv.second.heroClass == static_cast<uint16_t>(heroClass) &&
+            kv.second.slot == static_cast<uint16_t>(slot)) {
+            return kv.first;
+        }
+    }
+    return 0;
+}
+
+bool PresetSlotForDef(uint32_t def, uint16_t& outClass, uint16_t& outSlot) {
+    outClass = 0;
+    outSlot = 0xFFFFu;
+    if (!def) return false;
+    const auto desired = BuildDesiredPresetMap();
+    auto it = desired.find(def);
+    if (it == desired.end() || !it->second.equipped) return false;
+    outClass = it->second.heroClass;
+    outSlot = it->second.slot;
+    return true;
 }
 
 bool IsPersonaSlotForDef(int hero, int slot, uint32_t def) {
@@ -351,7 +384,8 @@ void AppendSocketAttr(std::vector<uint8_t>& proto, uint32_t attrDef, const std::
 }
 
 std::vector<uint8_t> EncodeVirtualEconItemProto(uint64_t id, uint32_t accountId, uint32_t backpackPos, uint32_t def,
-                                                uint8_t style, bool equipped, uint16_t eqClass, uint16_t eqSlot,
+                                                uint8_t style,
+                                                const std::vector<std::pair<uint16_t, uint16_t>>& equippedStates,
                                                 const ItemSocketSpec& spec) {
     std::vector<uint8_t> out;
     out.reserve(128);
@@ -388,11 +422,11 @@ std::vector<uint8_t> EncodeVirtualEconItemProto(uint64_t id, uint32_t accountId,
 
     PbFieldVarint(out, 15, style);
     PbFieldVarint(out, 16, id);
-    if (equipped) {
-        std::vector<uint8_t> eq;
-        PbFieldVarint(eq, 1, eqClass);
-        PbFieldVarint(eq, 2, eqSlot);
-        PbFieldBytes(out, 18, eq);
+    for (const auto& eq : equippedStates) {
+        std::vector<uint8_t> buf;
+        PbFieldVarint(buf, 1, eq.first);
+        PbFieldVarint(buf, 2, eq.second);
+        PbFieldBytes(out, 18, buf);
     }
     return out;
 }
@@ -423,13 +457,17 @@ void WriteVirtualEconItemBase(uint8_t* item, uint64_t id, uint32_t accountId, ui
 }
 
 bool ApplyVirtualEconItemSockets(uint8_t* item, uint64_t id, uint32_t accountId, uint32_t backpackPos, uint32_t def,
-                                 uint8_t style, bool equipped, uint16_t eqClass, uint16_t eqSlot,
+                                 uint8_t style,
+                                 const std::vector<std::pair<uint16_t, uint16_t>>& equippedStates,
                                  const ItemSocketSpec& spec, bool destroyOld) {
     if (destroyOld && g_econItemVtSo && g_econItemVtSo[0]) {
         reinterpret_cast<EconItemDtorFn>(const_cast<uint8_t*>(g_econItemVtSo[0]))(item, 0);
     }
+    const bool firstEq = !equippedStates.empty();
+    const uint16_t firstClass = firstEq ? equippedStates[0].first : 0;
+    const uint16_t firstSlot = firstEq ? equippedStates[0].second : 0xFFFFu;
     if (spec.Empty() || !g_econItemVtSo || !g_econItemVtSo[2]) {
-        WriteVirtualEconItemBase(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot);
+        WriteVirtualEconItemBase(item, id, accountId, backpackPos, def, style, firstEq, firstClass, firstSlot);
         return true;
     }
     WriteAt<const void*>(item, off::inventory::kEconItemVtSo, g_econItemVtSo);
@@ -438,26 +476,16 @@ bool ApplyVirtualEconItemSockets(uint8_t* item, uint64_t id, uint32_t accountId,
     WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
     WriteAt<uint16_t>(item, off::inventory::kEconItemInlineAttr, 0xFFFFu);
 
-    auto proto = EncodeVirtualEconItemProto(id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot, spec);
+    auto proto = EncodeVirtualEconItemProto(id, accountId, backpackPos, def, style, equippedStates, spec);
     FakeUtlBuffer buf;
     buf.flags = 1;
     buf.data = proto.data();
     buf.size = static_cast<int32_t>(proto.size());
     bool ok = reinterpret_cast<ParseMempoolFn>(const_cast<uint8_t*>(g_econItemVtSo[2]))(item, nullptr, &buf);
     if (!ok) {
-        WriteVirtualEconItemBase(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot);
+        WriteVirtualEconItemBase(item, id, accountId, backpackPos, def, style, firstEq, firstClass, firstSlot);
     } else {
         WriteAt<uint8_t>(item, off::inventory::kEconItemStyle, style);
-        uint8_t bf = ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags);
-        if (equipped) {
-            WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags, bf | 0x01u);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, eqClass);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, eqSlot);
-        } else {
-            WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags, bf & ~0x01u);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, 0);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, 0xFFFFu);
-        }
     }
     return ok;
 }
@@ -511,10 +539,11 @@ uint8_t* CreateVirtualEconItem(uint32_t def, uint32_t accountId, uint32_t backpa
     if (!item) return nullptr;
     const uint64_t id = kVirtualItemIdTag | static_cast<uint64_t>(def);
     const uint8_t style = eq ? eq->style : 0;
-    const bool equipped = eq && eq->equipped;
-    const uint16_t eqClass = equipped ? eq->heroClass : 0;
-    const uint16_t eqSlot = equipped ? eq->slot : 0xFFFFu;
-    ApplyVirtualEconItemSockets(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot, spec, false);
+    std::vector<std::pair<uint16_t, uint16_t>> equippedStates;
+    if (eq && eq->equipped) {
+        equippedStates.emplace_back(eq->heroClass, eq->slot);
+    }
+    ApplyVirtualEconItemSockets(item, id, accountId, backpackPos, def, style, equippedStates, spec, false);
     return item;
 }
 
@@ -750,11 +779,9 @@ void VirtualInventorySyncGems(uint8_t* inv) {
             const uint32_t accountId = ReadAt<uint32_t>(item, off::inventory::kEconItemAccount);
             const uint32_t backpackPos = ReadAt<uint32_t>(item, off::inventory::kEconItemPos);
             const uint8_t style = ReadAt<uint8_t>(item, off::inventory::kEconItemStyle);
-            const bool equipped = (ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) != 0;
-            const uint16_t eqClass = equipped ? ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass) : 0;
-            const uint16_t eqSlot = equipped ? ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot) : 0xFFFFu;
+            const auto equippedStates = ReadEconItemAllEquipped(item);
 
-            ApplyVirtualEconItemSockets(item, id, accountId, backpackPos, def, style, equipped, eqClass, eqSlot,
+            ApplyVirtualEconItemSockets(item, id, accountId, backpackPos, def, style, equippedStates,
                                         nextSpec, true);
             mit->second.sockets = std::move(nextSpec);
             changed.emplace_back(def, item);
@@ -782,19 +809,20 @@ void VirtualInventorySyncPreset(uint8_t* inv) {
             const uint16_t wantSlot = wantEq ? dit->second.slot : 0xFFFFu;
             const uint8_t wantStyle = (dit != desired.end()) ? dit->second.style : 0;
 
-            const bool curEq = (ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags) & 0x01u) != 0;
-            const uint16_t curClass = ReadAt<uint16_t>(item, off::inventory::kEconItemEqClass);
-            const uint16_t curSlot = ReadAt<uint16_t>(item, off::inventory::kEconItemEqSlot);
+            const auto curSlots = ReadEconItemAllEquipped(item);
             const uint8_t curStyle = ReadAt<uint8_t>(item, off::inventory::kEconItemStyle);
+            const bool eqMatches = wantEq
+                ? IsEconItemEquippedAt(item, wantClass, wantSlot)
+                : curSlots.empty();
 
-            if (curEq == wantEq && curClass == wantClass && curSlot == wantSlot && curStyle == wantStyle) {
+            if (eqMatches && curStyle == wantStyle) {
                 continue;
             }
-            uint8_t bf = ReadAt<uint8_t>(item, off::inventory::kEconItemBitFlags);
-            bf = wantEq ? (bf | 0x01u) : (bf & ~0x01u);
-            WriteAt<uint8_t>(item, off::inventory::kEconItemBitFlags, bf);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqClass, wantClass);
-            WriteAt<uint16_t>(item, off::inventory::kEconItemEqSlot, wantSlot);
+            if (!eqMatches) {
+                if (!SetEconItemEquipped(item, wantEq, wantClass, wantSlot, Tier0Alloc, Tier0Free)) {
+                    continue;
+                }
+            }
             WriteAt<uint8_t>(item, off::inventory::kEconItemStyle, wantStyle);
             changed.emplace_back(def, item);
         }
@@ -993,6 +1021,26 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
                     uint8_t st = deserFn[i + 4];
                     if (st >= 0x20 && st < off::inventory::kEconItemSize) {
                         updateInvOff("kEconItemStyle", off::inventory::kEconItemStyle, st);
+                    }
+                }
+            }
+            // Resolve kCustomEqVec from equipped_state loop: mov rax,[rdi+custom]; ...; lea r9,[rax+vecOff].
+            if (inText(deserFn + 0x3A0)) {
+                const uint8_t custByte = static_cast<uint8_t>(off::inventory::kEconItemCustom);
+                bool foundVec = false;
+                for (size_t i = 0x120; i + 24 <= 0x3A0 && !foundVec; i++) {
+                    if (deserFn[i] == 0x48 && deserFn[i + 1] == 0x8B && deserFn[i + 2] == 0x47 &&
+                        deserFn[i + 3] == custByte) {
+                        for (size_t j = i + 4; j + 4 <= i + 24; j++) {
+                            if (deserFn[j] == 0x4C && deserFn[j + 1] == 0x8D && deserFn[j + 2] == 0x48) {
+                                uint8_t vecOff = deserFn[j + 3];
+                                if (vecOff >= 0x10 && vecOff <= 0x40) {
+                                    updateInvOff("kCustomEqVec", off::inventory::kCustomEqVec, vecOff);
+                                    foundVec = true;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1284,9 +1332,7 @@ int GetRealEquippedItemDef(int hero, int slot) {
         if (!obj) continue;
         uint64_t id = ReadAt<uint64_t>(obj, off::inventory::kEconItemId);
         if (id == 0 || IsVirtualItemId(id)) continue;
-        if ((ReadAt<uint8_t>(obj, off::inventory::kEconItemBitFlags) & 0x01u) &&
-            ReadAt<uint16_t>(obj, off::inventory::kEconItemEqClass) == static_cast<uint16_t>(hero) &&
-            ReadAt<uint16_t>(obj, off::inventory::kEconItemEqSlot) == static_cast<uint16_t>(slot)) {
+        if (IsEconItemEquippedAt(obj, static_cast<uint16_t>(hero), static_cast<uint16_t>(slot))) {
             return static_cast<int>(ReadAt<uint32_t>(obj, off::inventory::kEconItemDef));
         }
     }
