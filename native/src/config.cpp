@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <sstream>
@@ -138,6 +140,28 @@ void WriteGlowJs(JsonWriter& jw, const std::vector<std::string>& f) {
     jw.EndObject();
 }
 
+float ParseFloatC(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    if (sv.empty()) return 0.0f;
+    if (sv.front() == '+') {
+        sv.remove_prefix(1);
+        if (sv.empty() || sv.front() == '-' || sv.front() == '+') return 0.0f;
+    }
+    float val = 0.0f;
+    const char* end = sv.data() + sv.size();
+    auto res = std::from_chars(sv.data(), end, val);
+    return (res.ec == std::errc{} && res.ptr == end && std::isfinite(val)) ? val : 0.0f;
+}
+
+std::string LowerAscii(std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return out;
+}
+
 GlowDef GlowDefOf(const std::vector<std::string>& f) {
     GlowDef d;
     d.npc = f[1];
@@ -160,7 +184,7 @@ GlowDef GlowDefOf(const std::vector<std::string>& f) {
         if (c.world) {
             auto v = Split(p[2], ',');
             for (int k = 0; k < 3; k++) {
-                c.vec[k] = (v.size() == 3) ? static_cast<float>(atof(v[k].c_str())) : 0.0f;
+                c.vec[k] = (v.size() == 3) ? ParseFloatC(v[k]) : 0.0f;
             }
         } else {
             c.parent = !p[2].empty() && p[2][0] == '^';
@@ -341,6 +365,7 @@ bool LoadQuickRequests(const std::string& path) {
     const ULONGLONG now = GetTickCount64();
     std::string line;
     while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t bar = line.find('|');
         if (bar == std::string::npos) continue;
         ULONGLONG at = strtoull(line.c_str(), nullptr, 10);
@@ -526,8 +551,11 @@ namespace {
 
 struct ParsedConfig {
     std::unique_ptr<Rules> fresh{new Rules()};
-    JsonWriter glowsJw, gemColorsJw, gemPicksJw, gemItemsJw, ethGemsJw, ethPicksJw;
+    JsonWriter glowsJw, gemColorsJw, gemItemsJw, ethGemsJw;
 
+    std::map<std::string, std::pair<std::string, std::string>> gemPicks;
+    struct EthPickEntry { std::string key; int eff = 0; std::string color; };
+    std::map<std::string, EthPickEntry> ethPicks;
     std::map<std::string, std::vector<std::pair<int, std::string>>> kinGems;
     std::map<std::string, std::vector<int>> kinPicks;
     std::map<std::string, std::string> taunts;
@@ -567,10 +595,8 @@ struct ParsedConfig {
     ParsedConfig() {
         glowsJw.BeginArray();
         gemColorsJw.BeginArray();
-        gemPicksJw.BeginObject();
         gemItemsJw.BeginArray();
         ethGemsJw.BeginArray();
-        ethPicksJw.BeginObject();
     }
 };
 
@@ -710,8 +736,7 @@ void HandleGemItem(ParsedConfig& c, std::string_view sv, std::string_view) {
 void HandleGemPick(ParsedConfig& c, std::string_view sv, std::string_view) {
     auto f = Split(sv, '|');
     if (f.size() < 2 || f[0].empty()) return;
-    c.gemPicksJw.Key(f[0]);
-    c.gemPicksJw.String(f[1]);
+    c.gemPicks[LowerAscii(f[0])] = {f[0], f[1]};
     if (f.size() >= 3 && !f[2].empty()) {
         if (uint32_t def = static_cast<uint32_t>(strtoul(f[2].c_str(), nullptr, 10))) {
             c.prismPickNames.emplace_back(def, Normalize(f[1]));
@@ -735,11 +760,7 @@ void HandleEthPick(ParsedConfig& c, std::string_view sv, std::string_view) {
     auto f = Split(sv, '|');
     if (f.size() < 2 || f[0].empty()) return;
     int eff = atoi(f[1].c_str());
-    c.ethPicksJw.Key(f[0]);
-    c.ethPicksJw.BeginArray();
-    c.ethPicksJw.Int(eff);
-    c.ethPicksJw.String(f.size() >= 3 ? f[2] : "");
-    c.ethPicksJw.EndArray();
+    c.ethPicks[LowerAscii(f[0])] = {f[0], eff, f.size() >= 3 ? f[2] : std::string()};
     if (f.size() >= 4 && !f[3].empty() && eff > 0) {
         if (uint32_t def = static_cast<uint32_t>(strtoul(f[3].c_str(), nullptr, 10))) {
             c.ethPickByDef[def] = static_cast<uint32_t>(eff);
@@ -915,10 +936,27 @@ void DispatchConfigLine(ParsedConfig& cfg, std::string_view line) {
 void CommitParsedConfig(ParsedConfig& c, const std::string& path) {
     c.glowsJw.EndArray();
     c.gemColorsJw.EndArray();
-    c.gemPicksJw.EndObject();
     c.gemItemsJw.EndArray();
     c.ethGemsJw.EndArray();
-    c.ethPicksJw.EndObject();
+
+    JsonWriter gemPicksJw;
+    gemPicksJw.BeginObject();
+    for (const auto& e : c.gemPicks) {
+        gemPicksJw.Key(e.second.first);
+        gemPicksJw.String(e.second.second);
+    }
+    gemPicksJw.EndObject();
+
+    JsonWriter ethPicksJw;
+    ethPicksJw.BeginObject();
+    for (const auto& e : c.ethPicks) {
+        ethPicksJw.Key(e.second.key);
+        ethPicksJw.BeginArray();
+        ethPicksJw.Int(e.second.eff);
+        ethPicksJw.String(e.second.color);
+        ethPicksJw.EndArray();
+    }
+    ethPicksJw.EndObject();
 
     JsonWriter kinGemsJw;
     kinGemsJw.BeginObject();
@@ -1006,10 +1044,10 @@ void CommitParsedConfig(ParsedConfig& c, const std::string& path) {
         g_kinPickByHero.swap(c.kinPickByHero);
         if (socketsChanged) g_socketConfigVersion.fetch_add(1, std::memory_order_acq_rel);
         g_gemColorsJs = c.gemColorsJw.Take();
-        g_gemPicksJs = c.gemPicksJw.Take();
+        g_gemPicksJs = gemPicksJw.Take();
         g_gemItemsJs = c.gemItemsJw.Take();
         g_ethGemsJs = c.ethGemsJw.Take();
-        g_ethPicksJs = c.ethPicksJw.Take();
+        g_ethPicksJs = ethPicksJw.Take();
         g_kinGemsJs = kinGemsJw.Take();
         g_kinPicksJs = kinPicksJw.Take();
         g_weatherWanted.store(c.weather >= 0 && c.weather <= 9 ? c.weather : -1, std::memory_order_release);
@@ -1132,9 +1170,8 @@ DWORD WINAPI WatchConfig(LPVOID) {
             if (LoadQuickRequests(requests)) requestTime = now;
         }
         if (FileTime(cfg, now) && CompareFileTime(&now, &last) != 0) {
-            last = now;
             Sleep(10);
-            LoadConfig(cfg);
+            if (LoadConfig(cfg)) last = now;
         }
     }
 

@@ -4,6 +4,8 @@
 #include "state.h"
 
 #include <atomic>
+#include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -422,13 +424,29 @@ void TestLoadConfig() {
           << "models/base/a.vmdl_c|models/custom/a.vmdl_c\n"
           << "itemstyle|4098|2\n"
           << "gemcolor|UnusualTest|FF8040\n"
+          << "gemcolor|UnusualUpdated|112233\n"
           << "gemitem|Test Item|econ/test|4098\n"
           << "gempick|Test Item|UnusualTest|4098\n"
+          << "gempick|test item|UnusualUpdated|4098\n"
           << "ethpick|Test Item|15|UnusualTest|4098\n"
+          << "ethpick|test item|22|UnusualUpdated|4098\n"
+          << "glow|npc_dota_hero_alpha|particles/test_glow.vpcf|0:PATTACH_WORLDORIGIN: 1.5 , -2.25 , +0.5 \n"
+          << "glow|npc_dota_hero_alpha|particles/bad_glow.vpcf|0:PATTACH_WORLDORIGIN:+-1,1.5abc,+\n"
           << "kinitem|4098|77,88\n";
     }
+    const char* prevLocale = std::setlocale(LC_NUMERIC, nullptr);
+    std::string savedLocale = prevLocale ? prevLocale : "C";
+    bool switchedCommaLocale = false;
+    for (const char* loc : {"German", "de-DE", "de_DE.UTF-8", "ru_RU.UTF-8"}) {
+        if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+            switchedCommaLocale = true;
+            break;
+        }
+    }
+    EXPECT(switchedCommaLocale);
     const LONG verBefore = dsl::g_rulesVersion.load();
     EXPECT(dsl::LoadConfig(cfgPath));
+    std::setlocale(LC_NUMERIC, savedLocale.c_str());
     DeleteFileA(cfgPath.c_str());
 
     EXPECT(dsl::g_rulesVersion.load() == verBefore + 1);
@@ -446,9 +464,41 @@ void TestLoadConfig() {
         EXPECT(dsl::g_shaders[dsl::kShaderMap] == "materials/custom_map.vmat");
         EXPECT(dsl::g_prismDefs.count(4098) == 1);
         EXPECT(dsl::g_prismPickByDef.count(4098) == 1);
-        EXPECT(dsl::g_prismPickByDef[4098].r == 0xFF && dsl::g_prismPickByDef[4098].g == 0x80 && dsl::g_prismPickByDef[4098].b == 0x40);
-        EXPECT(dsl::g_ethPickByDef[4098] == 15u);
+        EXPECT(dsl::g_prismPickByDef[4098].r == 0x11 && dsl::g_prismPickByDef[4098].g == 0x22 && dsl::g_prismPickByDef[4098].b == 0x33);
+        EXPECT(dsl::g_ethPickByDef[4098] == 22u);
         EXPECT(dsl::g_kinPickByDef[4098].size() == 2 && dsl::g_kinPickByDef[4098][0] == 77u && dsl::g_kinPickByDef[4098][1] == 88u);
+        EXPECT(dsl::g_gemPicksJs == "{\"test item\":\"UnusualUpdated\"}");
+        EXPECT(dsl::g_ethPicksJs == "{\"test item\":[22,\"UnusualUpdated\"]}");
+        EXPECT(dsl::g_glowDefs.size() == 2 && dsl::g_glowDefs[0].cps.size() == 1 && dsl::g_glowDefs[1].cps.size() == 1);
+        if (dsl::g_glowDefs.size() >= 2 && !dsl::g_glowDefs[0].cps.empty() && !dsl::g_glowDefs[1].cps.empty()) {
+            const auto& cp = dsl::g_glowDefs[0].cps[0];
+            EXPECT(cp.world);
+            EXPECT(std::fabs(cp.vec[0] - 1.5f) < 1e-5f);
+            EXPECT(std::fabs(cp.vec[1] - (-2.25f)) < 1e-5f);
+            EXPECT(std::fabs(cp.vec[2] - 0.5f) < 1e-5f);
+            const auto& bad = dsl::g_glowDefs[1].cps[0];
+            EXPECT(bad.vec[0] == 0.0f && bad.vec[1] == 0.0f && bad.vec[2] == 0.0f);
+        }
+    }
+
+    // LoadQuickRequests trims trailing CR from CRLF lines (advance past timer tick used by g_quickRequestAfter).
+    Sleep(25);
+    std::string reqPath = std::string(tmpDir) + "dsl_unit_test_req_" + std::to_string(GetCurrentProcessId()) + ".cfg";
+    const ULONGLONG reqTick = GetTickCount64();
+    {
+        std::ofstream f(reqPath, std::ios::binary | std::ios::trunc);
+        f << reqTick << "|1234|@style=1\r\n";
+    }
+    EXPECT(dsl::LoadQuickRequests(reqPath));
+    DeleteFileA(reqPath.c_str());
+    {
+        dsl::SharedLock lock(dsl::g_quickLock);
+        EXPECT(!dsl::g_quickRequests.empty());
+        if (!dsl::g_quickRequests.empty()) {
+            const auto& lastReq = dsl::g_quickRequests.back();
+            EXPECT(lastReq.at == reqTick);
+            EXPECT(lastReq.payload == "1234|@style=1");
+        }
     }
     {
         dsl::SharedLock lock(dsl::g_personaLock);
