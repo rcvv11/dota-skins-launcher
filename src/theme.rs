@@ -49,14 +49,22 @@ pub const CONTROL_H: f32 = 34.0;
 /// Segoe UI Semibold, else Bold: the face of headings and labels.
 pub const SEMIBOLD_FILES: [&str; 2] = ["seguisb.ttf", "segoeuib.ttf"];
 
+fn windows_fonts_dir() -> std::path::PathBuf {
+    std::env::var_os("WINDIR")
+        .filter(|v| !v.is_empty())
+        .map(|w| std::path::PathBuf::from(w).join("Fonts"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"))
+}
+
 /// Loads and caches the semibold UI font bytes once so theme setup and glyph outline metrics share one read.
 pub fn semibold_font_bytes() -> Option<std::sync::Arc<[u8]>> {
     static BYTES: std::sync::OnceLock<Option<std::sync::Arc<[u8]>>> = std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            let dir = windows_fonts_dir();
             SEMIBOLD_FILES
                 .iter()
-                .find_map(|name| std::fs::read(format!(r"C:\Windows\Fonts\{name}")).ok())
+                .find_map(|name| std::fs::read(dir.join(name)).ok())
                 .map(std::sync::Arc::from)
         })
         .clone()
@@ -96,7 +104,8 @@ pub fn install(ctx: &egui::Context) {
 fn install_fonts(ctx: &egui::Context) {
     use ab_glyph::Font as _;
     let mut fonts = egui::FontDefinitions::default();
-    let read = |name: &str| std::fs::read(format!(r"C:\Windows\Fonts\{name}")).ok();
+    let fonts_dir = windows_fonts_dir();
+    let read = |name: &str| std::fs::read(fonts_dir.join(name)).ok();
 
     let base: Vec<String> = fonts
         .families
@@ -257,7 +266,8 @@ pub fn vgradient(rect: Rect, top: Color32, bottom: Color32) -> Shape {
 /// made once per key. Painted as an image it keeps rounded corners smooth, which a
 /// coloured mesh can't.
 fn gradient_texture(ctx: &egui::Context, key: &str, stops: &[Color32], vertical: bool) -> egui::TextureHandle {
-    let id = egui::Id::new(("gradient", key));
+    let stops = if stops.is_empty() { &[Color32::TRANSPARENT][..] } else { stops };
+    let id = egui::Id::new(("gradient", key, vertical, stops));
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return tex;
     }
@@ -679,7 +689,8 @@ pub fn segmented(ui: &mut Ui, id_salt: &str, options: &[String], selected: usize
         x += w;
     }
     let target = segs[selected];
-    let ax = ui.ctx().animate_value_with_time(id.with("x"), target.min.x, 0.16);
+    let rel_x = target.min.x - rect.min.x;
+    let ax = rect.min.x + ui.ctx().animate_value_with_time(id.with("x"), rel_x, 0.16);
     let aw = ui.ctx().animate_value_with_time(id.with("w"), target.width(), 0.16);
     let p = ui.painter();
     p.rect(rect, Rounding::same(R_MD + 1.0), SURFACE, Stroke::new(1.0_f32, BORDER));
@@ -950,15 +961,22 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32, with_dot: bool) -> Respons
 /// A dialog over the dimmed window (the rest can't be clicked meanwhile).
 pub fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new(id).with("backdrop"))
-        .order(egui::Order::PanelResizeLine)
+    let win_id = egui::Id::new(id);
+    let backdrop_id = win_id.with("backdrop");
+    let backdrop_layer = egui::LayerId::new(egui::Order::Foreground, backdrop_id);
+    let win_layer = egui::LayerId::new(egui::Order::Foreground, win_id);
+    egui::Area::new(backdrop_id)
+        .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
             ui.allocate_rect(screen, Sense::click_and_drag());
         });
+    // Pin the modal window above its backdrop without stealing z-order from popups/menus.
+    ctx.set_sublayer(backdrop_layer, win_layer);
     egui::Window::new(id)
-        .id(egui::Id::new(id))
+        .id(win_id)
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .resizable(false)
         .collapsible(false)

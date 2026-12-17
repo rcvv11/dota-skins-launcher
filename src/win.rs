@@ -175,7 +175,8 @@ fn utf16_until_nul(units: &[u16]) -> String {
 /// Reads UTF-16 text from the Windows clipboard, if available.
 pub fn clipboard_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
-    const MAX_UNITS: usize = 4 * 1024 * 1024;
+    // Allow one extra UTF-16 code unit so callers checking a 4 MiB byte cap distinguish truncation from invalid text.
+    const MAX_UNITS: usize = 4 * 1024 * 1024 + 1;
     unsafe {
         if OpenClipboard(0) == 0 {
             return None;
