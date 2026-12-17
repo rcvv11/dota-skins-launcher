@@ -1,7 +1,10 @@
-if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemNote: "Only you see the gem: the item on your account does not change.", ethNone: "No ethereal gem", ethColor: "COLOR", ethColorDefault: "Default color", kinNone: "Remove gem", addGem: "ADD GEM", replaceGem: "REPLACE GEM", extractGem: "EXTRACT GEM" };
-(function () {
-  var dslIpc = (typeof DSL_IPC === "string") ? DSL_IPC : "";
-  if (typeof DSL_IPC !== "undefined") DSL_IPC = "";
+(function (rootGlobal) {
+  if (typeof rootGlobal.DSLTxt === "undefined") rootGlobal.DSLTxt = { gemOwn: "The item's own gem", gemNote: "Only you see the gem: the item on your account does not change.", ethNone: "No ethereal gem", ethColor: "COLOR", ethColorDefault: "Default color", kinNone: "Remove gem", addGem: "ADD GEM", replaceGem: "REPLACE GEM", extractGem: "EXTRACT GEM" };
+  var ns = rootGlobal.__DSL || (rootGlobal.__DSL = {});
+  var dslTxt = rootGlobal.DSLTxt || {};
+  ns.txt = dslTxt;
+  var dslIpc = (typeof rootGlobal.DSL_IPC === "string") ? rootGlobal.DSL_IPC : "";
+  if (typeof rootGlobal.DSL_IPC !== "undefined") rootGlobal.DSL_IPC = "";
   function DSLSend(cmd) {
     if (dslIpc) $.Msg(dslIpc + cmd);
   }
@@ -9,11 +12,12 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
   if (!ctx) return;
   var root = ctx;
   while (root.GetParent()) root = root.GetParent();
-  // Deduplicate per panel tree (dashboard vs match HUD) using a monotonic loop id.
-  if (typeof DSLNextLoopId === "undefined") DSLNextLoopId = 0;
-  var me = String(++DSLNextLoopId);
+  // Deduplicate per panel tree (dashboard vs match HUD) using a monotonic sequence stored on root.
   var hb = parseFloat(root.GetAttributeString("dsl_hb", "0")) || 0;
   if (Date.now() - hb < 2000) return;
+  var nextSeq = (parseInt(root.GetAttributeString("dsl_loop_seq", "0"), 10) || 0) + 1;
+  var me = nextSeq + "_" + Date.now() + "_" + Math.floor(Math.random() * 1e9);
+  root.SetAttributeString("dsl_loop_seq", String(nextSeq));
   root.SetAttributeString("dsl_loop", me);
   var loopKind = (root.paneltype === "DOTADashboard" || root.FindChildTraverse("DashboardCore") ||
               root.FindChildrenWithClassTraverse("DashboardPage").length > 0 || /dashboard/i.test(root.id || "")) ? "dash" : "hud";
@@ -23,6 +27,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
   var lastMenu = null, lastPreGame = null;
   var lastHero = "", lastHeroWhy = "", lastPicked = "";
   var cachedHudChat = null;
+  var cachedPopupMgr = null, cachedDashPages = null, dslDetailsTicked = 0;
   function DSLTextInputActive(root) {
     try {
       if (!cachedHudChat || !cachedHudChat.IsValid()) cachedHudChat = root.FindChildTraverse("HudChat");
@@ -45,7 +50,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     return (list || []).map(DSLSanitizeField).join("\t");
   }
   // Persona / classic tab switch (hero page & strategy screen).
-  DSLPersonaSwitch = function (sel, nameOf) {
+  var DSLPersonaSwitch = function (sel, nameOf) {
     if (!sel || !sel.IsValid()) return;
     var pb = sel.FindChildTraverse("PersonaInvisibleButton");
     var db = sel.FindChildTraverse("DefaultCosmeticGroupButton");
@@ -63,13 +68,13 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     if (pc) pc.SetPanelEvent("onactivate", function () { send(true); });
     db.SetPanelEvent("onactivate", function () { send(false); });
   };
-  DSLLoc = function (tok, fallback) {
+  var DSLLoc = function (tok, fallback) {
     var t = $.Localize(tok);
     return t && t.charAt(0) !== "#" ? t : fallback;
   };
   // --- Gem state & shared popup builders ---
-  if (typeof DSLGems === "undefined") DSLGems = { colors: [], picks: {}, session: {}, icons: {} };
-  DSLSetGems = function (colors, picks, items) {
+  var DSLGems = ns.gems || (ns.gems = { colors: [], picks: {}, session: {}, icons: {} });
+  var DSLSetGems = ns.setGems = function (colors, picks, items) {
     DSLGems.colors = colors || [];
     DSLGems.picks = {};
     for (var k in picks || {}) DSLGems.picks[k.toLowerCase()] = picks[k];
@@ -80,24 +85,26 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     });
     DSLGems.session = {};
   };
-  if (typeof DSLEth === "undefined") DSLEth = { gems: [], picks: {}, session: {} };
-  DSLSetEthereals = function (gems, picks) {
+  var DSLEth = ns.eth || (ns.eth = { gems: [], picks: {}, session: {} });
+  var DSLSetEthereals = ns.setEthereals = function (gems, picks) {
     DSLEth.gems = gems || [];
     DSLEth.picks = {};
     for (var k in picks || {}) DSLEth.picks[k.toLowerCase()] = picks[k];
     DSLEth.session = {};
   };
-  if (typeof DSLKin === "undefined") DSLKin = { gems: {}, picks: {}, session: {} };
-  DSLSetKinetics = function (gems, picks) {
-    DSLKin.gems = gems || {};
-    DSLKin.picks = picks || {};
+  var DSLKin = ns.kin || (ns.kin = { gems: {}, picks: {}, session: {} });
+  var DSLSetKinetics = ns.setKinetics = function (gems, picks) {
+    DSLKin.gems = {};
+    for (var gk in gems || {}) DSLKin.gems[String(gk).toLowerCase()] = gems[gk];
+    DSLKin.picks = {};
+    for (var pk in picks || {}) DSLKin.picks[String(pk).toLowerCase()] = picks[pk];
     DSLKin.session = {};
   };
-  DSLGemName = function (name) {
+  var DSLGemName = function (name) {
     var t = $.Localize("#" + name);
     return t && t.charAt(0) !== "#" ? t : name.replace(/^Unusual/, "").replace(/([a-z])([A-Z])/g, "$1 $2");
   };
-  DSLPageItemNames = function (page) {
+  var DSLPageItemNames = function (page) {
     var out = [];
     var add = function (t) {
       if (!t || t.charAt(0) === "#") return;
@@ -111,7 +118,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     });
     return out;
   };
-  DSLGemPickOf = function (names) {
+  var DSLGemPickOf = function (names) {
     for (var i = 0; i < names.length; i++) {
       var k = names[i].toLowerCase();
       if (DSLGems.session.hasOwnProperty(k)) return DSLGems.session[k];
@@ -122,7 +129,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     }
     return "";
   };
-  DSLEthPickOf = function (names) {
+  var DSLEthPickOf = function (names) {
     for (var i = 0; i < names.length; i++) {
       var k = names[i].toLowerCase();
       if (DSLEth.session.hasOwnProperty(k)) return DSLEth.session[k];
@@ -133,23 +140,23 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     }
     return [0, ""];
   };
-  DSLEthInfo = function (id) {
+  var DSLEthInfo = function (id) {
     if (!id) return null;
     for (var i = 0; i < DSLEth.gems.length; i++) if (DSLEth.gems[i][0] === id) return DSLEth.gems[i];
     return null;
   };
-  DSLKinHeroNpc = function (page) {
+  var DSLKinHeroNpc = function (page) {
     var hi = page.FindChildTraverse("HeroIcon");
     var npc = hi ? String(hi.heroname || hi.heroName || hi.GetAttributeString("heroname", "") || "").toLowerCase() : "";
     if (npc && npc.indexOf("npc_dota_hero_") !== 0) npc = "npc_dota_hero_" + npc;
     return npc;
   };
-  DSLKinPicksOf = function (npc) {
+  var DSLKinPicksOf = function (npc) {
     if (!npc) return [];
     if (DSLKin.session.hasOwnProperty(npc)) return DSLKin.session[npc];
     return DSLKin.picks[npc] || [];
   };
-  DSLGemIsPrismatic = function (gem) {
+  var DSLGemIsPrismatic = function (gem) {
     var types = gem.FindChildrenWithClassTraverse("GemType");
     var lab = types.length && types[0].GetChildCount() ? types[0].GetChild(0) : null;
     var text = lab && lab.text ? lab.text.toLowerCase() : "";
@@ -157,7 +164,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     var want = ($.Localize("#DOTA_WearableType_Prismatic_Gem") || "").toLowerCase();
     return (want && want.charAt(0) !== "#" && text.indexOf(want) >= 0) || text.indexOf("prismatic") >= 0 || text.indexOf("призмат") >= 0;
   };
-  DSLGemNameLabel = function (gem) {
+  var DSLGemNameLabel = function (gem) {
     var names = gem.FindChildrenWithClassTraverse("GemName");
     if (!names.length) return null;
     for (var c = names[0].GetChildCount() - 1; c >= 0; c--) {
@@ -293,7 +300,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     }
     if (showNote) {
       var desc = $.CreatePanel("Label", box, "Description");
-      desc.text = DSLTxt.gemNote || "";
+      desc.text = (rootGlobal.DSLTxt || dslTxt).gemNote || "";
       desc.style.horizontalAlign = "center";
       desc.style.fontSize = "20px";
       desc.style.color = "#afb4b4";
@@ -364,7 +371,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       return a.name.localeCompare ? a.name.localeCompare(b.name) : (a.name < b.name ? -1 : 1);
     });
   }
-  DSLGemMenu = function (root, names) {
+  var DSLGemMenu = function (root, names) {
     var icon = "";
     for (var k = 0; k < names.length && !icon; k++) icon = DSLGems.icons[names[k].toLowerCase()] || "";
     var dlg = DSLOpenGemPopup(root, icon, true);
@@ -386,13 +393,13 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         }
       );
     };
-    add("", "", DSLTxt.gemOwn || "-");
+    add("", "", (rootGlobal.DSLTxt || dslTxt).gemOwn || "-");
     for (var i = 0; i < colors.length; i++) {
       var cn = colors[i].name;
       add(colors[i].key, colors[i].hex, nameOf && nameOf.charAt(0) !== "#" ? nameOf.replace("%s1", cn) : cn);
     }
   };
-  DSLEthMenu = function (root, names) {
+  var DSLEthMenu = function (root, names) {
     var dlg = DSLOpenGemPopup(root, "", true);
     var cur = DSLEthPickOf(names);
     var curId = cur[0] || 0;
@@ -409,18 +416,18 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
           DSLSend("LOG eth " + (id ? String(id) : "-") + " for " + names.join(" / "));
           var next = id ? [id, colorable ? curCol : ""] : [0, ""];
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = next;
-          if (typeof DSLClearGlows === "function") DSLClearGlows();
+          DSLClearGlows();
           dlg.close();
         }
       );
     };
-    add(0, DSLTxt.ethNone || "-", "", 0);
+    add(0, (rootGlobal.DSLTxt || dslTxt).ethNone || "-", "", 0);
     for (var i = 0; i < DSLEth.gems.length; i++) {
       var g = DSLEth.gems[i];
       add(g[0], g[1], g[2], g[3]);
     }
   };
-  DSLEthColorMenu = function (root, names) {
+  var DSLEthColorMenu = function (root, names) {
     var dlg = DSLOpenGemPopup(root, "", false);
     var cur = DSLEthPickOf(names);
     var curId = cur[0] || 0;
@@ -436,15 +443,15 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         function () {
           DSLSend("PICK 0|@ethcol\t" + DSLSanitizeField(key || "-") + "\t" + DSLJoinFields(names));
           for (var n = 0; n < names.length; n++) DSLEth.session[names[n].toLowerCase()] = [curId, key];
-          if (typeof DSLClearGlows === "function") DSLClearGlows();
+          DSLClearGlows();
           dlg.close();
         }
       );
     };
-    add("", "", DSLTxt.ethColorDefault || "Default");
+    add("", "", (rootGlobal.DSLTxt || dslTxt).ethColorDefault || "Default");
     for (var i = 0; i < colors.length; i++) add(colors[i].key, colors[i].hex, colors[i].name);
   };
-  DSLKinMenu = function (root, npc, names, replaceId) {
+  var DSLKinMenu = function (root, npc, names, replaceId) {
     var dlg = DSLOpenGemPopup(root, "", true);
     var curList = DSLKinPicksOf(npc).slice();
     var gems = DSLKin.gems[npc] || [];
@@ -477,7 +484,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         }
       );
     };
-    if (replaceId > 0) add(0, DSLTxt.kinNone || "Remove gem");
+    if (replaceId > 0) add(0, (rootGlobal.DSLTxt || dslTxt).kinNone || "Remove gem");
     for (var i = 0; i < gems.length; i++) {
       if (replaceId === 0 && curList.indexOf(gems[i][0]) >= 0) continue;
       add(gems[i][0], gems[i][1]);
@@ -594,12 +601,13 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     apply(page.FindChildrenWithClassTraverse("IsPortrait"), "3px 0px 0px 3px");
   }
   // Bind native DOTAOwnedItemDetailsPage GemContainer rows to our gem pickers.
-  DSLGemTick = function (root, scope) {
+  var DSLGemTick = function (root, scope) {
     var gems = (scope || root).FindChildrenWithClassTraverse("GemContainer");
     if (!gems.length) return;
-    var addText = DSLLoc("#DOTA_econ_item_details_add_gem", DSLTxt.addGem || "ADD GEM");
-    var repText = DSLLoc("#DOTA_econ_item_details_replace_gem", DSLTxt.replaceGem || "REPLACE GEM");
-    var extText = DSLLoc("#DOTA_econ_item_details_extract_gem", DSLTxt.extractGem || "EXTRACT GEM");
+    var txt = rootGlobal.DSLTxt || dslTxt;
+    var addText = DSLLoc("#DOTA_econ_item_details_add_gem", txt.addGem || "ADD GEM");
+    var repText = DSLLoc("#DOTA_econ_item_details_replace_gem", txt.replaceGem || "REPLACE GEM");
+    var extText = DSLLoc("#DOTA_econ_item_details_extract_gem", txt.extractGem || "EXTRACT GEM");
     var kinIdxByPage = {};
     var touchedPages = [];
     var pageInfo = [];
@@ -689,7 +697,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
             cdot.style.borderRadius = "2px";
             cdot.style.border = "1px solid #ffffff44";
             var cl = $.CreatePanel("Label", inner, "");
-            cl.text = DSLTxt.ethColor || "COLOR";
+            cl.text = txt.ethColor || "COLOR";
             cl.style.verticalAlign = "center";
             if (ebtn) eControls.MoveChildBefore(cbtn, ebtn);
           }
@@ -808,7 +816,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
                     DSLSend("PICK 0|@eth\t-\t" + DSLJoinFields(n));
                     DSLSend("LOG eth - for " + n.join(" / "));
                     for (var i = 0; i < n.length; i++) DSLEth.session[n[i].toLowerCase()] = [0, ""];
-                    if (typeof DSLClearGlows === "function") DSLClearGlows();
+                    DSLClearGlows();
                   }
                   if (doPrism) {
                     DSLSend("PICK 0|@gem\t-\t" + DSLJoinFields(n));
@@ -839,7 +847,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       }
     }
   };
-  DSLHeroName = function (ent, player) {
+  var DSLHeroName = function (ent, player) {
     var n = tryGet(function () { return Entities.GetUnitName(ent) || ""; }, "");
     if (!n && player >= 0 && Players.GetPlayerSelectedHero) {
       n = tryGet(function () { return Players.GetPlayerSelectedHero(player) || ""; }, "");
@@ -855,6 +863,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
       root.SetAttributeString("dsl_hb", "" + Date.now());
       var inMenu = tryGet(function () { return typeof Game !== "undefined" && Game.GetState() === 0; }, false);
+      var leavingMenu = lastMenu === true && !inMenu;
       if (inMenu !== lastMenu) { lastMenu = inMenu; DSLSend("MENU " + (inMenu ? 1 : 0)); }
       var preGame = false;
       if (!inMenu) {
@@ -920,7 +929,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         } catch (err) { DSLSend("LOG strategy persona error " + err); }
       }
       if (!inActiveMatch || loopKind === "hud") DSLSend("GTICK " + loopKind);
-      if (loopKind === "dash" && inMenu) DSLGlowTick(); else DSLForgetGlows();
+      if (loopKind === "dash" && inMenu) DSLGlowTick(); else DSLForgetGlows(leavingMenu);
       if (dashHidden) nextDelay = 2.0;
     } catch (e) {
       DSLSend("LOG error " + e);
@@ -954,7 +963,6 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     $.Schedule(delay, fastTick);
   }
   fastTick();
-  var cachedPopupMgr = null, cachedDashPages = null, dslDetailsTicked = 0;
   function detailsWatchTick() {
     var delay = 0.1;
     try {
@@ -990,15 +998,15 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       $.Schedule(0, function () { if (lastMenu) DSLGlowTick(); });
     }
   }
-  DSLSetItemHosts = function (m) {
+  var DSLSetItemHosts = ns.setItemHosts = function (m) {
     itemHosts = m || {};
     scheduleMenuGlows();
   };
-  DSLSetEntityGems = function (m) {
+  var DSLSetEntityGems = ns.setEntityGems = function (m) {
     entityGems = m || {};
     scheduleMenuGlows();
   };
-  DSLSetQuickHeroes = function (heroes) {
+  var DSLSetQuickHeroes = ns.setQuickHeroes = function (heroes) {
     var had = Object.keys(quickHeroes).length > 0;
     quickHeroes = heroes || {};
     if (had && lastMenu && loopKind === "dash") {
@@ -1023,21 +1031,41 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     }
     return null;
   }
-  function dropGlow(k) {
+  function dropGlow(k, forceDestroy) {
     var g = glowFx[k];
-    var alive = g && (g.handle >= 0 ? hostListed(g.handle) && Entities.IsValidEntity(g.ent) : Entities.IsValidEntity(g.ent));
-    if (alive) {
-      tryGet(function () { Particles.DestroyParticleEffect(g.p, false); Particles.ReleaseParticleIndex(g.p); });
-    }
     delete glowFx[k];
+    if (!g || typeof Particles === "undefined" || typeof g.p !== "number" || g.p < 0) return;
+    var shouldDestroy = !!forceDestroy;
+    if (!shouldDestroy && typeof Entities !== "undefined") {
+      shouldDestroy = tryGet(function () {
+        return g.handle >= 0 ? hostListed(g.handle) && Entities.IsValidEntity(g.ent) : Entities.IsValidEntity(g.ent);
+      }, false);
+    }
+    if (shouldDestroy) {
+      tryGet(function () { Particles.DestroyParticleEffect(g.p, true); });
+      tryGet(function () { Particles.ReleaseParticleIndex(g.p); });
+    }
   }
-  DSLClearGlows = function () {
-    for (var k in glowFx) dropGlow(k);
+  var DSLClearGlows = ns.clearGlows = function () {
+    var keys = Object.keys(glowFx);
+    for (var i = 0; i < keys.length; i++) dropGlow(keys[i], false);
     glowFx = {};
   };
-  DSLForgetGlows = function () { glowFx = {}; };
+  function DSLForgetGlows(leavingMenu) {
+    var keys = Object.keys(glowFx);
+    for (var i = 0; i < keys.length; i++) {
+      if (leavingMenu) dropGlow(keys[i], true);
+      else delete glowFx[keys[i]];
+    }
+    glowFx = {};
+    if (leavingMenu) {
+      // C++ OnParticlesMenuChanged resets its sent cache, so returning to menu resends fresh hosts.
+      itemHosts = {};
+      entityGems = {};
+    }
+  }
   var glowHostLogged = {}, pendingGlows = null;
-  DSLSetGlows = function (list) {
+  var DSLSetGlows = ns.setGlows = function (list) {
     pendingGlows = list || [];
     if (lastMenu && loopKind === "dash") {
       $.Schedule(0, function () {
@@ -1047,7 +1075,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       });
     }
   };
-  DSLGlowTick = function () {
+  var DSLGlowTick = function () {
     if (typeof Particles === "undefined") return;
     if (pendingGlows) {
       DSLClearGlows();
@@ -1062,7 +1090,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
       var wanted = {};
       for (var g0 = 0; g0 < glowList.length; g0++) {
         if (quickHeroes[glowList[g0].npc] || glowList[g0].place === 2) continue;
-        if (typeof DSLDressed !== "undefined" && DSLDressed[glowList[g0].npc] && glowList[g0].place !== 3) continue;
+        if (rootGlobal.DSLDressed && rootGlobal.DSLDressed[glowList[g0].npc] && glowList[g0].place !== 3) continue;
         wanted[glowList[g0].npc] = true;
       }
       var targets = [];
@@ -1077,7 +1105,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
         for (var g = 0; g < glowList.length; g++) {
           var gl = glowList[g];
           if (quickHeroes[gl.npc] || gl.npc !== name || gl.place === 2) continue;
-          if (typeof DSLDressed !== "undefined" && DSLDressed[gl.npc] && gl.place !== 3) continue;
+          if (rootGlobal.DSLDressed && rootGlobal.DSLDressed[gl.npc] && gl.place !== 3) continue;
           var host = hostOf(gl, ent);
           if (!host && gl.place === 3 && gl.item) continue;
           if (!host && gl.place !== 3 && gl.item && itemHosts[gl.item] && itemHosts[gl.item].length) continue;
@@ -1107,7 +1135,8 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
                 cp0Native = true;
               }
             }
-            var p = Particles.CreateParticle(fxs[f], initAttach, on);
+            var p = tryGet(function () { return Particles.CreateParticle(fxs[f], initAttach, on); }, -1);
+            if (typeof p !== "number" || p < 0) continue;
             var hasExplicitColor = false;
             for (var c = 0; c < gl.cps.length; c++) {
               var cp = gl.cps[c];
@@ -1142,7 +1171,7 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
   };
   DSLSend("LOOP " + loopKind);
   DSLSend("LOG loop started in " + ctx.id + " (" + loopKind + ", root " + root.id + ")");
-  DSLRefresh = function (quick) {
+  var DSLRefresh = ns.refresh = function (quick) {
     try {
       var reloadScenesIn = function (container) {
         if (!container || !container.IsValid() || !container.visible) return 0;
@@ -1210,5 +1239,15 @@ if (typeof DSLTxt === "undefined") DSLTxt = { gemOwn: "The item's own gem", gemN
     }
     $.DispatchEvent("DOTALoadoutChanged");
   };
+  // Thin global facade for calls injected from C++.
+  rootGlobal.DSLSetGems = DSLSetGems;
+  rootGlobal.DSLSetEthereals = DSLSetEthereals;
+  rootGlobal.DSLSetKinetics = DSLSetKinetics;
+  rootGlobal.DSLSetItemHosts = DSLSetItemHosts;
+  rootGlobal.DSLSetEntityGems = DSLSetEntityGems;
+  rootGlobal.DSLSetQuickHeroes = DSLSetQuickHeroes;
+  rootGlobal.DSLClearGlows = DSLClearGlows;
+  rootGlobal.DSLSetGlows = DSLSetGlows;
+  rootGlobal.DSLRefresh = DSLRefresh;
   tick();
-})();
+})((typeof globalThis !== "undefined") ? globalThis : (function () { return this; })());
