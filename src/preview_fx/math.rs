@@ -23,6 +23,14 @@ pub(super) fn parse_color_blend_type(v: Option<&Kv3>) -> u8 {
     }
 }
 
+/// Converts 0..255-scaled RGB control-point values into normalized 0..1 range.
+pub(super) fn normalize_cp_rgb(mut rgb: [f32; 3]) -> [f32; 3] {
+    if rgb.iter().any(|&c| c > 1.5) {
+        rgb = rgb.map(|c| c / 255.0);
+    }
+    rgb
+}
+
 pub(super) fn parse_color_scale(v: Option<&Kv3>, cps: &CpBank) -> ColorScaleInput {
     let Some(v) = v else { return ColorScaleInput::Const([1.0, 1.0, 1.0]) };
     if let Some(arr) = v.as_vec3() {
@@ -41,10 +49,7 @@ pub(super) fn parse_color_scale(v: Option<&Kv3>, cps: &CpBank) -> ColorScaleInpu
         "PVEC_TYPE_CP_VALUE" => {
             let cp = v.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
             let scale = v.get("m_vCPValueScale").and_then(Kv3::as_vec3).unwrap_or([1.0, 1.0, 1.0]);
-            let mut rgb = std::array::from_fn(|i| cps.raw(cp)[i] * scale[i]);
-            if rgb.iter().any(|&c| c > 1.5) {
-                rgb = rgb.map(|c| c / 255.0);
-            }
+            let rgb = normalize_cp_rgb(std::array::from_fn(|i| cps.raw(cp)[i] * scale[i]));
             ColorScaleInput::Const(rgb)
         }
         "PVEC_TYPE_FLOAT_INTERP_GRADIENT" => {
@@ -133,7 +138,20 @@ pub(super) fn float_range(v: &Kv3, cps: &CpBank, allow_sign_flip: bool) -> (f32,
         "PF_TYPE_RANDOM_UNIFORM" | "PF_TYPE_RANDOM_BIASED" => {
             let a = v.get("m_flRandomMin").and_then(Kv3::as_f32).unwrap_or(0.0);
             let b = v.get("m_flRandomMax").and_then(Kv3::as_f32).unwrap_or(a);
-            (a.min(b), a.max(b))
+            let (r0, r1) = (a.min(b), a.max(b));
+            let map = CompiledFloatMap::from_kv(v);
+            let m0 = map.apply(r0);
+            let m1 = map.apply(r1);
+            let (mut lo, mut hi) = (m0.min(m1), m0.max(m1));
+            if let CompiledFloatMap::Curve(knots) = &map {
+                for k in knots {
+                    if k.x > r0 && k.x < r1 {
+                        lo = lo.min(k.y);
+                        hi = hi.max(k.y);
+                    }
+                }
+            }
+            (lo, hi)
         }
         "PF_TYPE_CONTROL_POINT_COMPONENT" => {
             let mut rng = 1u64;
@@ -160,17 +178,15 @@ pub(super) fn eval_float_at(v: &Kv3, cps: &CpBank, rng: &mut u64, default: f32, 
         return n;
     }
     let kind = v.get("m_nType").and_then(Kv3::as_str).unwrap_or("");
+    let mut sign_flip = false;
     let raw = match kind {
         // Literal inputs retain inactive map settings in compiled resources.
         "PF_TYPE_LITERAL" => return v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(default),
         "PF_TYPE_RANDOM_UNIFORM" | "PF_TYPE_RANDOM_BIASED" => {
             let a = v.get("m_flRandomMin").and_then(Kv3::as_f32).unwrap_or(default);
             let b = v.get("m_flRandomMax").and_then(Kv3::as_f32).unwrap_or(a);
-            let mut val = rand_range(rng, a.min(b), a.max(b));
-            if v.get("m_bHasRandomSignFlip").and_then(Kv3::as_bool) == Some(true) && rand01(rng) < 0.5 {
-                val = -val;
-            }
-            return val;
+            sign_flip = v.get("m_bHasRandomSignFlip").and_then(Kv3::as_bool) == Some(true);
+            rand_range(rng, a.min(b), a.max(b))
         }
         "PF_TYPE_CONTROL_POINT_COMPONENT" => {
             let cp = v.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
@@ -180,7 +196,11 @@ pub(super) fn eval_float_at(v: &Kv3, cps: &CpBank, rng: &mut u64, default: f32, 
         "PF_TYPE_COLLECTION_AGE" => collection_age,
         _ => return v.get("m_flLiteralValue").and_then(Kv3::as_f32).unwrap_or(default),
     };
-    map_float_input(v,raw)
+    let mut mapped = map_float_input(v, raw);
+    if sign_flip && rand01(rng) < 0.5 {
+        mapped = -mapped;
+    }
+    mapped
 }
 
 #[derive(Clone)]
@@ -283,13 +303,16 @@ impl CompiledFloatInput {
         Self { source, map: CompiledFloatMap::from_kv(v) }
     }
 
+    /// Evaluates collection-level float inputs; returns `None` for per-particle sources.
     #[inline]
-    pub(super) fn eval_at(&self, cps: &CpBank, collection_age: f32) -> f32 {
+    pub(super) fn eval_at(&self, cps: &CpBank, collection_age: f32) -> Option<f32> {
         match self.source {
-            FloatInputSource::Literal(x) => x,
-            FloatInputSource::CpComp { cp, comp } => self.map.apply(cps.raw(cp)[comp]),
-            FloatInputSource::CollectionAge => self.map.apply(collection_age),
-            _ => self.map.apply(collection_age),
+            FloatInputSource::Literal(x) => Some(x),
+            FloatInputSource::CpComp { cp, comp } => Some(self.map.apply(cps.raw(cp)[comp])),
+            FloatInputSource::CollectionAge => Some(self.map.apply(collection_age)),
+            FloatInputSource::ParticleNumber
+            | FloatInputSource::ParticleNumberNormalized
+            | FloatInputSource::ParticleFloat(_) => None,
         }
     }
 }
@@ -430,4 +453,68 @@ pub(super) fn rand_unit_vec3(state: &mut u64) -> [f32; 3] {
     let a = rand_range(state, 0.0, std::f32::consts::TAU);
     let r = (1.0 - z * z).max(0.0).sqrt();
     [r * a.cos(), z, r * a.sin()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_float_at_applies_map_to_random_inputs() {
+        let kv = Kv3::parse(
+            r#"{ m_nType = "PF_TYPE_RANDOM_UNIFORM" m_flRandomMin = 2.0 m_flRandomMax = 2.0 m_nMapType = "PF_MAP_TYPE_MULT" m_flMultFactor = 3.5 }"#,
+        )
+        .unwrap();
+        let mut rng = 1u64;
+        let val = eval_float_at(&kv, &CpBank::default(), &mut rng, 0.0, 0.0);
+        assert!((val - 7.0).abs() < 1e-5);
+
+        // Sign flip applies after REMAP so [0, 1] -> [10, 20] flips to [-20, -10] U [10, 20].
+        let remap_kv = Kv3::parse(
+            r#"{ m_nType = "PF_TYPE_RANDOM_UNIFORM" m_flRandomMin = 1.0 m_flRandomMax = 1.0 m_bHasRandomSignFlip = true m_nMapType = "PF_MAP_TYPE_REMAP" m_flInput0 = 0.0 m_flInput1 = 1.0 m_flOutput0 = 10.0 m_flOutput1 = 20.0 }"#,
+        )
+        .unwrap();
+        let mut saw_neg = false;
+        let mut saw_pos = false;
+        let mut seed = 123u64;
+        for _ in 0..64 {
+            let v = eval_float_at(&remap_kv, &CpBank::default(), &mut seed, 0.0, 0.0);
+            assert!((v.abs() - 20.0).abs() < 1e-5);
+            saw_neg |= v < 0.0;
+            saw_pos |= v > 0.0;
+        }
+        assert!(saw_neg && saw_pos);
+
+        // float_range applies map_float_input before expanding sign flip.
+        let range_kv = Kv3::parse(
+            r#"{ m_nType = "PF_TYPE_RANDOM_UNIFORM" m_flRandomMin = 0.0 m_flRandomMax = 1.0 m_bHasRandomSignFlip = true m_nMapType = "PF_MAP_TYPE_REMAP" m_flInput0 = 0.0 m_flInput1 = 1.0 m_flOutput0 = 10.0 m_flOutput1 = 20.0 }"#,
+        )
+        .unwrap();
+        let (lo, hi) = float_range(&range_kv, &CpBank::default(), true);
+        assert!((lo - (-20.0)).abs() < 1e-5 && (hi - 20.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compiled_float_input_eval_at_returns_none_for_per_particle_sources() {
+        let cps = CpBank::default();
+        let per_particle = CompiledFloatInput {
+            source: FloatInputSource::ParticleNumber,
+            map: CompiledFloatMap::Identity,
+        };
+        assert_eq!(per_particle.eval_at(&cps, 12.0), None);
+        let age = CompiledFloatInput {
+            source: FloatInputSource::CollectionAge,
+            map: CompiledFloatMap::Mult(2.0),
+        };
+        assert_eq!(age.eval_at(&cps, 3.0), Some(6.0));
+    }
+
+    #[test]
+    fn normalize_cp_rgb_scales_only_byte_range() {
+        let scaled = normalize_cp_rgb([255.0, 127.5, 0.0]);
+        assert!((scaled[0] - 1.0).abs() < 1e-5);
+        assert!((scaled[1] - 0.5).abs() < 1e-5);
+        assert_eq!(scaled[2], 0.0);
+        assert_eq!(normalize_cp_rgb([0.8, 1.2, 0.1]), [0.8, 1.2, 0.1]);
+    }
 }

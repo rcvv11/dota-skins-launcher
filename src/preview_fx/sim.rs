@@ -497,24 +497,12 @@ impl EmitterState {
                 let mat = self.cps.mat(*cp);
                 let c = [mat[12], mat[13], mat[14]];
                 let raw_dir = rand_unit_vec3(rng);
-                // Apply `m_vecDistanceBias` in Source 2 local coordinates (x=fwd, y=left, z=up)
-                // before mapping back to glTF `(s2.y, s2.z, s2.x)`.
-                let biased_s2 = [
-                    raw_dir[2] * dist_bias[0],
-                    raw_dir[0] * dist_bias[1],
-                    raw_dir[1] * dist_bias[2],
-                ];
-                let blen = len3(biased_s2);
-                let dir = if blen > 1e-5 {
-                    [biased_s2[1] / blen, biased_s2[2] / blen, biased_s2[0] / blen]
-                } else {
-                    raw_dir
-                };
+                let (offset, vel_dir) = sphere_spawn_offset(raw_dir, *dist_bias);
                 let r = rand_range(rng, *r_min, *r_max);
                 let spd = rand_range(rng, *speed_min, *speed_max);
-                vel[0] += dir[0] * spd;
-                vel[1] += dir[1] * spd;
-                vel[2] += dir[2] * spd;
+                vel[0] += vel_dir[0] * spd;
+                vel[1] += vel_dir[1] * spd;
+                vel[2] += vel_dir[2] * spd;
                 if *local_vel_min != [0.0; 3] || *local_vel_max != [0.0; 3] {
                     let lv = [
                         rand_range(rng, local_vel_min[0], local_vel_max[0]),
@@ -526,7 +514,7 @@ impl EmitterState {
                     vel[1] += wv[1];
                     vel[2] += wv[2];
                 }
-                [c[0] + dir[0] * r, c[1] + dir[1] * r, c[2] + dir[2] * r]
+                [c[0] + offset[0] * r, c[1] + offset[1] * r, c[2] + offset[2] * r]
             }
             SpawnShape::RingWave {
                 cp,
@@ -891,6 +879,40 @@ impl EmitterState {
             trail_len,
             seed: rand01(rng),
         })
+    }
+}
+
+/// Applies `m_vecDistanceBias` as an ellipsoid axis scale in Source 2 local coordinates
+/// `(x=fwd, y=left, z=up)` and returns `(offset, normalized_vel_dir)` in glTF `(y, z, x)`.
+fn sphere_spawn_offset(raw_dir: [f32; 3], dist_bias: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let biased_s2 = [
+        raw_dir[2] * dist_bias[0],
+        raw_dir[0] * dist_bias[1],
+        raw_dir[1] * dist_bias[2],
+    ];
+    let offset = [biased_s2[1], biased_s2[2], biased_s2[0]];
+    let blen = len3(offset);
+    let vel_dir = if blen > 1e-5 {
+        [offset[0] / blen, offset[1] / blen, offset[2] / blen]
+    } else {
+        [0.0; 3]
+    };
+    (offset, vel_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_spawn_offset_scales_ellipsoid_without_renormalizing() {
+        let (off, vel) = sphere_spawn_offset([0.0, 0.0, 1.0], [2.5, 1.0, 0.0]);
+        assert!((off[2] - 2.5).abs() < 1e-5);
+        assert!((vel[2] - 1.0).abs() < 1e-5);
+
+        let (flat_off, flat_vel) = sphere_spawn_offset([0.0, 1.0, 0.0], [1.0, 1.0, 0.0]);
+        assert_eq!(flat_off, [0.0, 0.0, 0.0]);
+        assert_eq!(flat_vel, [0.0, 0.0, 0.0]);
     }
 }
 

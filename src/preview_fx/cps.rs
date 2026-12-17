@@ -487,8 +487,13 @@ pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank, entity_scale: f32)
 }
 
 pub(super) fn set_cp_offset(bank: &mut CpBank, cp: usize, pos: [f32; 3], world: bool, head_cp: usize) {
-    if world { bank.drivers.remove(&cp); }
-    else if let Some(driver) = bank.drivers.get(&head_cp).cloned() { bank.drivers.insert(cp,driver); }
+    if world {
+        bank.drivers.remove(&cp);
+    } else if let Some(driver) = bank.drivers.get(&head_cp).cloned() {
+        bank.drivers.insert(cp, driver);
+    } else {
+        bank.drivers.remove(&cp);
+    }
     let mut mat = if world { S2_TO_GLTF_ROT } else { bank.mat(head_cp) };
     let world_p = if world {
         s2_world_to_gltf(pos)
@@ -533,7 +538,11 @@ pub(super) fn remap_child_cps(kv: &Kv3, parent_bank: &CpBank, child_index: usize
                     let src_cp = (first_src + child_index).min(63);
                     if let Some(v) = parent_bank.cps.get(&src_cp) {
                         child.cps.insert(child_cp, v.clone());
-                        if let Some(driver) = parent_bank.drivers.get(&src_cp) { child.drivers.insert(child_cp,driver.clone()); }
+                        if let Some(driver) = parent_bank.drivers.get(&src_cp) {
+                            child.drivers.insert(child_cp, driver.clone());
+                        } else {
+                            child.drivers.remove(&child_cp);
+                        }
                     }
                 }
             }
@@ -555,7 +564,11 @@ pub(super) fn remap_child_cps(kv: &Kv3, parent_bank: &CpBank, child_index: usize
                 let src_cp = parent_anchor_cp(kv);
                 if let Some(v) = parent_bank.cps.get(&src_cp) {
                     child.cps.insert(dst_cp, v.clone());
-                    if let Some(driver) = parent_bank.drivers.get(&src_cp) { child.drivers.insert(dst_cp,driver.clone()); }
+                    if let Some(driver) = parent_bank.drivers.get(&src_cp) {
+                        child.drivers.insert(dst_cp, driver.clone());
+                    } else {
+                        child.drivers.remove(&dst_cp);
+                    }
                 }
             }
         }
@@ -593,5 +606,39 @@ pub(super) fn eval_op_strength(op: &Kv3, bank: &CpBank) -> f32 {
     };
     let mut dummy_rng = 1u64;
     eval_float(s, bank, &mut dummy_rng, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_child_cps_removes_stale_driver_when_source_is_undriven() {
+        let mut parent = CpBank::default();
+        parent.cps.insert(1, CpValue { raw: [10.0, 20.0, 30.0], ..Default::default() });
+        parent.cps.insert(4, CpValue { raw: [1.0, 2.0, 3.0], ..Default::default() });
+        parent.drivers.insert(
+            4,
+            AttachmentDriver {
+                name: "attach_hitloc".into(),
+                item: None,
+                prefer_hero: false,
+                root: false,
+                initial: S2_TO_GLTF_ROT,
+                offset: None,
+            },
+        );
+        let kv = Kv3::parse(
+            r#"{ m_PreEmissionOperators = [ { _class = "C_OP_SetParentControlPointsToChildCP" m_nNumControlPoints = 1 m_nFirstSourcePoint = 1 m_nChildControlPoint = 4 } ] }"#,
+        )
+        .unwrap();
+        let child = remap_child_cps(&kv, &parent, 0);
+        assert_eq!(child.raw(4), [10.0, 20.0, 30.0]);
+        assert!(!child.drivers.contains_key(&4));
+
+        let mut offset_bank = parent.clone();
+        set_cp_offset(&mut offset_bank, 4, [5.0, 0.0, 0.0], false, 1);
+        assert!(!offset_bank.drivers.contains_key(&4));
+    }
 }
 

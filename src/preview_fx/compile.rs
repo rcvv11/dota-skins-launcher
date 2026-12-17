@@ -1438,10 +1438,10 @@ pub(super) fn parse_initializer(
                 if let Some(value) = init.get("m_InputValue") {
                     let (lo,hi) = match value.get("m_nType").and_then(Kv3::as_str).unwrap_or("") {
                         "PVEC_TYPE_CP_VALUE" => {
-                            let cp=value.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0,63) as usize;
-                            let scale=value.get("m_vCPValueScale").and_then(Kv3::as_vec3).unwrap_or([1.0;3]);
-                            let rgb=std::array::from_fn(|i| cps.raw(cp)[i]*scale[i]);
-                            (rgb,rgb)
+                            let cp = value.get("m_nControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
+                            let scale = value.get("m_vCPValueScale").and_then(Kv3::as_vec3).unwrap_or([1.0; 3]);
+                            let rgb = normalize_cp_rgb(std::array::from_fn(|i| cps.raw(cp)[i] * scale[i]));
+                            (rgb, rgb)
                         }
                         "PVEC_TYPE_RANDOM_UNIFORM" | "PVEC_TYPE_RANDOM_UNIFORM_OFFSET" => {
                             let lo=value.get("m_vRandomMin").and_then(Kv3::as_vec3).unwrap_or([0.0;3]);

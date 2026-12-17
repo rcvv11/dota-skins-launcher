@@ -513,7 +513,7 @@ struct TextureLayerDef {
 impl TextureLayerDef {
     fn at_time(&self, cps: &CpBank, time: f32) -> FxTextureLayer {
         let eval = |opt: &Option<CompiledFloatInput>, default: f32| {
-            opt.as_ref().map(|v| v.eval_at(cps, time)).unwrap_or(default)
+            opt.as_ref().and_then(|v| v.eval_at(cps, time)).unwrap_or(default)
         };
         FxTextureLayer {
             order: self.order,
@@ -523,7 +523,7 @@ impl TextureLayerDef {
             scale: [eval(&self.scale_u, 1.0), eval(&self.scale_v, 1.0)],
             offset: [eval(&self.offset_u, 0.0), eval(&self.offset_v, 0.0)],
             rotation: eval(&self.rotation, 0.0).to_radians(),
-            zoom: self.zoom_scale.as_ref().map(|v| v.eval_at(cps, time)),
+            zoom: self.zoom_scale.as_ref().and_then(|v| v.eval_at(cps, time)),
         }
     }
 }
