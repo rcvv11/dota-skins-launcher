@@ -250,7 +250,7 @@ inline constexpr LONG kUiInGame = 2;
 extern SRWLOCK g_quickLock;
 extern std::vector<QuickRequest> g_quickRequests;
 extern std::unordered_map<int, std::vector<QuickDef>> g_quickDefs;
-extern std::unordered_map<int, std::string> g_quickHeroKeys;
+extern std::unordered_map<int, std::set<std::string>> g_quickHeroKeys;
 extern std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> g_quickAbilityIcons;
 extern std::map<std::pair<int, std::string>, std::set<std::string>> g_quickSlotAbilities;
 extern std::map<std::pair<int, int>, QuickPick> g_quickPicks;

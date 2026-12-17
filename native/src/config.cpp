@@ -26,7 +26,7 @@ std::atomic<const volatile LONG*> g_clientUiState{nullptr};
 SRWLOCK g_quickLock = SRWLOCK_INIT;
 std::vector<QuickRequest> g_quickRequests;
 std::unordered_map<int, std::vector<QuickDef>> g_quickDefs;
-std::unordered_map<int, std::string> g_quickHeroKeys;
+std::unordered_map<int, std::set<std::string>> g_quickHeroKeys;
 std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> g_quickAbilityIcons;
 std::map<std::pair<int, std::string>, std::set<std::string>> g_quickSlotAbilities;
 std::map<std::pair<int, int>, QuickPick> g_quickPicks;
@@ -277,7 +277,7 @@ bool LoadQuickCatalog(const std::string& path) {
     if (!ReadFileUtf8(path, content)) return false;
     std::istringstream file(content);
     std::unordered_map<int, std::vector<QuickDef>> defs;
-    std::unordered_map<int, std::string> heroKeys;
+    std::unordered_map<int, std::set<std::string>> heroKeys;
     std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> abilityIcons;
     std::map<std::pair<int, std::string>, std::set<std::string>> slotAbilities;
 
@@ -288,10 +288,10 @@ bool LoadQuickCatalog(const std::string& path) {
         if (f.empty()) continue;
         if (f[0] == "quickhero" && f.size() >= 3) {
             int hero = atoi(f[1].c_str());
-            if (hero > 0 && !f[2].empty()) heroKeys[hero] = f[2];
+            if (hero > 0 && !f[2].empty()) heroKeys[hero].insert(HeroKey(f[2]));
         } else if (f[0] == "quickui" && f.size() >= 4) {
             int hero = atoi(f[2].c_str());
-            if (hero > 0 && !f[3].empty()) heroKeys.emplace(hero, f[3]);
+            if (hero > 0 && !f[3].empty()) heroKeys[hero].insert(HeroKey(f[3]));
         } else if (f[0] == "quickabilityicon" && f.size() >= 7) {
             int def = atoi(f[1].c_str()), hero = atoi(f[2].c_str()), style = atoi(f[4].c_str());
             std::string slot = Normalize(f[3]), ability = Normalize(f[5]), mod = Normalize(f[6]);

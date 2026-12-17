@@ -22,17 +22,21 @@ pub fn catalog_text(data: &GameData) -> String {
     text
 }
 
-fn hero_key_lines(data: &GameData) -> String {
-    let mut pairs: Vec<(u32, String)> = data
-        .npcs
+fn hero_key_lines_from(
+    npcs: &std::collections::HashMap<String, String>,
+    hero_ids: &std::collections::HashMap<String, u32>,
+) -> String {
+    let mut pairs: Vec<(u32, String)> = npcs
         .iter()
         .filter_map(|(name, npc)| {
-            let id = *data.hero_ids.get(npc)?;
-            Some((id, crate::slot_icons::key(name)))
+            let id = *hero_ids.get(npc)?;
+            let key = crate::slot_icons::key(name);
+            if key.is_empty() { return None; }
+            Some((id, key))
         })
         .collect();
     pairs.sort();
-    pairs.dedup_by_key(|(id, _)| *id);
+    pairs.dedup();
     let mut text = String::new();
     for (id, key) in pairs {
         text.push_str(&format!("quickhero|{id}|{key}\n"));
@@ -40,10 +44,14 @@ fn hero_key_lines(data: &GameData) -> String {
     text
 }
 
+fn hero_key_lines(data: &GameData) -> String {
+    hero_key_lines_from(&data.npcs, &data.hero_ids)
+}
+
 pub fn write_catalog(data: &GameData, game_dir: &Path) -> Result<(), String> {
     static WRITTEN: Mutex<String> = Mutex::new(String::new());
     let pak = std::fs::metadata(game_dir.join("pak01_dir.vpk")).map_err(|e| e.to_string())?;
-    let version = format!("quick-equip-8|{}|{:?}", pak.len(), pak.modified().ok());
+    let version = format!("quick-equip-9|{}|{:?}", pak.len(), pak.modified().ok());
     let path = crate::config::app_dir().join("equip_catalog.cfg");
     let stamp = path.with_extension("version");
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,4 +130,25 @@ fn request_rows(catalog: &crate::catalog::Catalog, ids: &[String], style: Option
         rows.push((tick, format!("{def}|@hero={}\t@style={style}{persona_tag}", skin.hero)));
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn hero_key_lines_keeps_all_aliases_per_hero() {
+        let mut hero_ids = HashMap::new();
+        hero_ids.insert("npc_dota_hero_alpha".into(), 21);
+        let mut npcs = HashMap::new();
+        npcs.insert("npc_dota_hero_alpha".into(), "npc_dota_hero_alpha".into());
+        npcs.insert("alpha".into(), "npc_dota_hero_alpha".into());
+        npcs.insert("zeta".into(), "npc_dota_hero_alpha".into());
+        let out = hero_key_lines_from(&npcs, &hero_ids);
+        assert!(out.contains("quickhero|21|ALPHA\n"));
+        assert!(out.contains("quickhero|21|NPCDOTAHEROALPHA\n"));
+        assert!(out.contains("quickhero|21|ZETA\n"));
+        assert_eq!(out.lines().count(), 3);
+    }
 }

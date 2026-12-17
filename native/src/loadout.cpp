@@ -440,7 +440,7 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
         auto matchesHero = [&](const QuickDef& d) {
             if (heroHint.empty()) return true;
             auto hk = g_quickHeroKeys.find(d.hero);
-            if (hk != g_quickHeroKeys.end()) return HeroKey(hk->second) == heroHint;
+            if (hk != g_quickHeroKeys.end() && hk->second.count(heroHint) > 0) return true;
             std::string suffix = d.npc.compare(0, 14, "npc_dota_hero_") == 0 ? d.npc.substr(14) : d.npc;
             return HeroKey(suffix) == heroHint || HeroKey(d.npc) == heroHint;
         };
