@@ -37,6 +37,15 @@ struct GpuPart {
     mat: HeroMaterialParams,
 }
 
+/// Currently bound draw framebuffer (`None` for the default framebuffer).
+pub(super) unsafe fn current_fbo(gl: &glow::Context) -> Option<glow::Framebuffer> {
+    let raw = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+    u32::try_from(raw)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .map(glow::NativeFramebuffer)
+}
+
 /// RAII cleanup guard that destroys any OpenGL objects created during initialization if an error occurs.
 pub(super) struct GlCleanup<'a> {
     gl: &'a glow::Context,
@@ -48,6 +57,7 @@ pub(super) struct GlCleanup<'a> {
     fbos: Vec<glow::Framebuffer>,
     rbos: Vec<glow::Renderbuffer>,
     samplers: Vec<glow::Sampler>,
+    prev_fbo: Option<Option<glow::Framebuffer>>,
     committed: bool,
 }
 
@@ -63,9 +73,11 @@ impl<'a> GlCleanup<'a> {
             fbos: Vec::new(),
             rbos: Vec::new(),
             samplers: Vec::new(),
+            prev_fbo: None,
             committed: false,
         }
     }
+    pub(super) fn preserve_fbo(&mut self, prev: Option<glow::Framebuffer>) { self.prev_fbo = Some(prev); }
     pub(super) fn program(&mut self, p: glow::Program) -> glow::Program { self.programs.push(p); p }
     pub(super) fn shader(&mut self, s: glow::Shader) -> glow::Shader { self.shaders.push(s); s }
     pub(super) fn vao(&mut self, v: glow::VertexArray) -> glow::VertexArray { self.vaos.push(v); v }
@@ -83,9 +95,17 @@ impl Drop for GlCleanup<'_> {
             return;
         }
         unsafe {
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-            self.gl.bind_vertex_array(None);
+            if let Some(prev) = self.prev_fbo {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, prev);
+            } else if !self.fbos.is_empty() {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
+            if !self.rbos.is_empty() {
+                self.gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            }
+            if !self.vaos.is_empty() {
+                self.gl.bind_vertex_array(None);
+            }
             for &s in &self.samplers { self.gl.delete_sampler(s); }
             for &f in &self.fbos { self.gl.delete_framebuffer(f); }
             for &r in &self.rbos { self.gl.delete_renderbuffer(r); }
@@ -128,6 +148,7 @@ pub(super) struct Gpu {
 impl Gpu {
     pub(super) unsafe fn new(gl: &glow::Context, model: &ModelData) -> Result<Self, String> {
         let mut guard = GlCleanup::new(gl);
+        guard.preserve_fbo(current_fbo(gl));
         let program = guard.program(compile_program(gl, VS, FS)?);
         let shadow_program = guard.program(compile_program(gl, VS, SHADOW_FS)?);
         let fx_program = guard.program(compile_program(gl, FX_VS, FX_FS)?);
@@ -172,11 +193,13 @@ impl Gpu {
                 gl.active_texture(glow::TEXTURE7);
                 gl.bind_texture(glow::TEXTURE_2D,Some(texture));
                 let matrices = skin.palette.matrices(&[]);
-                gl.tex_image_2d(glow::TEXTURE_2D,0,glow::RGBA32F as i32,4,matrices.len() as i32,0,glow::RGBA,glow::FLOAT,Some(as_bytes(&matrices)));
+                let init_bones: &[Mat4] = if matrices.is_empty() { &[IDENTITY] } else { &matrices };
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, 4, init_bones.len() as i32, 0, glow::RGBA, glow::FLOAT, Some(as_bytes(init_bones)));
                 gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_MIN_FILTER,glow::NEAREST as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_MAG_FILTER,glow::NEAREST as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_WRAP_S,glow::CLAMP_TO_EDGE as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_WRAP_T,glow::CLAMP_TO_EDGE as i32);
+                gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.active_texture(glow::TEXTURE0);
                 Some((skin.palette.clone(),texture,weights))
             } else { None };
@@ -262,12 +285,16 @@ impl Gpu {
             fx_textures.push(guard.texture(upload_fx_texture(gl, t.size, &t.rgba, t.repeat_v, t.max_mip_level)?));
         }
 
-        let shadow=if model.wardrobe.is_some() {
+        let shadow = if model.wardrobe.is_some() {
             match ShadowMap::new(gl) {
-                Ok(shadow)=>Some(shadow),
-                Err(error)=>{eprintln!("Preview shadows unavailable: {error}");None}
+                Ok(shadow) => {
+                    guard.fbo(shadow.fbo);
+                    guard.texture(shadow.depth);
+                    Some(shadow)
+                }
+                Err(error) => { eprintln!("Preview shadows unavailable: {error}"); None }
             }
-        } else {None};
+        } else { None };
 
         let locs = GpuLocs {
             hero: HeroLocs::load(gl, program),
@@ -345,7 +372,7 @@ impl Gpu {
                 return true;
             }
         }
-        if let Some(old) = self.post.take() {
+        if let Some(mut old) = self.post.take() {
             old.destroy(gl);
         }
         match PostFx::new(gl, w, h) {
@@ -454,6 +481,10 @@ impl Gpu {
             gl.uniform_1_f32(hl.cloud_occlusion.as_ref(), 0.0);
         } else {
             let fh = crate::s2wardrobe::FALLBACK_HEMISPHERE;
+            gl.uniform_3_f32(hl.sun_color.as_ref(), 1.48, 1.41, 1.32);
+            gl.uniform_3_f32(hl.ambient_direction.as_ref(), 0.0, 1.0, 0.0);
+            gl.uniform_3_f32(hl.ambient_directional_color.as_ref(), 0.0, 0.0, 0.0);
+            gl.uniform_1_f32(hl.ambient_directional_strength.as_ref(), 1.0);
             gl.uniform_3_f32(hl.ambient_top_color.as_ref(), fh[0], fh[1], fh[2]);
             gl.uniform_3_f32(hl.ambient_bottom_color.as_ref(), fh[0], fh[1], fh[2]);
             gl.uniform_1_f32(hl.ambient_strength.as_ref(), 1.0);
@@ -514,6 +545,27 @@ impl Gpu {
             gl.bind_texture(glow::TEXTURE_2D, Some(p.detail2_tex.unwrap_or(self.black)));
             gl.uniform_1_i32(hl.has_specular_warp.as_ref(), i32::from(p.specular_warp_tex.is_some()));
             gl.uniform_1_i32(hl.has_detail2.as_ref(), i32::from(p.detail2_tex.is_some()));
+            if !covers_default_uniforms(&m.shader_floats, &s2model::DEFAULT_SHADER_FLOATS) {
+                for &(name, value) in &s2model::DEFAULT_SHADER_FLOATS {
+                    if let Some(loc) = hl.extra.get(name) { gl.uniform_1_f32(Some(loc), value); }
+                }
+            }
+            if !covers_default_uniforms(&m.shader_flags, &s2model::DEFAULT_SHADER_FLAGS) {
+                for &(name, value) in &s2model::DEFAULT_SHADER_FLAGS {
+                    if let Some(loc) = hl.extra.get(name) { gl.uniform_1_i32(Some(loc), value); }
+                }
+            }
+            if !covers_default_uniforms(&m.shader_vectors, &s2model::DEFAULT_SHADER_VECTORS) {
+                for &(name, value) in &s2model::DEFAULT_SHADER_VECTORS {
+                    if let Some(loc) = hl.extra.get(name) {
+                        if matches!(name, "u_detail2_scale" | "u_detail2_scroll") {
+                            gl.uniform_2_f32(Some(loc), value[0], value[1]);
+                        } else {
+                            gl.uniform_3_f32(Some(loc), value[0], value[1], value[2]);
+                        }
+                    }
+                }
+            }
             for &(name, value) in &m.shader_floats {
                 if let Some(loc) = hl.extra.get(name) {
                     gl.uniform_1_f32(Some(loc), value);
@@ -754,8 +806,7 @@ impl Gpu {
             return;
         }
         let vp = info.viewport_in_pixels();
-        let prev_fbo = std::num::NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
-            .map(glow::NativeFramebuffer);
+        let prev_fbo = current_fbo(gl);
         let scissor_on = gl.is_enabled(glow::SCISSOR_TEST);
         let seamless_cubes = gl.is_enabled(glow::TEXTURE_CUBE_MAP_SEAMLESS);
         gl.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
@@ -932,6 +983,12 @@ impl Gpu {
         }
 
         gl.bind_vertex_array(None);
+        gl.use_program(None);
+        gl.active_texture(glow::TEXTURE8);
+        gl.bind_texture(glow::TEXTURE_CUBE_MAP, None);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.depth_mask(true);
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
         if !seamless_cubes { gl.disable(glow::TEXTURE_CUBE_MAP_SEAMLESS); }
@@ -942,8 +999,8 @@ impl Gpu {
             return;
         }
         self.destroyed = true;
-        if let Some(shadow) = self.shadow.take() { shadow.destroy(gl); }
-        if let Some(p) = self.post.take() {
+        if let Some(mut shadow) = self.shadow.take() { shadow.destroy(gl); }
+        if let Some(mut p) = self.post.take() {
             p.destroy(gl);
         }
         for p in &self.parts {
@@ -993,6 +1050,34 @@ impl Gpu {
     }
 }
 
+#[cfg(debug_assertions)]
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        debug_assert!(self.destroyed || std::thread::panicking(), "Gpu dropped without calling destroy()");
+    }
+}
+
+fn covers_default_uniforms<T>(list: &[(&str, T)], defaults: &[(&str, T)]) -> bool {
+    list.len() == defaults.len() && list.iter().zip(defaults).all(|((a, _), (b, _))| a == b)
+}
+
+fn validate_rgba(size: [usize; 2], rgba: &[u8]) -> Result<(i32, i32, usize), String> {
+    let [w, h] = size;
+    if w == 0 || h == 0 {
+        return Err(format!("empty texture dimensions {w}x{h}"));
+    }
+    let wi = i32::try_from(w).map_err(|_| format!("texture width overflow: {w}"))?;
+    let hi = i32::try_from(h).map_err(|_| format!("texture height overflow: {h}"))?;
+    let need = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("texture byte size overflow: {w}x{h}"))?;
+    if rgba.len() < need {
+        return Err(format!("texture buffer too small: {} < {need} for {w}x{h}", rgba.len()));
+    }
+    Ok((wi, hi, need))
+}
+
 unsafe fn upload_fx_texture(
     gl: &glow::Context,
     size: [usize; 2],
@@ -1000,7 +1085,9 @@ unsafe fn upload_fx_texture(
     repeat_v: bool,
     max_mip_level: Option<u32>,
 ) -> Result<glow::Texture, String> {
+    let (w, h, need) = validate_rgba(size, rgba)?;
     let tex = gl.create_texture()?;
+    let prev_align = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     // Exact Source 2 `g_tBaseTexture` sampling: hardware sRGB -> Linear RGB decoding, linear Alpha.
@@ -1008,13 +1095,14 @@ unsafe fn upload_fx_texture(
         glow::TEXTURE_2D,
         0,
         glow::SRGB8_ALPHA8 as i32,
-        size[0] as i32,
-        size[1] as i32,
+        w,
+        h,
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        Some(rgba),
+        Some(&rgba[..need]),
     );
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_align);
     if let Some(level) = max_mip_level {
         gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_MAX_LEVEL,level as i32);
     }
@@ -1039,18 +1127,40 @@ unsafe fn upload_texture(gl: &glow::Context, size: [usize; 2], rgba: &[u8]) -> R
     upload_material_texture(gl, size, rgba, false)
 }
 
-unsafe fn upload_cubemap(gl: &glow::Context, cube: &s2res::NativeCubemap) -> Result<glow::Texture,String> {
-    let texture=gl.create_texture()?;
-    gl.active_texture(glow::TEXTURE8);
-    gl.bind_texture(glow::TEXTURE_CUBE_MAP,Some(texture));
-    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT,1);
-    for (level,mip) in cube.mips.iter().enumerate() {
-        for (face,pixels) in mip.faces.iter().enumerate() {
-            gl.tex_image_2d(glow::TEXTURE_CUBE_MAP_POSITIVE_X+face as u32,level as i32,
-                glow::SRGB8_ALPHA8 as i32,mip.size as i32,mip.size as i32,0,
-                glow::RGBA,glow::UNSIGNED_BYTE,Some(pixels));
+unsafe fn upload_cubemap(gl: &glow::Context, cube: &s2res::NativeCubemap) -> Result<glow::Texture, String> {
+    if cube.mips.is_empty() {
+        return Err("cubemap has no mip levels".into());
+    }
+    for (level, mip) in cube.mips.iter().enumerate() {
+        if mip.faces.len() != 6 {
+            return Err(format!("cubemap mip {level} has {} faces (expected 6)", mip.faces.len()));
+        }
+        for pixels in &mip.faces {
+            validate_rgba([mip.size, mip.size], pixels)?;
         }
     }
+    let texture = gl.create_texture()?;
+    let prev_align = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+    gl.active_texture(glow::TEXTURE8);
+    gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(texture));
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    for (level, mip) in cube.mips.iter().enumerate() {
+        let need = mip.size * mip.size * 4;
+        for (face, pixels) in mip.faces.iter().enumerate() {
+            gl.tex_image_2d(
+                glow::TEXTURE_CUBE_MAP_POSITIVE_X + face as u32,
+                level as i32,
+                glow::SRGB8_ALPHA8 as i32,
+                mip.size as i32,
+                mip.size as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(&pixels[..need]),
+            );
+        }
+    }
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_align);
     gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP,glow::TEXTURE_BASE_LEVEL,0);
     gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP,glow::TEXTURE_MAX_LEVEL,cube.mips.len() as i32-1);
     gl.tex_parameter_i32(glow::TEXTURE_CUBE_MAP,glow::TEXTURE_MIN_FILTER,glow::LINEAR_MIPMAP_LINEAR as i32);
@@ -1078,20 +1188,23 @@ unsafe fn upload_lookup_texture(gl: &glow::Context, size: [usize; 2], rgba: &[u8
 }
 
 unsafe fn upload_material_texture(gl: &glow::Context, size: [usize; 2], rgba: &[u8], srgb: bool) -> Result<glow::Texture, String> {
+    let (w, h, need) = validate_rgba(size, rgba)?;
     let tex = gl.create_texture()?;
+    let prev_align = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     gl.tex_image_2d(
         glow::TEXTURE_2D,
         0,
         if srgb { glow::SRGB8_ALPHA8 } else { glow::RGBA8 } as i32,
-        size[0] as i32,
-        size[1] as i32,
+        w,
+        h,
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        Some(rgba),
+        Some(&rgba[..need]),
     );
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_align);
     gl.generate_mipmap(glow::TEXTURE_2D);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
@@ -1110,4 +1223,27 @@ unsafe impl GlPod for [f32; 16] {}
 fn as_bytes<T: GlPod>(v: &[T]) -> &[u8] {
     // SAFETY: `GlPod` is only implemented for zero-padding primitive/array types (`f32`, `u32`, `[f32; 16]`).
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rgba_rejects_empty_short_and_overflow() {
+        assert!(validate_rgba([0, 4], &[0; 16]).is_err());
+        assert!(validate_rgba([4, 0], &[0; 16]).is_err());
+        assert!(validate_rgba([2, 2], &[0; 15]).is_err());
+        assert!(validate_rgba([usize::MAX, 2], &[]).is_err());
+        assert_eq!(validate_rgba([2, 2], &[0; 16]).unwrap(), (2, 2, 16));
+        assert_eq!(validate_rgba([2, 2], &[0; 20]).unwrap(), (2, 2, 16));
+    }
+
+    #[test]
+    fn default_material_populates_all_extra_uniforms() {
+        let m = HeroMaterialParams::default();
+        assert_eq!(m.shader_floats.len(), 12);
+        assert_eq!(m.shader_vectors.len(), 4);
+        assert_eq!(m.shader_flags.len(), 6);
+    }
 }

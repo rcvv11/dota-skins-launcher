@@ -75,14 +75,45 @@ pub struct HeroMaterialParams {
     pub color_warp: bool,
 }
 
+pub const DEFAULT_SHADER_FLOATS: [(&str, f32); 12] = [
+    ("u_spec_blend_to_full", 0.0),
+    ("u_spec_exp_blend_to_full", 0.0),
+    ("u_env_blend_to_full", 0.0),
+    ("u_diffuse_warp_blend_to_full", 0.0),
+    ("u_illumination_scale", 1.0),
+    ("u_world_illumination_scale", 1.0),
+    ("u_fresnel_modulates_alpha", 0.0),
+    ("u_premultiplied_alpha", 0.0),
+    ("u_alpha_angle_power", 1.0),
+    ("u_cube_map_scale", 1.0),
+    ("u_cube_mask_by_metalness", 0.0),
+    ("u_detail2_blend", 0.0),
+];
+
+pub const DEFAULT_SHADER_VECTORS: [(&str, [f32; 3]); 4] = [
+    ("u_detail_tint", [1.0, 1.0, 1.0]),
+    ("u_detail2_scale", [1.0, 1.0, 0.0]),
+    ("u_detail2_scroll", [0.0, 0.0, 0.0]),
+    ("u_detail2_tint", [1.0, 1.0, 1.0]),
+];
+
+pub const DEFAULT_SHADER_FLAGS: [(&str, i32); 6] = [
+    ("u_diffuse_warp_mask_selects_row", 1),
+    ("u_diffuse_warp_shadows_after", 0),
+    ("u_tint_self_illum", 0),
+    ("u_tint_affects_lighting", 0),
+    ("u_alpha_angle_enabled", 0),
+    ("u_detail2_mode", 0),
+];
+
 impl Default for HeroMaterialParams {
     fn default() -> Self {
         Self {
             render_backfaces: false,
             fully_cloaked: false,
-            shader_floats: Vec::new(),
-            shader_vectors: Vec::new(),
-            shader_flags: Vec::new(),
+            shader_floats: DEFAULT_SHADER_FLOATS.to_vec(),
+            shader_vectors: DEFAULT_SHADER_VECTORS.to_vec(),
+            shader_flags: DEFAULT_SHADER_FLAGS.to_vec(),
             alpha_cutoff: 0.0,
             self_illum_blend_to_full: 0.0,
             bloom_scale: 0.0,

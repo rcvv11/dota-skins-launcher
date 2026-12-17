@@ -133,7 +133,8 @@ impl Preview {
     }
 
     pub fn destroy_context(&mut self, gl: Option<&glow::Context>) {
-        if let (Some(gpu), Some(gl)) = (self.gpu.take(), gl) {
+        let Some(gl) = gl else { return };
+        if let Some(gpu) = self.gpu.take() {
             if let Ok(mut g) = gpu.lock() {
                 unsafe { g.destroy(gl) };
             }
@@ -430,7 +431,7 @@ impl Preview {
                 };
 
                 let view = look_at(eye, target, cam_up);
-                let proj = perspective(fov, rect.aspect_ratio(), 0.01, far.max(1.0));
+                let proj = perspective(fov, aspect, 0.01, far.max(1.0));
                 let vp_mat = mul(&proj, &view);
                 let inv_vp = invert_mat4(&vp_mat).unwrap_or(IDENTITY);
                 let mvp = mul(&vp_mat, &normalise);

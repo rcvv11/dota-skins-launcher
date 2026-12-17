@@ -1,6 +1,6 @@
 use eframe::glow::{self, HasContext};
 
-use super::gl_state::GlCleanup;
+use super::gl_state::{current_fbo, GlCleanup};
 pub(super) struct PostFx {
     pub(super) w: i32,
     pub(super) h: i32,
@@ -20,11 +20,13 @@ pub(super) struct PostFx {
     pub(super) bloom_tex: [glow::Texture; 2],
     pub(super) bloom_w: i32,
     pub(super) bloom_h: i32,
+    destroyed: bool,
 }
 
 pub(super) struct ShadowMap {
     pub(super) fbo: glow::Framebuffer,
     pub(super) depth: glow::Texture,
+    destroyed: bool,
 }
 
 pub(super) const SHADOW_SIZE: i32 = 1024;
@@ -36,7 +38,7 @@ impl ShadowMap {
             Ok(fbo)=>fbo,
             Err(error)=>{gl.delete_texture(depth);return Err(error);}
         };
-        let previous=std::num::NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32).map(glow::NativeFramebuffer);
+        let previous = current_fbo(gl);
         gl.bind_texture(glow::TEXTURE_2D,Some(depth));
         gl.tex_image_2d(glow::TEXTURE_2D,0,glow::DEPTH_COMPONENT24 as i32,SHADOW_SIZE,SHADOW_SIZE,0,glow::DEPTH_COMPONENT,glow::UNSIGNED_INT,None);
         for filter in [glow::TEXTURE_MIN_FILTER,glow::TEXTURE_MAG_FILTER] { gl.tex_parameter_i32(glow::TEXTURE_2D,filter,glow::LINEAR as i32); }
@@ -52,12 +54,23 @@ impl ShadowMap {
         gl.bind_framebuffer(glow::FRAMEBUFFER,previous);
         gl.bind_texture(glow::TEXTURE_2D,None);
         if !complete { gl.delete_texture(depth);gl.delete_framebuffer(fbo);return Err("Shadow framebuffer incomplete".into()); }
-        Ok(Self{fbo,depth})
+        Ok(Self { fbo, depth, destroyed: false })
     }
 
-    pub(super) unsafe fn destroy(&self,gl: &glow::Context) {
+    pub(super) unsafe fn destroy(&mut self, gl: &glow::Context) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         gl.delete_framebuffer(self.fbo);
         gl.delete_texture(self.depth);
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ShadowMap {
+    fn drop(&mut self) {
+        debug_assert!(self.destroyed || std::thread::panicking(), "ShadowMap dropped without calling destroy()");
     }
 }
 
@@ -65,7 +78,9 @@ impl PostFx {
     pub(super) unsafe fn new(gl: &glow::Context, w: i32, h: i32) -> Result<Self, String> {
         let w = w.max(4);
         let h = h.max(4);
+        let prev_fbo = current_fbo(gl);
         let mut guard = GlCleanup::new(gl);
+        guard.preserve_fbo(prev_fbo);
         let hdr_fbo = guard.fbo(gl.create_framebuffer()?);
         let hdr_tex = guard.texture(create_rt_tex(gl, w, h, glow::RGBA16F, glow::HALF_FLOAT)?);
         let bloom_src_tex = guard.texture(create_rt_tex(gl, w, h, glow::RGBA16F, glow::HALF_FLOAT)?);
@@ -123,7 +138,7 @@ impl PostFx {
             bloom_fbo.push(f);
             bloom_tex.push(t);
         }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
         gl.bind_renderbuffer(glow::RENDERBUFFER, None);
         let particle_depth = guard.texture(gl.create_texture()?);
         gl.bind_texture(glow::TEXTURE_2D,Some(particle_depth));
@@ -132,6 +147,7 @@ impl PostFx {
         gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_MAG_FILTER,glow::NEAREST as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_WRAP_S,glow::CLAMP_TO_EDGE as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D,glow::TEXTURE_WRAP_T,glow::CLAMP_TO_EDGE as i32);
+        gl.bind_texture(glow::TEXTURE_2D, None);
         guard.commit();
         Ok(Self {
             w,
@@ -152,10 +168,15 @@ impl PostFx {
             bloom_tex: [bloom_tex[0], bloom_tex[1]],
             bloom_w,
             bloom_h,
+            destroyed: false,
         })
     }
 
-    pub(super) unsafe fn destroy(&self, gl: &glow::Context) {
+    pub(super) unsafe fn destroy(&mut self, gl: &glow::Context) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         gl.delete_framebuffer(self.hdr_fbo);
         gl.delete_texture(self.hdr_tex);
         gl.delete_texture(self.bloom_src_tex);
@@ -170,6 +191,13 @@ impl PostFx {
             gl.delete_framebuffer(self.bloom_fbo[i]);
             gl.delete_texture(self.bloom_tex[i]);
         }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for PostFx {
+    fn drop(&mut self) {
+        debug_assert!(self.destroyed || std::thread::panicking(), "PostFx dropped without calling destroy()");
     }
 }
 
