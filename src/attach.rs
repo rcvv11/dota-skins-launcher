@@ -99,13 +99,24 @@ fn add_one(src: &Path, target: Option<String>, dest_root: &Path, out: &mut Outco
         let lower = name.to_ascii_lowercase();
         if let Some(stem_len) = lower.strip_suffix("_dir.vpk").map(str::len) {
             let stem = &name[..stem_len];
+            let mut copied_parts = Vec::new();
             for i in 0..1000u16 {
                 let part = src.with_file_name(format!("{stem}_{i:03}.vpk"));
                 if !part.is_file() {
                     break;
                 }
                 if let Some(file) = part.file_name() {
-                    let _ = std::fs::copy(&part, dest.with_file_name(file));
+                    let part_dest = dest.with_file_name(file);
+                    if let Err(e) = std::fs::copy(&part, &part_dest) {
+                        let _ = std::fs::remove_file(&part_dest);
+                        for p in copied_parts {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        let _ = std::fs::remove_file(&dest);
+                        out.errors.push(format!("{}: {e}", file.to_string_lossy()));
+                        return;
+                    }
+                    copied_parts.push(part_dest);
                 }
             }
         }
@@ -149,12 +160,32 @@ fn is_inside_custom(path: &Path) -> bool {
     path.starts_with(&base)
 }
 
-/// Deletes the stored copy of an attached file (only inside our custom folder).
+/// Deletes the stored copy of an attached file (only inside our custom folder),
+/// including numbered companion volumes for `*_dir.vpk`.
 pub fn remove_copy(file: &FileMap) {
     let p = PathBuf::from(&file.from);
-    if is_inside_custom(&p) {
-        let _ = std::fs::remove_file(&p);
+    if !is_inside_custom(&p) {
+        return;
     }
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(stem_lower) = lower.strip_suffix("_dir.vpk") {
+            let prefix = format!("{stem_lower}_");
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let Some(fname) = entry.file_name().to_str().map(str::to_ascii_lowercase) else { continue };
+                    let Some(mid) = fname.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".vpk")) else { continue };
+                    if mid.len() == 3 && mid.bytes().all(|b| b.is_ascii_digit()) {
+                        let part = entry.path();
+                        if is_inside_custom(&part) {
+                            let _ = std::fs::remove_file(&part);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&p);
 }
 
 /// Whether a mapping is one of the user's attachments (not from catalog.json).

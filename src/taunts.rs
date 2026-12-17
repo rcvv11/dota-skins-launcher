@@ -165,6 +165,9 @@ fn sequences_cached(pak: &Path, models: &[String]) -> HashMap<String, Sequences>
                 out.push_str(&format!("{model}\t{name}\t{}\t{index}\n", acts.join(",")));
             }
         }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = crate::config::atomic_write(&path, out.as_bytes());
     }
     cache

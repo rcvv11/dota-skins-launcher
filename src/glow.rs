@@ -108,6 +108,9 @@ pub fn drivers_cached(pak: &Path, particles: &[&str]) -> HashMap<String, Vec<Dri
                 text.push_str(&format!("{p}\t{}\n", drivers_text(d)));
             }
             let path = cache_file(DRIVERS_FILE);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = crate::config::atomic_write(&path, text.as_bytes());
         }
         particles.iter().filter_map(|p| cache.get(*p).map(|d| (p.to_string(), d.clone()))).collect()
@@ -156,6 +159,9 @@ pub fn parts_cached(pak: &Path, glows: &[(&str, &str)]) -> Parts {
                 text.push_str(&format!("{model}\t{particle}\t{}\n", parts.join(",")));
             }
             let path = cache_file(PARTS_FILE);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = crate::config::atomic_write(&path, text.as_bytes());
         }
         wanted.into_iter().filter_map(|k| cache.get(&k).cloned().map(|v| (k, v))).collect()
