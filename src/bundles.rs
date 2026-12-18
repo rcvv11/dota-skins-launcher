@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::catalog::{Catalog, Skin};
-use crate::vdf::tokenize_bytes as tokenize;
+use crate::vdf::for_each_token;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bundle {
@@ -73,12 +73,11 @@ pub fn for_hero<'a>(catalog: &'a Catalog, hero: &str, persona: bool) -> Vec<(Bun
     let Some(bundles) = BUNDLES.read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return Vec::new();
     };
-    let by_id: std::collections::HashMap<&str, &Skin> = catalog.skins.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut out = Vec::new();
     for b in bundles.iter() {
         // the set's pieces this hero wears; pieces of no hero (its loading screen)
         // come along, pieces missing from the catalog are left out
-        let found: Vec<&Skin> = b.members.iter().filter_map(|m| by_id.get(m.as_str()).copied()).collect();
+        let found: Vec<&Skin> = b.members.iter().filter_map(|m| catalog.get(m)).collect();
         let hero_pieces = found.iter().filter(|s| s.fits_hero(hero)).count();
         if hero_pieces < 2 || found.iter().any(|s| !s.fits_hero(hero) && !s.is_general()) {
             continue;
@@ -99,7 +98,7 @@ pub fn parse(text: &[u8]) -> Vec<Bundle> {
     let mut path: Vec<String> = Vec::new();
     let mut key: Option<&[u8]> = None;
     let mut cur = Bundle::default();
-    for t in tokenize(text) {
+    for_each_token(text, |t| {
         match t {
             b"{" => {
                 path.push(key.take().map(s).unwrap_or_default().to_lowercase());
@@ -133,6 +132,6 @@ pub fn parse(text: &[u8]) -> Vec<Bundle> {
                 }
             },
         }
-    }
+    });
     out
 }

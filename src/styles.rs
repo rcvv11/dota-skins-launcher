@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::sets::parse_tokens;
-use crate::vdf::tokenize_bytes as tokenize;
+use crate::vdf::for_each_token;
 
 const LOCALIZATION: &[&str] = &[
     "resource/localization/dota_english.txt",
@@ -124,7 +124,7 @@ pub fn parse(text: &[u8]) -> HashMap<String, Vec<String>> {
     let mut key: Option<&[u8]> = None;
     let mut name = String::new();
     let mut styles: BTreeMap<u32, String> = BTreeMap::new();
-    for t in tokenize(text) {
+    for_each_token(text, |t| {
         match t {
             b"{" => {
                 path.push(key.take().map(s).unwrap_or_default().to_lowercase());
@@ -167,7 +167,7 @@ pub fn parse(text: &[u8]) -> HashMap<String, Vec<String>> {
                 }
             },
         }
-    }
+    });
     out
 }
 

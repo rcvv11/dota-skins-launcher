@@ -151,46 +151,43 @@ fn s(b: &[u8]) -> String {
 
 /// Items under "items_game" > "items": name, item_name token, bundle members.
 fn parse_items(text: &[u8]) -> Vec<ItemDef> {
-    let toks = crate::vdf::tokenize_bytes(text);
     let mut out = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut key: Option<&[u8]> = None;
     let mut cur: Option<ItemDef> = None;
-    for t in toks {
-        match t {
-            b"{" => {
-                path.push(key.take().map(s).unwrap_or_default().to_lowercase());
-                if path.len() == 3 && path[1] == "items" {
-                    cur = Some(ItemDef { name: String::new(), token: None, bundle: Vec::new() });
-                }
+    crate::vdf::for_each_token(text, |t| match t {
+        b"{" => {
+            path.push(key.take().map(s).unwrap_or_default().to_lowercase());
+            if path.len() == 3 && path[1] == "items" {
+                cur = Some(ItemDef { name: String::new(), token: None, bundle: Vec::new() });
             }
-            b"}" => {
-                if path.len() == 3 && path[1] == "items" {
-                    if let Some(item) = cur.take().filter(|i| !i.name.is_empty()) {
-                        out.push(item);
-                    }
-                }
-                path.pop();
-                key = None;
-            }
-            _ => match key.take() {
-                None => key = Some(t),
-                Some(k) => {
-                    if let Some(item) = cur.as_mut() {
-                        if path.len() == 3 {
-                            match s(k).to_lowercase().as_str() {
-                                "name" => item.name = s(t),
-                                "item_name" => item.token = Some(s(t)),
-                                _ => {}
-                            }
-                        } else if path.len() == 4 && path[3] == "bundle" {
-                            item.bundle.push(s(k));
-                        }
-                    }
-                }
-            },
         }
-    }
+        b"}" => {
+            if path.len() == 3 && path[1] == "items" {
+                if let Some(item) = cur.take().filter(|i| !i.name.is_empty()) {
+                    out.push(item);
+                }
+            }
+            path.pop();
+            key = None;
+        }
+        _ => match key.take() {
+            None => key = Some(t),
+            Some(k) => {
+                if let Some(item) = cur.as_mut() {
+                    if path.len() == 3 {
+                        match s(k).to_lowercase().as_str() {
+                            "name" => item.name = s(t),
+                            "item_name" => item.token = Some(s(t)),
+                            _ => {}
+                        }
+                    } else if path.len() == 4 && path[3] == "bundle" {
+                        item.bundle.push(s(k));
+                    }
+                }
+            }
+        },
+    });
     out
 }
 

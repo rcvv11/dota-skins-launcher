@@ -29,11 +29,40 @@ impl<'a> Lexer<'a> {
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
                 self.pos += 1;
             }
+            if self.pos >= self.bytes.len() {
+                return;
+            }
             if self.pos + 1 < self.bytes.len()
                 && self.bytes[self.pos] == b'/'
                 && self.bytes[self.pos + 1] == b'/'
             {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'/'
+                && self.bytes[self.pos + 1] == b'*'
+            {
+                self.pos += 2;
+                if let Some(end) = crate::s2res::find_bytes(&self.bytes[self.pos..], b"*/") {
+                    self.pos += end + 2;
+                } else {
+                    self.pos = self.bytes.len();
+                }
+            } else if is_kv1_directive(&self.bytes[self.pos..]) {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else if self.bytes.get(self.pos) == Some(&b'[') {
+                // Skip Valve KV1 conditional tags such as `[$WIN32]` or `[!OSX]`.
+                self.pos += 1;
+                while self.pos < self.bytes.len()
+                    && self.bytes[self.pos] != b']'
+                    && self.bytes[self.pos] != b'\n'
+                {
+                    self.pos += 1;
+                }
+                if self.bytes.get(self.pos) == Some(&b']') {
                     self.pos += 1;
                 }
             } else {
@@ -73,14 +102,18 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 let slice = &self.bytes[start..self.pos.min(self.bytes.len())];
-                self.pos += 1;
+                self.pos = (self.pos + 1).min(self.bytes.len());
                 std::str::from_utf8(slice).ok().map(Tok::Str)
             }
             _ => {
                 let start = self.pos;
                 while self.pos < self.bytes.len() {
                     let c = self.bytes[self.pos];
-                    if c.is_ascii_whitespace() || c == b'{' || c == b'}' || c == b'"' {
+                    if c.is_ascii_whitespace()
+                        || matches!(c, b'{' | b'}' | b'"' | b'[')
+                        || (c == b'/'
+                            && self.bytes.get(self.pos + 1).is_some_and(|&n| n == b'/' || n == b'*'))
+                    {
                         break;
                     }
                     self.pos += 1;
@@ -96,11 +129,20 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Tokenizes raw KeyValues bytes into quoted string slices and `{`/`}` slices,
-/// stripping a leading UTF-8 BOM and skipping `//` comments.
-pub fn tokenize_bytes(text: &[u8]) -> Vec<&[u8]> {
+fn is_kv1_directive(rest: &[u8]) -> bool {
+    for kw in [b"#base".as_slice(), b"#include".as_slice()] {
+        if rest.starts_with(kw) && rest.get(kw.len()).is_some_and(|b| b.is_ascii_whitespace() || *b == b'"') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Streams raw KeyValues bytes as quoted string slices and `{`/`}` tokens without
+/// allocating an intermediate token vector. Strips a leading UTF-8 BOM and skips
+/// `//` comments and `#base`/`#include` directives.
+pub fn for_each_token<'a>(text: &'a [u8], mut on_tok: impl FnMut(&'a [u8])) {
     let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
-    let mut out = Vec::new();
     let mut i = 0;
     while i < text.len() {
         match text[i] {
@@ -113,11 +155,11 @@ pub fn tokenize_bytes(text: &[u8]) -> Vec<&[u8]> {
                     }
                     j += 1;
                 }
-                out.push(&text[start..j.min(text.len())]);
+                on_tok(&text[start..j.min(text.len())]);
                 i = j + 1;
             }
             b'{' | b'}' => {
-                out.push(&text[i..i + 1]);
+                on_tok(&text[i..i + 1]);
                 i += 1;
             }
             b'/' if text.get(i + 1) == Some(&b'/') => {
@@ -125,10 +167,47 @@ pub fn tokenize_bytes(text: &[u8]) -> Vec<&[u8]> {
                     i += 1;
                 }
             }
+            b'/' if text.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                if let Some(end) = crate::s2res::find_bytes(&text[i..], b"*/") {
+                    i += end + 2;
+                } else {
+                    i = text.len();
+                }
+            }
+            b'#' if is_kv1_directive(&text[i..]) => {
+                while i < text.len() && text[i] != b'\n' {
+                    i += 1;
+                }
+            }
             _ => i += 1,
         }
     }
-    out
+}
+
+/// Walks `"lang" { "Tokens" { "key" "value" } }` entries in a localization VDF,
+/// reporting `(depth, key, value)` for every entry at `depth >= 2`.
+pub fn parse_loc_tokens_with_depth<'a>(
+    bytes: &'a [u8],
+    mut on_entry: impl FnMut(usize, &'a [u8], &'a [u8]),
+) {
+    let mut depth: usize = 0;
+    let mut key: Option<&'a [u8]> = None;
+    for_each_token(bytes, |tok| match tok {
+        b"{" => {
+            depth += 1;
+            key = None;
+        }
+        b"}" => {
+            depth = depth.saturating_sub(1);
+            key = None;
+        }
+        _ => match key.take() {
+            None => key = Some(tok),
+            Some(k) if depth >= 2 => on_entry(depth, k, tok),
+            Some(_) => {}
+        },
+    });
 }
 
 /// Walks `"lang" { "Tokens" { "key" "value" } }` entries in a localization VDF,
@@ -138,27 +217,11 @@ pub fn parse_loc_tokens<'a>(
     exact_depth: bool,
     mut on_entry: impl FnMut(&'a [u8], &'a [u8]),
 ) {
-    let mut depth: usize = 0;
-    let mut key: Option<&'a [u8]> = None;
-    for tok in tokenize_bytes(bytes) {
-        match tok {
-            b"{" => {
-                depth += 1;
-                key = None;
-            }
-            b"}" => {
-                depth = depth.saturating_sub(1);
-                key = None;
-            }
-            _ => match key.take() {
-                None => key = Some(tok),
-                Some(k) if if exact_depth { depth == 2 } else { depth >= 2 } => {
-                    on_entry(k, tok);
-                }
-                Some(_) => {}
-            },
+    parse_loc_tokens_with_depth(bytes, |depth, k, v| {
+        if !exact_depth || depth == 2 {
+            on_entry(k, v);
         }
-    }
+    });
 }
 
 /// Index of the next `{` in `text[from..end]`, ignoring braces inside quoted strings
@@ -266,6 +329,32 @@ mod tests {
     }
 
     #[test]
+    fn lexer_handles_block_comments_inline_comments_and_conditionals() {
+        let src = "/* { ignored } */ \"root\" { \"a\" 1// { comment\n \"b\" 2/* } */ \"c\" \"v\" [$WIN32] \"d\" 3[!OSX] }";
+        let mut lex = Lexer::new(src);
+        let mut toks = Vec::new();
+        while let Some(t) = lex.next() {
+            toks.push(t);
+        }
+        assert_eq!(
+            toks,
+            vec![
+                Tok::Str("root"),
+                Tok::Open,
+                Tok::Str("a"),
+                Tok::Str("1"),
+                Tok::Str("b"),
+                Tok::Str("2"),
+                Tok::Str("c"),
+                Tok::Str("v"),
+                Tok::Str("d"),
+                Tok::Str("3"),
+                Tok::Close,
+            ]
+        );
+    }
+
+    #[test]
     fn block_end_ignores_quoted_and_commented_braces() {
         let s = b"{ \"a\" \"}\" // }\n \"b\" \"\\\"}\" } tail";
         assert_eq!(block_end(s, 0), Some(s.len() - 6));
@@ -276,11 +365,24 @@ mod tests {
 
     #[test]
     fn parse_loc_tokens_handles_bom_and_stray_braces() {
-        let raw = b"\xEF\xBB\xBF} \"lang\" { \"Tokens\" { \"k1\" \"v1\" } } }";
+        let raw = b"\xEF\xBB\xBF#base \"base.txt\"\n} \"lang\" { \"Tokens\" { \"k1\" \"v1\" } } }";
         let mut pairs = Vec::new();
         parse_loc_tokens(raw, true, |k, v| {
             pairs.push((String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned()));
         });
         assert_eq!(pairs, vec![("k1".to_string(), "v1".to_string())]);
+    }
+
+    #[test]
+    fn lexer_handles_unterminated_quote_at_eof() {
+        let mut lex = Lexer::new("\"a\" \"unterminated");
+        assert_eq!(lex.next(), Some(Tok::Str("a")));
+        assert_eq!(lex.next(), Some(Tok::Str("unterminated")));
+        assert_eq!(lex.next(), None);
+        assert_eq!(lex.next(), None);
+
+        let mut esc = Lexer::new("\"trail\\");
+        assert_eq!(esc.next(), Some(Tok::Str("trail\\")));
+        assert_eq!(esc.next(), None);
     }
 }

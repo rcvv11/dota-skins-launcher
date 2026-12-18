@@ -69,7 +69,6 @@ pub fn pretty_name(color_name: &str) -> String {
         .replace("Creators ", "Creator's ")
         .replace("Champions ", "Champion's ")
         .replace("Reflections ", "Reflection's ")
-        .replace("Midas ", "Midas ")
         .replace(" In The ", " in the ")
         .replace(" Of ", " of ");
     if out.is_empty() {
@@ -117,14 +116,8 @@ pub fn lines(
     units: &HashMap<String, String>,
     npcs: &HashMap<String, String>,
 ) -> Vec<String> {
-    let palette: Vec<(String, String)> = table
-        .colors()
-        .into_iter()
-        .filter(|(key, ..)| key.starts_with("unusual_"))
-        .map(|(_, name, hex)| (name, hex.trim().trim_start_matches('#').to_ascii_uppercase()))
-        .filter(|(name, hex)| !name.is_empty() && hex.len() == 6)
-        .collect();
-    let mut out: Vec<String> = palette.iter().map(|(name, hex)| format!("gemcolor|{name}|{hex}")).collect();
+    let palette = palette(table);
+    let mut out: Vec<String> = palette.iter().map(|c| format!("gemcolor|{}|{}", c.name, c.hex)).collect();
     for (item, def) in table.gem_item_defs() {
         let icon = table
             .image_inventory(&crate::visuals::ItemRef { name: item.clone(), index: Some(def), style: 0 })
@@ -134,7 +127,8 @@ pub fn lines(
     }
     let mut models: BTreeMap<String, String> = BTreeMap::new();
     for (h, color) in gems {
-        let Some((name, hex)) = palette.iter().find(|(n, _)| n.eq_ignore_ascii_case(color.trim())) else { continue };
+        let Some(entry) = palette.iter().find(|c| c.name.eq_ignore_ascii_case(color.trim())) else { continue };
+        let (name, hex) = (&entry.name, &entry.hex);
         let def = h.item.index.unwrap_or(0);
         out.push(format!("gempick|{}|{name}|{def}", h.item.name.replace('|', " ")));
         let worn = in_use.iter().any(|w| w.item.name == h.item.name) || h.item.index.is_some_and(|d| owned.contains(&d));
@@ -184,9 +178,7 @@ fn bodies(table: &Table, h: &HeroItem) -> Vec<String> {
         .into_iter()
         .filter(|m| {
             m.kind == "entity_model"
-                && m.asset
-                    .as_deref()
-                    .is_some_and(|a| a.starts_with("npc_dota_hero_") || a.starts_with("npc_dota_"))
+                && m.asset.as_deref().is_some_and(|a| a.starts_with("npc_dota_"))
         })
         .filter_map(|m| m.modifier)
         .collect()
@@ -339,17 +331,6 @@ const LEGACY_KINETIC_HEROES: &[(u32, &str)] = &[
     (111, "npc_dota_hero_pudge"),              // Trapper's Treachery
 ];
 
-/// Parses key->value localization tokens from a Dota localization file (`dota_english.txt` / `dota_russian.txt`).
-pub fn parse_loc_map(bytes: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    crate::vdf::parse_loc_tokens(bytes, false, |k, v| {
-        let k_low = String::from_utf8_lossy(k).to_ascii_lowercase();
-        out.entry(k_low)
-            .or_insert_with(|| String::from_utf8_lossy(v).into_owned());
-    });
-    out
-}
-
 /// Finds a top-level section `"<name>" { ... }` inside `items_game.txt` and returns its inner slice.
 fn find_top_section<'a>(table: &'a [u8], section: &str) -> Option<&'a [u8]> {
     let needle = format!("\"{section}\"");
@@ -432,13 +413,10 @@ fn hero_npc_from_slug(slug: &str, valid_npcs: &HashSet<String>) -> Option<String
         "bountyhunter" => "npc_dota_hero_bounty_hunter",
         "crystalmaiden" => "npc_dota_hero_crystal_maiden",
         "drow" => "npc_dota_hero_drow_ranger",
-        "earthshaker" => "npc_dota_hero_earthshaker",
-        "mirana" => "npc_dota_hero_mirana",
         "sandking" => "npc_dota_hero_sand_king",
         "shadowshaman" => "npc_dota_hero_shadow_shaman",
         "stormspirit" => "npc_dota_hero_storm_spirit",
         "witchdoctor" => "npc_dota_hero_witch_doctor",
-        "puck" => "npc_dota_hero_puck",
         _ => return None,
     };
     valid_npcs.contains(alias).then(|| alias.to_string())
@@ -489,7 +467,7 @@ pub fn parse_kinetic_gems(
     let mut mod_asset = String::new();
     let mut mod_val = String::new();
 
-    for tok in crate::vdf::tokenize_bytes(section) {
+    crate::vdf::for_each_token(section, |tok| {
         match tok {
             b"{" => {
                 let k = key.take().unwrap_or_default();
@@ -578,7 +556,7 @@ pub fn parse_kinetic_gems(
                 }
             }
         }
-    }
+    });
     out.sort_by(|a, b| a.npc.cmp(&b.npc).then_with(|| a.label_en.cmp(&b.label_en)));
     out
 }
@@ -601,7 +579,7 @@ pub fn parse_ethereal_gems(
     let mut cur_attach = String::new();
     let mut cur_rgb: [Option<u8>; 3] = [None; 3];
 
-    for tok in crate::vdf::tokenize_bytes(section) {
+    crate::vdf::for_each_token(section, |tok| {
         match tok {
             b"{" => {
                 let k = key.take().unwrap_or_default();
@@ -675,7 +653,7 @@ pub fn parse_ethereal_gems(
                 }
             }
         }
-    }
+    });
     // Modern seasonal unusual effects (Frostbloom, Candy Caster, Snowdrift, Featherfall, Ravenblight...) first,
     // then classic Ethereal Gems alphabetically.
     out.sort_by(|a, b| {

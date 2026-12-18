@@ -208,13 +208,24 @@ fn slot_texts(game_dir: &Path) -> Result<Slots, String> {
     let mut tokens: HashMap<String, Vec<String>> = HashMap::new();
     let mut loc_en: HashMap<String, String> = HashMap::new();
     let mut loc_ru: HashMap<String, String> = HashMap::new();
+    let parse_lang = |text: &[u8], tokens: &mut HashMap<String, Vec<String>>, loc: &mut HashMap<String, String>| {
+        crate::vdf::parse_loc_tokens_with_depth(text, |depth, k, v| {
+            let key_low = String::from_utf8_lossy(k).to_lowercase();
+            let val = String::from_utf8_lossy(v).into_owned();
+            if depth == 2 {
+                let list = tokens.entry(key_low.clone()).or_default();
+                if !list.contains(&val) {
+                    list.push(val.clone());
+                }
+            }
+            loc.entry(key_low).or_insert(val);
+        });
+    };
     if let Some(text) = crate::vpk::read_file(game_dir, "resource/localization/dota_english.txt")? {
-        crate::sets::parse_tokens(&text, &mut tokens);
-        loc_en = crate::gems::parse_loc_map(&text);
+        parse_lang(&text, &mut tokens, &mut loc_en);
     }
     if let Some(text) = crate::vpk::read_file(game_dir, "resource/localization/dota_russian.txt")? {
-        crate::sets::parse_tokens(&text, &mut tokens);
-        loc_ru = crate::gems::parse_loc_map(&text);
+        parse_lang(&text, &mut tokens, &mut loc_ru);
     }
     let scripts = crate::vpk::read_matching(game_dir, |p| {
         p.strip_prefix("scripts/npc/heroes/").is_some_and(|f| f.ends_with(".txt")) || p == "scripts/npc/npc_heroes.txt"
@@ -236,7 +247,7 @@ fn slot_texts(game_dir: &Path) -> Result<Slots, String> {
         let mut slot_index: Option<u32> = None;
         let mut slot_rules: Vec<SlotEquipRule> = Vec::new();
         let mut cur_rule = SlotEquipRule::default();
-        for tok in crate::vdf::tokenize_bytes(bytes) {
+        crate::vdf::for_each_token(bytes, |tok| {
             match tok {
                 b"{" => {
                     path.push(key.take().map(s).unwrap_or_default());
@@ -336,7 +347,7 @@ fn slot_texts(game_dir: &Path) -> Result<Slots, String> {
                     }
                 },
             }
-        }
+        });
     }
     Ok(Slots { texts: out, order, persona_order, persona_all, hero_ids, by_index, persona_rules, loc_en, loc_ru, complete })
 }

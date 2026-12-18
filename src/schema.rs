@@ -2,76 +2,18 @@
 
 use std::collections::HashMap;
 
-use crate::extract::Skip;
-
 /// Where the item table sits inside the game and inside our override pak.
 pub const SCHEMA_PATH: &str = "scripts/items/items_game.txt";
 
 /// One item to put on an empty hero slot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
-    /// Hero display name as the catalog has it ("Anti-Mage").
     pub hero: String,
     pub slot: String,
     /// `model_player` from the catalog (a `.vmdl` path).
     pub model: String,
     /// Item name, used in the "skipped" report.
     pub name: String,
-}
-
-/// The table's text with every pick written in, and the picks it could not do.
-/// Not used by Apply any more: a modified item table fails Dota's check before
-/// online play. Kept for the tests and the record of what was tried.
-#[allow(dead_code)]
-pub fn patch(text: &[u8], picks: &[Pick], npcs: &HashMap<String, String>) -> (Vec<u8>, Vec<Skip>) {
-    let mut out = text.to_vec();
-    let mut skipped = Vec::new();
-    // Later picks must not undo earlier ones: each block is edited once, first
-    // pick wins (the profile has one item per slot and hero anyway).
-    let mut done: Vec<String> = Vec::new();
-    for pick in picks {
-        let model = pick.model.trim();
-        if model.is_empty() {
-            skipped.push(Skip::new(
-                &pick.name,
-                crate::tr!("у предмета нет модели в каталоге (model_player пустой)", "the item has no model in the catalog (model_player is empty)"),
-            ));
-            continue;
-        }
-        let Some(npc) = npcs.get(&norm(&pick.hero)) else {
-            skipped.push(Skip::new(
-                &pick.name,
-                crate::trf!("не удалось определить героя «{}» в схеме игры", "could not determine the hero «{}» in the game schema", pick.hero),
-            ));
-            continue;
-        };
-        let Some(block) = find_default_item(&out, npc, &pick.slot) else {
-            skipped.push(Skip::new(
-                &pick.name,
-                crate::trf!("в схеме игры нет стандартного предмета для слота «{}»", "the game schema has no default item for slot «{}»",
-                    pick.slot
-                ),
-            ));
-            continue;
-        };
-        let key = format!("{npc}|{}", pick.slot);
-        if done.contains(&key) {
-            continue;
-        }
-        let model_path = if model.to_lowercase().ends_with(".vmdl") {
-            model.to_string()
-        } else {
-            format!("{model}.vmdl")
-        };
-        match write_model_player(&out, block, &model_path) {
-            Ok(next) => {
-                out = next;
-                done.push(key);
-            }
-            Err(e) => skipped.push(Skip::new(&pick.name, e)),
-        }
-    }
-    (out, skipped)
 }
 
 /// The stand-in model of a hero's empty slot: the item table gives the slot's
@@ -252,31 +194,6 @@ fn table_heroes(text: &[u8]) -> Vec<(String, Vec<String>)> {
         }
     }
     out
-}
-
-/// Byte range of the `default_item` block for `npc` in `slot`.
-pub(crate) fn find_default_item(text: &[u8], npc: &str, slot: &str) -> Option<(usize, usize)> {
-    let items_open = items_section(text)?;
-    let items_close = block_end(text, items_open)?;
-    let mut pos = items_open + 1;
-    while pos < items_close {
-        let Some(open) = crate::vdf::next_open_brace(text, pos, items_close) else { break };
-        let Some(close) = block_end(text, open).filter(|&c| c < items_close) else { break };
-        let block = &text[open..=close];
-        pos = close + 1;
-        if !has_scalar(block, b"prefab", b"default_item") {
-            continue;
-        }
-        // No `item_slot` means the schema default, "weapon" (Anti-Mage's Glaive).
-        if slot_of(block).as_deref().unwrap_or("weapon") != slot {
-            continue;
-        }
-        if !hero_of(block).is_some_and(|h| h.eq_ignore_ascii_case(npc)) {
-            continue;
-        }
-        return Some((open, close));
-    }
-    None
 }
 
 /// The hero (npc name) and slot of a default item (`"prefab" "default_item"`) by its
@@ -466,44 +383,11 @@ fn skip_flag_edit(out: &[u8], open: usize, close: usize) -> Option<(usize, usize
         Some(next)
 }
 
-fn write_model_player(text: &[u8], (open, close): (usize, usize), model: &str) -> Result<Vec<u8>, String> {
-    let block = &text[open..=close];
-    if let Some(at) = find_from(block, b"\"model_player\"", 0) {
-        let after = at + b"\"model_player\"".len();
-        let Some(v) = quoted_value(&block[after..]) else {
-            return Err(crate::tr!("в схеме битое поле model_player", "broken model_player field in the schema").into());
-        };
-        let value_start = open + after + (v.as_ptr() as usize - block[after..].as_ptr() as usize);
-        let value_end = value_start + v.len();
-        let mut out = Vec::with_capacity(text.len());
-        out.extend_from_slice(&text[..value_start]);
-        out.extend_from_slice(model.as_bytes());
-        out.extend_from_slice(&text[value_end..]);
-        return Ok(out);
-    }
-    // No field yet: put it right before the block's closing brace, keeping the
-    // file's own line ending.
-    let eol: &[u8] = if find_from(block, b"\r\n", 0).is_some() { b"\r\n" } else { b"\n" };
-    let mut line = Vec::new();
-    line.extend_from_slice(eol);
-    line.extend_from_slice(b"\t\t\t\"model_player\"\t\t\"");
-    line.extend_from_slice(model.as_bytes());
-    line.push(b'"');
-    let mut out = Vec::with_capacity(text.len() + line.len());
-    out.extend_from_slice(&text[..close]);
-    out.extend_from_slice(&line);
-    out.extend_from_slice(&text[close..]);
-    Ok(out)
-}
-
 pub(crate) fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || from >= hay.len() {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+    crate::s2res::find_bytes(&hay[from..], needle).map(|p| p + from)
 }
 
 pub(crate) use crate::vdf::block_end;
