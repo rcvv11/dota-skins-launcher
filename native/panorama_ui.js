@@ -5,6 +5,8 @@
   ns.txt = dslTxt;
   var dslIpc = (typeof rootGlobal.DSL_IPC === "string") ? rootGlobal.DSL_IPC : "";
   if (typeof rootGlobal.DSL_IPC !== "undefined") rootGlobal.DSL_IPC = "";
+  var dslRebind = (typeof rootGlobal.DSL_REBIND === "string") ? rootGlobal.DSL_REBIND : "";
+  if (typeof rootGlobal.DSL_REBIND !== "undefined") rootGlobal.DSL_REBIND = "";
   function DSLSend(cmd) {
     if (dslIpc) $.Msg(dslIpc + cmd);
   }
@@ -14,20 +16,33 @@
   while (root.GetParent()) root = root.GetParent();
   // Deduplicate per panel tree (dashboard vs match HUD) using a monotonic sequence stored on root.
   var hb = parseFloat(root.GetAttributeString("dsl_hb", "0")) || 0;
-  if (Date.now() - hb < 2000) return;
+  var detectLoopKind = function () {
+    if (root.paneltype === "DOTADashboard" || /dashboard/i.test(root.id || "") || root.FindChildTraverse("DashboardCore")) return "dash";
+    if (root.paneltype === "DOTAHud" || /hud/i.test(root.id || "")) return "hud";
+    return root.FindChildrenWithClassTraverse("DashboardPage").length > 0 ? "dash" : "hud";
+  };
+  var loopKind = "";
+  if (Date.now() - hb < 2000) {
+    if (!dslIpc || !dslRebind) return;
+    loopKind = detectLoopKind();
+    if (dslRebind !== loopKind) return;
+  }
+  if (!loopKind) loopKind = detectLoopKind();
   var nextSeq = (parseInt(root.GetAttributeString("dsl_loop_seq", "0"), 10) || 0) + 1;
   var me = nextSeq + "_" + Date.now() + "_" + Math.floor(Math.random() * 1e9);
   root.SetAttributeString("dsl_loop_seq", String(nextSeq));
   root.SetAttributeString("dsl_loop", me);
-  var loopKind = (root.paneltype === "DOTADashboard" || root.FindChildTraverse("DashboardCore") ||
-              root.FindChildrenWithClassTraverse("DashboardPage").length > 0 || /dashboard/i.test(root.id || "")) ? "dash" : "hud";
   function tryGet(fn, fallback) {
     try { return fn(); } catch (err) { return fallback; }
   }
   var lastMenu = null, lastPreGame = null;
   var lastHero = "", lastHeroWhy = "", lastPicked = "";
   var cachedHudChat = null;
-  var cachedPopupMgr = null, cachedDashPages = null, dslDetailsTicked = 0;
+  var cachedPopupMgr = null, cachedDashPopupMgr = null, cachedDashPages = null, dslDetailsTicked = 0;
+  function refreshPopupManagers() {
+    if (!cachedPopupMgr || !cachedPopupMgr.IsValid()) cachedPopupMgr = root.FindChildTraverse("PopupManager");
+    if (!cachedDashPopupMgr || !cachedDashPopupMgr.IsValid()) cachedDashPopupMgr = root.FindChildTraverse("DashboardPopupManager");
+  }
   function DSLTextInputActive(root) {
     try {
       if (!cachedHudChat || !cachedHudChat.IsValid()) cachedHudChat = root.FindChildTraverse("HudChat");
@@ -265,7 +280,7 @@
     if (old) old.DeleteAsync(0);
     var pop = $.CreatePanel("Panel", root, "DSLGemPopup");
     pop.hittest = true;
-    pop.style.zIndex = "1000";
+    pop.style.zIndex = "2000";
     pop.style.width = "100%";
     pop.style.height = "100%";
     pop.style.backgroundColor = "#000000b0";
@@ -603,7 +618,7 @@
   // Bind native DOTAOwnedItemDetailsPage GemContainer rows to our gem pickers.
   var DSLGemTick = function (root, scope) {
     var gems = (scope || root).FindChildrenWithClassTraverse("GemContainer");
-    if (!gems.length) return;
+    if (!gems.length) return false;
     var txt = rootGlobal.DSLTxt || dslTxt;
     var addText = DSLLoc("#DOTA_econ_item_details_add_gem", txt.addGem || "ADD GEM");
     var repText = DSLLoc("#DOTA_econ_item_details_replace_gem", txt.replaceGem || "REPLACE GEM");
@@ -806,7 +821,9 @@
             var elbl = extBtn.FindChildTraverse("DSLExtractRareLabel");
             if (elbl && elbl.text !== extText) elbl.text = extText;
             if (!extBtn.visible) extBtn.visible = true;
-            if (!extBtn.enabled) extBtn.enabled = true;
+            for (var ren = extBtn; ren && ren !== rarePanel.GetParent(); ren = ren.GetParent()) {
+              if (!ren.enabled) ren.enabled = true;
+            }
             var rsig = (info.hasEth ? "1" : "0") + "|" + (info.hasPrism ? "1" : "0") + "|" + info.names.join("\t");
             if (extBtn.GetAttributeString("dsl_rare_ext", "") !== rsig) {
               extBtn.SetAttributeString("dsl_rare_ext", rsig);
@@ -846,6 +863,7 @@
         if (sockPanel.visible !== wantSockPanel) sockPanel.visible = wantSockPanel;
       }
     }
+    return true;
   };
   var DSLHeroName = function (ent, player) {
     var n = tryGet(function () { return Entities.GetUnitName(ent) || ""; }, "");
@@ -866,13 +884,19 @@
       var leavingMenu = lastMenu === true && !inMenu;
       if (inMenu !== lastMenu) { lastMenu = inMenu; DSLSend("MENU " + (inMenu ? 1 : 0)); }
       var preGame = false;
+      var leavingPreGame = false;
       if (!inMenu) {
         preGame = tryGet(function () { return Game.GameStateIsBefore(DOTA_GameState.DOTA_GAMERULES_STATE_PRE_GAME); }, true);
+        leavingPreGame = lastPreGame === true && !preGame;
         if (preGame !== lastPreGame) { lastPreGame = preGame; DSLSend("PREGAME " + (preGame ? 1 : 0)); }
       } else {
         lastPreGame = null;
         lastHero = "";
         lastHeroWhy = "";
+      }
+      if (leavingPreGame) {
+        var strayPop = root.FindChildTraverse("DSLGemPopup");
+        if (strayPop && strayPop.IsValid()) strayPop.DeleteAsync(0);
       }
       var inActiveMatch = !inMenu && !preGame;
       var dashHidden = inActiveMatch && loopKind === "dash" && (!root.visible || root.BHasClass("Hidden"));
@@ -916,9 +940,6 @@
             })(hpg);
           }
         } catch (err) { DSLSend("LOG persona error " + err); }
-        if (loopKind !== "dash" || Date.now() - dslDetailsTicked > 400) {
-          try { DSLGemTick(root); } catch (err) { DSLSend("LOG gem error " + err); }
-        }
       } else if (loopKind === "hud" && preGame) {
         try {
           var strat = root.FindChildTraverse("StrategyScreen");
@@ -927,6 +948,9 @@
             return sn ? sn.text : "";
           });
         } catch (err) { DSLSend("LOG strategy persona error " + err); }
+      }
+      if (((inMenu && loopKind === "dash") || preGame) && Date.now() - dslDetailsTicked > 400) {
+        try { DSLGemTick(root); } catch (err) { DSLSend("LOG gem error " + err); }
       }
       if (!inActiveMatch || loopKind === "hud") DSLSend("GTICK " + loopKind);
       if (loopKind === "dash" && inMenu) DSLGlowTick(); else DSLForgetGlows(leavingMenu);
@@ -967,24 +991,28 @@
     var delay = 0.1;
     try {
       if (!root.IsValid() || root.GetAttributeString("dsl_loop", "") !== me) return;
-      if (loopKind !== "dash" || !lastMenu) {
+      var watchDash = loopKind === "dash" && (lastMenu === true || lastPreGame === true);
+      var watchHud = loopKind === "hud" && lastMenu === false && lastPreGame === true;
+      if (!watchDash && !watchHud) {
         delay = 0.3;
       } else {
-        if (!cachedPopupMgr || !cachedPopupMgr.IsValid()) cachedPopupMgr = root.FindChildTraverse("PopupManager");
-        if (!cachedDashPages || !cachedDashPages.IsValid()) cachedDashPages = root.FindChildTraverse("DashboardPages");
+        refreshPopupManagers();
+        if (watchDash && (!cachedDashPages || !cachedDashPages.IsValid())) {
+          cachedDashPages = root.FindChildTraverse("DashboardPages");
+        }
         var checkHost = function (host) {
           if (!host || !host.IsValid()) return;
           for (var i = 0; i < host.GetChildCount(); i++) {
             var ch = host.GetChild(i);
             if (!ch || !ch.IsValid() || !ch.visible) continue;
             if (ch.paneltype === "PopupItemDetails" || ch.paneltype === "DOTAOwnedItemDetailsPage") {
-              dslDetailsTicked = Date.now();
-              DSLGemTick(root, ch);
+              if (DSLGemTick(root, ch)) dslDetailsTicked = Date.now();
             }
           }
         };
         checkHost(cachedPopupMgr);
-        checkHost(cachedDashPages);
+        if (cachedDashPopupMgr && cachedDashPopupMgr !== cachedPopupMgr) checkHost(cachedDashPopupMgr);
+        if (watchDash) checkHost(cachedDashPages);
       }
     } catch (e) {}
     $.Schedule(delay, detailsWatchTick);
@@ -1197,15 +1225,16 @@
       if (!quick) {
         var totalReloaded = 0;
         totalReloaded += reloadScenesIn(root.FindChildTraverse("ItemDetails"));
-        var pm = root.FindChildTraverse("PopupManager");
-        if (pm) {
+        refreshPopupManagers();
+        [cachedPopupMgr, cachedDashPopupMgr].forEach(function (pm, idx) {
+          if (!pm || !pm.IsValid() || (idx === 1 && pm === cachedPopupMgr)) return;
           for (var pi = 0; pi < pm.GetChildCount(); pi++) {
             var ch = pm.GetChild(pi);
             if (ch && ch.visible && (ch.paneltype === "PopupItemDetails" || ch.paneltype === "DOTAOwnedItemDetailsPage")) {
               totalReloaded += reloadScenesIn(ch);
             }
           }
-        }
+        });
         var dashPages = root.FindChildrenWithClassTraverse("DashboardPage");
         for (var di = 0; di < dashPages.length; di++) {
           var dp = dashPages[di];

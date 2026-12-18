@@ -58,11 +58,16 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
     }
     const ULONGLONG now = GetTickCount64();
     const int activeKind = g_inMenu ? kDash : kHud;
+    int rebindKind = -1;
     {
         UniqueLock lock(g_lastInjectLock);
+        const bool activePanel = g_loopPanels[activeKind].load(std::memory_order_acquire) != nullptr;
+        const bool activeAlive = activePanel && g_lastTickMs[activeKind] &&
+                                 now - g_lastTickMs[activeKind] < 4000 && g_injectedLang[activeKind] == lang;
+        const bool dashPanel = g_loopPanels[kDash].load(std::memory_order_acquire) != nullptr;
+        const bool needDashInPreGame = !g_inMenu && g_preGame && !dashPanel;
         // Skip 40 KB script re-injection while the active loop is alive and its language matches.
-        if (g_loopPanels[activeKind].load(std::memory_order_acquire) && g_lastTickMs[activeKind] &&
-            now - g_lastTickMs[activeKind] < 4000 && g_injectedLang[activeKind] == lang) {
+        if (activeAlive && !needDashInPreGame) {
             return;
         }
         auto last = g_lastInject.find(panel);
@@ -72,8 +77,14 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
                 it = (now - it->second > 60000) ? g_lastInject.erase(it) : std::next(it);
             }
         }
+        if (!activePanel) {
+            rebindKind = activeKind;
+        } else if (needDashInPreGame) {
+            rebindKind = kDash;
+        }
         g_lastInject[panel] = now;
         g_injectedLang[activeKind] = lang;
+        if (rebindKind == kDash) g_injectedLang[kDash] = lang;
     }
     ScopedBoolGuard scriptGuard(t_inOurScript);
     g_uiEngine = engine;
@@ -84,6 +95,11 @@ void HookedRunScript(void* engine, void* panel, const char* script, const char* 
         : "DSLTxt = { gemOwn: \"Свой самоцвет предмета\", gemNote: \"Самоцвет видите только вы: предмет на аккаунте не меняется.\", ethNone: \"Без потустороннего самоцвета\", ethColor: \"ЦВЕТ\", ethColorDefault: \"Стандартный цвет\", kinNone: \"Убрать самоцвет\", addGem: \"ДОБАВИТЬ САМОЦВЕТ\", replaceGem: \"ЗАМЕНИТЬ САМОЦВЕТ\", extractGem: \"ИЗВЛЕЧЬ САМОЦВЕТ\" };";
     const std::string initScript = "DSL_IPC = " + JsString(SessionIpcPrefix()) + ";\n" + texts;
     g_OrigRunScript(engine, panel, initScript.c_str(), (lang == "en") ? "dota_skins_lang_en.js" : "dota_skins_lang_ru.js", 0);
+    if (rebindKind >= 0) {
+        const char* rebindScript = (rebindKind == kHud) ? "DSL_REBIND = \"hud\";" : "DSL_REBIND = \"dash\";";
+        const char* rebindName = (rebindKind == kHud) ? "dota_skins_rebind_hud.js" : "dota_skins_rebind_dash.js";
+        g_OrigRunScript(engine, panel, rebindScript, rebindName, 0);
+    }
     g_OrigRunScript(engine, panel, g_panoramaJs.c_str(), "dota_skins_pick.js", 0);
     g_injectPanel = nullptr;
 }
@@ -133,6 +149,7 @@ bool HandleDslCommand(std::string_view sv) {
                 MatchParticlePreloadTick();
                 MaybeRefreshAbilityIcons(kHud);
             }
+            if (g_preGame) MaybeSendGlows(kind);
         }
     } else if (ConsumePrefix(sv, "HERO ")) {
         SetLocalHero(std::string(sv).c_str());
@@ -155,6 +172,10 @@ bool HandleDslCommand(std::string_view sv) {
         const int kind = ParseLoopKind(sv);
         if (g_injectPanel) {
             g_loopPanels[kind].store(g_injectPanel, std::memory_order_release);
+            {
+                UniqueLock lock(g_lastInjectLock);
+                g_lastTickMs[kind] = GetTickCount64();
+            }
             g_glowsSent[kind] = -1;
             ResetDressedSentState(kind);
             ResetQuickLoopState(kind);
@@ -181,11 +202,16 @@ bool HandleDslCommand(std::string_view sv) {
     } else if (ConsumePrefix(sv, "MENU")) {
         LONG v = (sv.size() >= 2 && sv[1] == '1') ? 1 : 0;
         if (g_inMenu.exchange(v, std::memory_order_acq_rel) != v) {
-            if (v != 0) {
-                g_loopPanels[kHud].store(nullptr, std::memory_order_release);
+            {
                 UniqueLock lock(g_lastInjectLock);
-                g_lastTickMs[kHud] = 0;
-                g_injectedLang[kHud].clear();
+                if (v != 0) {
+                    g_loopPanels[kHud].store(nullptr, std::memory_order_release);
+                    g_lastTickMs[kHud] = 0;
+                    g_injectedLang[kHud].clear();
+                } else if (!g_loopPanels[kHud].load(std::memory_order_acquire)) {
+                    // Allow immediate HUD loop rebind on entering a subsequent match.
+                    g_lastInject.clear();
+                }
             }
             OnParticlesMenuChanged(v != 0);
             OnGameplayMenuChanged(v != 0);
@@ -259,20 +285,32 @@ void ResetDressedSentState(int kind) {
 }
 
 void MaybeSendGlows(int kind) {
-    if (kind != kDash) return;
+    if (kind != kDash && kind != kHud) return;
+    const bool dash = (kind == kDash);
+    // HUD never runs menu glows; send only gem tables during pre-game / strategy phase.
+    if (!dash && (g_inMenu || !g_preGame)) return;
     const LONG v = g_glowsVersion;
     void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if (v == g_glowsSent[kind] || !g_uiEngine || !panel || !g_OrigRunScript) return;
     g_glowsSent[kind] = v;
 
-    std::string tableScript;
+    std::string gemScript;
+    std::string glowsJs;
     {
         SharedLock lock(g_glowsLock);
-        tableScript = "if (typeof DSLSetGlows === 'function') DSLSetGlows(" + g_glowsJs + ");"
-                      "if (typeof DSLSetGems === 'function') DSLSetGems(" + g_gemColorsJs + "," + g_gemPicksJs + "," + g_gemItemsJs + ");"
-                      "if (typeof DSLSetEthereals === 'function') DSLSetEthereals(" + g_ethGemsJs + "," + g_ethPicksJs + ");"
-                      "if (typeof DSLSetKinetics === 'function') DSLSetKinetics(" + g_kinGemsJs + "," + g_kinPicksJs + ");";
+        if (dash) glowsJs = g_glowsJs;
+        gemScript = "if (typeof DSLSetGems === 'function') DSLSetGems(" + g_gemColorsJs + "," + g_gemPicksJs + "," + g_gemItemsJs + ");"
+                    "if (typeof DSLSetEthereals === 'function') DSLSetEthereals(" + g_ethGemsJs + "," + g_ethPicksJs + ");"
+                    "if (typeof DSLSetKinetics === 'function') DSLSetKinetics(" + g_kinGemsJs + "," + g_kinPicksJs + ");";
     }
+    if (!dash) {
+        Log("[*] Sending gem tables to the game UI (%s)", kLoopNames[kind]);
+        RunDynamicScript(panel, "gems", gemScript);
+        return;
+    }
+
+    const std::string tableScript =
+        "if (typeof DSLSetGlows === 'function') DSLSetGlows(" + glowsJs + ");" + gemScript;
     std::string dressedObj;
     {
         SharedLock lock(g_personaLock);
