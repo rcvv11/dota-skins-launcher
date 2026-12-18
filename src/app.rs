@@ -239,6 +239,7 @@ pub struct LauncherApp {
     status: (StatusKind, String),
     dota_running: Arc<AtomicBool>,
     job: Option<Receiver<job::Msg>>,
+    job_memory_swap: bool,
     modals: ModalState,
     profiles_dirty: bool,
     profiles_retry_at: Option<Instant>,
@@ -252,6 +253,10 @@ pub struct LauncherApp {
     hero_preview: Option<Preview>,
     hero_preview_input: Option<HeroPreviewInput>,
     hero_preview_error: Option<String>,
+    /// Dirty-check key for `sync_preview`: `(store_rev, catalog_rev, active_idx, hero, persona, forced)`.
+    preview_sync_key: Option<(u64, u64, usize, String, bool, Option<String>)>,
+    /// Pending debounced `config.json` save time (cleared on any immediate `persist_config`).
+    config_save_at: std::cell::Cell<Option<Instant>>,
     /// Preview to open on the next frame (needs the GL context).
     pending_preview: Option<PreviewRequest>,
     /// Files attached by the user, per item id.
@@ -269,6 +274,14 @@ pub struct LauncherApp {
     /// The Heroes tab's sets of one hero, as cards: (hero, persona, bundles version,
     /// catalog revision) -> (card, members). Worked out once, not every frame.
     hero_sets: Option<((String, bool, u64, u64), Vec<(Skin, Vec<String>)>)>,
+    /// Cached hero picker tiles keyed by `(catalog_rev, store_rev, active_idx)`.
+    hero_picker_cache: Option<((u64, u64, usize), HeroPickerCache)>,
+    /// Cached hero slot bucketing keyed by `(hero, persona, catalog_rev, gd_loaded)`.
+    hero_slots_cache: Option<(HeroSlotsKey, HeroSlotsCache)>,
+    /// Cached sorted/filtered option indices for the active hero slot.
+    hero_options_cache: Option<(HeroOptionsKey, Vec<usize>)>,
+    /// Cached sorted/filtered ability-effect card indices for the active hero.
+    hero_ability_cards_cache: Option<(HeroAbilityCardsKey, Vec<(crate::ability_fx::SlotInfo, Vec<usize>)>)>,
     /// Letters typed on the hero picker (type-to-find) and when the last one came.
     hero_typed: String,
     hero_typed_at: Instant,
@@ -300,8 +313,52 @@ struct CatalogFilterKey {
     only_selected: bool,
     only_favorites: bool,
     sort: SortMode,
-    selected: BTreeSet<String>,
+    selected_rev: Option<(u64, usize)>,
     favorites: BTreeSet<String>,
+}
+
+struct HeroPickerCache {
+    tiles: Vec<(String, Option<String>, usize, usize)>,
+    equipped_heroes: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HeroSlotsKey {
+    hero: String,
+    persona: bool,
+    catalog_rev: u64,
+    gd_id: usize,
+}
+
+struct HeroSlotsCache {
+    all_indices: Vec<usize>,
+    skin_indices: Vec<usize>,
+    has_persona: bool,
+    persona_name: Option<String>,
+    portrait: Option<String>,
+    slots: Vec<String>,
+    slot_indices: std::collections::HashMap<String, Vec<usize>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HeroOptionsKey {
+    hero: String,
+    persona: bool,
+    slot: String,
+    rarity: Option<String>,
+    sort: SortMode,
+    catalog_rev: u64,
+    gd_id: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HeroAbilityCardsKey {
+    hero: String,
+    persona: bool,
+    rarity: Option<String>,
+    sort: SortMode,
+    catalog_rev: u64,
+    ability_fx_ver: u64,
 }
 
 enum PreviewRequest {
@@ -315,16 +372,23 @@ struct HeroPreviewInput {
     hero: String,
     persona: bool,
     dota_path: String,
-    profile: Profile,
+    store_rev: u64,
+    active: usize,
     catalog_rev: u64,
 }
 
+pub(super) fn profile_at(profiles: &[Profile], idx: usize) -> &Profile {
+    static FALLBACK: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+    profiles
+        .get(idx)
+        .unwrap_or_else(|| FALLBACK.get_or_init(Profile::default))
+}
+
 impl LauncherApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: config::Config) -> Self {
         theme::install(&cc.egui_ctx);
         gsi::start_server();
 
-        let config = config::load_config();
         let (assets, mut catalog, catalog_error) = load_catalog_with_fallback();
         let custom = config::load_custom_files();
         catalog.merge_custom(&custom);
@@ -347,6 +411,11 @@ impl LauncherApp {
                 mount_result = Ok(moved);
             }
         }
+        let mounted_mod_dir = if !config.memory_swap && mount_result.is_ok() {
+            mod_dir
+        } else {
+            PathBuf::new()
+        };
         let icons = IconLoader::new(&cc.egui_ctx, game_dir);
 
         let mut profiles = config::load_profiles();
@@ -447,6 +516,7 @@ impl LauncherApp {
             status,
             dota_running: dota::spawn_watcher(cc.egui_ctx.clone()),
             job: None,
+            job_memory_swap: false,
             modals: ModalState::default(),
             profiles_dirty: false,
             profiles_retry_at: None,
@@ -459,6 +529,8 @@ impl LauncherApp {
             hero_preview: None,
             hero_preview_input: None,
             hero_preview_error: None,
+            preview_sync_key: None,
+            config_save_at: std::cell::Cell::new(None),
             // `--preview <item id>` opens the 3D preview right away
             pending_preview: std::env::args()
                 .skip_while(|a| a != "--preview")
@@ -470,8 +542,12 @@ impl LauncherApp {
 
             setup_started: false,
             catalog_outdated,
-            mounted_mod_dir: mod_dir,
+            mounted_mod_dir,
             hero_sets: None,
+            hero_picker_cache: None,
+            hero_slots_cache: None,
+            hero_options_cache: None,
+            hero_ability_cards_cache: None,
             hero_typed: String::new(),
             hero_typed_at: Instant::now(),
             update: UpdateState {
@@ -526,9 +602,7 @@ impl LauncherApp {
         }
         let model = self
             .catalog
-            .skins
-            .iter()
-            .find(|s| s.id == id)
+            .get(id)
             .and_then(|s| s.model.clone());
         let outcome = attach::attach(id, model.as_deref(), &paths);
         let added = outcome.added.len();
@@ -564,7 +638,7 @@ impl LauncherApp {
                 self.custom.remove(id);
             }
         }
-        if let Some(skin) = Arc::make_mut(&mut self.catalog).skins.iter_mut().find(|s| s.id == id) {
+        if let Some(skin) = Arc::make_mut(&mut self.catalog).get_mut(id) {
             skin.files.retain(|f| f != file);
             self.store.set_catalog(Arc::clone(&self.catalog), self.assets.clone());
             self.catalog_rev = self.catalog_rev.wrapping_add(1);
@@ -743,6 +817,7 @@ impl LauncherApp {
     }
 
     pub(super) fn persist_config(&self) -> Result<(), String> {
+        self.config_save_at.set(None);
         self.store.set_config(self.config.clone());
         config::save_config(&self.config)
     }
@@ -849,6 +924,7 @@ impl LauncherApp {
             crate::styles::load_in_background(self.config.dota_path.clone(), ctx.clone());
             crate::bundles::reset();
             crate::bundles::load_in_background(self.config.dota_path.clone(), ctx.clone());
+            crate::ability_fx::reset();
             crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
             if self.gem_textures.as_ref().is_some_and(|(_, s)| s.is_err()) {
                 self.gem_textures = None;
@@ -860,19 +936,12 @@ impl LauncherApp {
         self.fs_probe.has_dota
     }
 
-    pub(crate) fn rarities(&self) -> &[String] {
-        &self.cached_rarities.1
-    }
-
     fn active_index(&self) -> usize {
         clamp_profile_index(self.active, self.profiles.len())
     }
 
     pub(super) fn active_profile(&self) -> &Profile {
-        static FALLBACK: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
-        self.profiles
-            .get(self.active_index())
-            .unwrap_or_else(|| FALLBACK.get_or_init(Profile::default))
+        profile_at(&self.profiles, self.active_index())
     }
 
     fn selected_ids(&self) -> BTreeSet<String> {
@@ -888,7 +957,7 @@ impl LauncherApp {
                 profile.skins.retain(|id| !members.contains(id));
                 (true, profile.skins.len() != before)
             } else {
-                let items: Vec<&Skin> = catalog.skins.iter().filter(|s| members.contains(&s.id)).collect();
+                let items: Vec<&Skin> = members.iter().filter_map(|m| catalog.get(m)).collect();
                 let changed = crate::picks::wear(profile, catalog, &items);
                 (false, changed)
             }
@@ -1043,20 +1112,28 @@ impl LauncherApp {
     }
 
     fn save_all(&mut self) {
-        // If the override folder changed, unmount the old one in gameinfo.gi
-        // and mount the new one instead.
+        // If the override folder changed (or we switched from memory mode to file mode),
+        // unmount the old one in gameinfo.gi and mount the new one instead.
         let now = config::resolve_mod_dir(&self.config);
+        let mut mount_err = false;
         if now != self.mounted_mod_dir && !self.config.dota_path.is_empty() && !self.config.memory_swap {
             let old = self.mounted_mod_dir.clone();
-            if let Err(e) = crate::mount::remove(&self.config.dota_path, &old) {
-                self.set_status(
-                    StatusKind::Warn,
-                    crate::trf!("Не удалось снять старую папку оверрайдов: {e}", "Could not remove the old overrides folder: {e}"),
-                );
+            if !old.as_os_str().is_empty() {
+                match crate::mount::remove(&self.config.dota_path, &old) {
+                    Ok(_) => self.mounted_mod_dir.clear(),
+                    Err(e) => {
+                        mount_err = true;
+                        self.set_status(
+                            StatusKind::Warn,
+                            crate::trf!("Не удалось снять старую папку оверрайдов: {e}", "Could not remove the old overrides folder: {e}"),
+                        );
+                    }
+                }
             }
             match crate::mount::ensure(&self.config.dota_path, &now) {
                 Ok(_) => self.mounted_mod_dir = now,
                 Err(e) => {
+                    mount_err = true;
                     self.set_status(
                         StatusKind::Error,
                         crate::trf!("Монтирование оверрайдов не удалось: {e}", "Mounting the overrides failed: {e}"),
@@ -1067,7 +1144,10 @@ impl LauncherApp {
         let profiles = if self.profiles_dirty { self.flush_profiles() } else { Ok(()) };
         let cfg = self.persist_config();
         match (profiles, cfg) {
-            (Ok(_), Ok(_)) => self.set_status(StatusKind::Ok, crate::tr!("Пресеты и настройки сохранены.", "Presets and settings saved.")),
+            (Ok(_), Ok(_)) if !mount_err => {
+                self.set_status(StatusKind::Ok, crate::tr!("Пресеты и настройки сохранены.", "Presets and settings saved."));
+            }
+            (Ok(_), Ok(_)) => {}
             (Err(e), _) | (_, Err(e)) => self.set_status(StatusKind::Error, e),
         }
     }
@@ -1092,6 +1172,7 @@ impl LauncherApp {
         let _ = self.persist_config();
         let will_launch = !self.running() || restart;
         self.hide_after_job = self.config.minimize_to_tray_on_launch && will_launch;
+        self.job_memory_swap = self.config.memory_swap;
         self.job = Some(job::spawn(self.build_plan(restart), ctx.clone()));
         self.set_status(StatusKind::Warn, crate::tr!("Выполняется…", "Working…"));
     }
@@ -1142,7 +1223,7 @@ impl LauncherApp {
         // Steam may rewrite gameinfo.gi on update; re-check before launching.
         let mod_dir = config::resolve_mod_dir(&self.config);
         match crate::mount::ensure(&self.config.dota_path, &mod_dir) {
-            Ok(_) => {}
+            Ok(_) => self.mounted_mod_dir = mod_dir,
             Err(e) => {
                 self.set_status(StatusKind::Error, crate::trf!("Монтирование оверрайдов: {e}", "Mounting the overrides: {e}"));
                 return;
@@ -1196,6 +1277,9 @@ impl LauncherApp {
         }
         if finished {
             self.job = None;
+            if std::mem::take(&mut self.job_memory_swap) {
+                self.mounted_mod_dir.clear();
+            }
             let hide = std::mem::take(&mut self.hide_after_job);
             if hide && succeeded {
                 crate::tray::set_window_hidden(true);
@@ -1218,8 +1302,9 @@ impl LauncherApp {
             if let Err(e) = crate::schema_mount::remove(&dota) {
                 errors.push(e);
             }
-            if let Err(e) = crate::mount::remove(&dota, &mod_dir) {
-                errors.push(e);
+            match crate::mount::remove(&dota, &mod_dir) {
+                Ok(_) => self.mounted_mod_dir.clear(),
+                Err(e) => errors.push(e),
             }
         }
         if let Err(e) = apply::clear_mod(&mod_dir) {
@@ -1254,12 +1339,7 @@ impl LauncherApp {
     /// The bar at the top of the content panel: search and filters, catalog actions.
     /// Returns its bottom edge.
     fn top_bar(&mut self, ctx: &egui::Context) -> f32 {
-        let mut heroes: Vec<String> = Vec::with_capacity(self.catalog.heroes().len() + 1);
-        if self.catalog.has_general() {
-            heroes.push(NO_HERO.to_string());
-        }
-        heroes.extend(self.catalog.heroes().iter().cloned());
-        let slots = self.catalog.slots().to_vec();
+        let catalog = Arc::clone(&self.catalog);
         let mut want_refresh = false;
         let refreshing = self.catalog_job.is_some();
         let outdated = self.catalog_outdated.is_some();
@@ -1314,15 +1394,20 @@ impl LauncherApp {
                             self.focus_search = false;
                         }
 
-                        combo(ui, "hero_filter", crate::tr!("Все герои", "All heroes"), hero_w, &mut self.filters.hero, &heroes, |h| {
+                        let prev_hero = self.filters.hero.clone();
+                        combo(ui, "hero_filter", crate::tr!("Все герои", "All heroes"), hero_w, &mut self.filters.hero, catalog.heroes_with_general(), |h| {
                             if h == NO_HERO {
                                 crate::tr!("Без героя (общие)", "No hero (general)").to_string()
                             } else {
                                 h.to_string()
                             }
                         });
+                        if self.filters.hero != prev_hero {
+                            self.hero_persona = false;
+                            self.hero_slot = None;
+                        }
                         if self.view == View::Catalog {
-                            combo(ui, "slot_filter", crate::tr!("Все слоты", "All slots"), slot_w, &mut self.filters.slot, &slots, |s| {
+                            combo(ui, "slot_filter", crate::tr!("Все слоты", "All slots"), slot_w, &mut self.filters.slot, catalog.slots(), |s| {
                                 catalog::slot_label(s)
                             });
                         }
@@ -1338,6 +1423,8 @@ impl LauncherApp {
                         if any_filter && reset(ui).on_hover_text(crate::tr!("Сбросить все фильтры", "Reset all filters")).clicked() {
                             self.filters.clear();
                             self.heroes_only_equipped = false;
+                            self.hero_persona = false;
+                            self.hero_slot = None;
                         }
                     }
 
@@ -1594,7 +1681,7 @@ impl LauncherApp {
 
     fn central(&mut self, ctx: &egui::Context) {
         let gem_textures = self.ensure_gem_textures(ctx);
-        let selected = self.selected_ids();
+        let active_idx = self.active_index();
         let query = self.filters.search.trim().to_lowercase();
         let rarity = self.filters.rarity.clone();
         let only_selected = self.filters.only_selected;
@@ -1607,7 +1694,6 @@ impl LauncherApp {
         let mut toggle_only_fav = false;
         let mut new_sort: Option<SortMode> = None;
         let has_dota = self.has_dota();
-        let rarities = self.rarities().to_vec();
         let total = self.catalog.skins.len();
         let empty = total == 0;
         let error_text = self
@@ -1626,7 +1712,7 @@ impl LauncherApp {
             only_selected,
             only_favorites: only_fav,
             sort,
-            selected: if only_selected { selected.clone() } else { BTreeSet::new() },
+            selected_rev: only_selected.then_some((self.store_rev, active_idx)),
             favorites: if only_fav { self.config.favorites.clone() } else { BTreeSet::new() },
         };
         let cache_hit = self.catalog_cache.as_ref().is_some_and(|(k, _)| *k == filter_key);
@@ -1634,13 +1720,22 @@ impl LauncherApp {
             let hero = &self.filters.hero;
             let slot = &self.filters.slot;
             let favorites = &self.config.favorites;
+            let selected_set: std::collections::HashSet<&str> = if only_selected {
+                profile_at(&self.profiles, active_idx)
+                    .skins
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             let mut filtered: Vec<(usize, &Skin)> = self
                 .catalog
                 .skins
                 .iter()
                 .enumerate()
                 .filter(|(_, skin)| {
-                    (!only_selected || selected.contains(&skin.id))
+                    (!only_selected || selected_set.contains(skin.id.as_str()))
                         && (!only_fav || favorites.contains(&skin.id))
                         && rarity.as_ref().map_or(true, |r| skin.rarity == *r)
                         && (slot.is_empty() || skin.slot == *slot)
@@ -1657,11 +1752,14 @@ impl LauncherApp {
         }
 
         let cat = &self.catalog;
+        let rarities = &self.cached_rarities.1;
         let favorites = &self.config.favorites;
-        let active_styles = self.active_profile().styles.clone();
-        let active_gems = self.active_profile().gems.clone();
-        let active_kinetics = self.active_profile().kinetic_gems.clone();
-        let active_ethereals = self.active_profile().ethereal_gems.clone();
+        let profile = profile_at(&self.profiles, active_idx);
+        let selected: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
+        let active_styles = &profile.styles;
+        let active_gems = &profile.gems;
+        let active_kinetics = &profile.kinetic_gems;
+        let active_ethereals = &profile.ethereal_gems;
         let cached_gd = crate::gamedata::cached();
         let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
         let gem_palette: &[crate::gems::GemColor] = cached_gd
@@ -1672,11 +1770,11 @@ impl LauncherApp {
             .as_deref()
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
-        let visible: Vec<&Skin> = self
+        let visible_idxs: &[usize] = self
             .catalog_cache
             .as_ref()
-            .map(|(_, idxs)| idxs.iter().filter_map(|&i| cat.skins.get(i)).collect())
-            .unwrap_or_default();
+            .map(|(_, idxs)| idxs.as_slice())
+            .unwrap_or(&[]);
 
         let assets = &self.assets;
         let icons = &mut self.icons;
@@ -1696,7 +1794,7 @@ impl LauncherApp {
                     if theme::chip(ui, crate::tr!("Все", "All"), rarity.is_none(), None).clicked() {
                         new_rarity = Some(None);
                     }
-                    for r in &rarities {
+                    for r in rarities {
                         let active = rarity.as_deref() == Some(r.as_str());
                         let label = catalog::rarity_label(r);
                         if theme::chip(ui, &label, active, Some(catalog::rarity_color(r))).clicked() {
@@ -1719,7 +1817,7 @@ impl LauncherApp {
                             new_sort = Some(s);
                         }
                         ui.label(
-                            egui::RichText::new(crate::trf!("{} из {}", "{} of {}", visible.len(), total))
+                            egui::RichText::new(crate::trf!("{} из {}", "{} of {}", visible_idxs.len(), total))
                                 .size(12.5)
                                 .color(theme::TEXT_FAINT),
                         );
@@ -1727,18 +1825,28 @@ impl LauncherApp {
                 });
                 ui.add_space(12.0);
 
-                if visible.is_empty() {
+                if visible_idxs.is_empty() {
                     nothing_found(ui, crate::tr!("Попробуйте другого героя, слот, редкость или запрос", "Try another hero, slot, rarity or query"));
                     return;
                 }
 
                 // ---- responsive, virtualized grid
-                let available = ui.available_width() - 8.0;
-                let cols = (((available + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize)
-                    .max(1);
-                let card_w = (available - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
-                let rows = visible.len().div_ceil(cols);
+                let (cols, card_w) = card_grid_layout(ui.available_width());
+                let rows = visible_idxs.len().div_ceil(cols);
                 let row_h = CARD_H + CARD_GAP;
+                let mut card_env = SkinCardEnv {
+                    icons,
+                    assets,
+                    favorites,
+                    active_styles,
+                    active_gems,
+                    active_kinetics,
+                    active_ethereals,
+                    gem_items_list,
+                    gem_palette,
+                    ethereal_list,
+                    gem_textures: gem_textures.as_ref(),
+                };
 
                 egui::ScrollArea::vertical().id_salt("catalog_page")
                     .auto_shrink([false, false])
@@ -1746,45 +1854,14 @@ impl LauncherApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for row_index in range {
                             let start = row_index * cols;
-                            let end = (start + cols).min(visible.len());
+                            let end = (start + cols).min(visible_idxs.len());
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = CARD_GAP;
-                                for skin in &visible[start..end] {
-                                    let is_selected = selected.contains(&skin.id);
-                                    let tex = icons.get(
-                                        &skin.id,
-                                        skin.icon.as_deref(),
-                                        skin.preview.as_deref().map(|p| assets.join(p)),
-                                    );
+                                for &skin_idx in &visible_idxs[start..end] {
+                                    let Some(skin) = cat.skins.get(skin_idx) else { continue };
+                                    let is_selected = selected.contains(skin.id.as_str());
                                     let can_3d = has_dota && cat.can_preview(skin);
-                                    let is_fav = favorites.contains(&skin.id);
-                                    let styles = crate::styles::of(&skin.name);
-                                    let style = active_styles.get(&skin.name).copied().unwrap_or(0);
-                                    let gem_badge = card_gem_badge_for(
-                                        skin,
-                                        &active_gems,
-                                        &active_kinetics,
-                                        &active_ethereals,
-                                        gem_items_list,
-                                        gem_palette,
-                                        ethereal_list,
-                                    );
-                                    let action = draw_card(
-                                        ui,
-                                        &CardDrawCtx {
-                                            skin,
-                                            is_selected,
-                                            is_fav,
-                                            tex: tex.as_ref(),
-                                            w: card_w,
-                                            can_3d,
-                                            styles: &styles,
-                                            style,
-                                            gem: &gem_badge,
-                                            gem_textures: gem_textures.as_ref(),
-                                            show_meta: true,
-                                        },
-                                    );
+                                    let action = draw_skin_card(ui, &mut card_env, skin, is_selected, card_w, can_3d, true);
                                     if action != CardAction::None {
                                         events.push((skin.id.clone(), action));
                                     }
@@ -1873,10 +1950,11 @@ impl eframe::App for LauncherApp {
             if !p.open {
                 p.destroy(frame.gl());
                 self.preview = None;
+                self.preview_sync_key = None;
             }
         }
 
-        // Remember the hero for the next start (without persisting NUL bytes for the sentinel).
+        // Remember the hero for the next start (debounced to avoid fsync on every click).
         let stored_hero = if self.filters.hero == NO_HERO {
             NO_HERO_CONFIG
         } else {
@@ -1884,7 +1962,17 @@ impl eframe::App for LauncherApp {
         };
         if self.config.ui_hero != stored_hero {
             self.config.ui_hero = stored_hero.to_string();
-            let _ = self.persist_config();
+            self.store.set_config(self.config.clone());
+            self.config_save_at.set(Some(Instant::now() + Duration::from_secs(2)));
+        }
+        if let Some(at) = self.config_save_at.get() {
+            let now = Instant::now();
+            if now >= at {
+                self.config_save_at.set(None);
+                let _ = self.persist_config();
+            } else {
+                ctx.request_repaint_after(at.saturating_duration_since(now));
+            }
         }
 
         if self.profiles_dirty && self.profiles_retry_at.is_none_or(|t| Instant::now() >= t) {

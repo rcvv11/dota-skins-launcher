@@ -84,12 +84,43 @@ fn tile_label(slot: &str) -> String {
     }
 }
 
-fn belongs(skin: &Skin, hero: &str) -> bool {
-    if hero == NO_HERO {
-        skin.is_general()
-    } else {
-        skin.fits_hero(hero)
+fn show_virtual_rows(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    row_h: f32,
+    total_rows: usize,
+    mut add_row: impl FnMut(&mut egui::Ui, usize),
+) {
+    if total_rows == 0 || row_h <= 0.0 {
+        return;
     }
+    ui.push_id(id_salt, |ui| {
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let top_y = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let total_h = total_rows as f32 * row_h;
+        if clip.max.y < top_y - row_h || clip.min.y > top_y + total_h + row_h {
+            ui.allocate_space(egui::vec2(ui.available_width().max(0.0), total_h));
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
+            return;
+        }
+        let min_row = (((clip.min.y - top_y) / row_h).floor().max(0.0) as usize).min(total_rows);
+        let max_row = (((clip.max.y - top_y) / row_h).ceil().max(0.0) as usize).min(total_rows);
+        let start = min_row.saturating_sub(1);
+        let end = (max_row + 1).min(total_rows);
+        if start > 0 {
+            ui.allocate_space(egui::vec2(ui.available_width().max(0.0), start as f32 * row_h));
+            ui.skip_ahead_auto_ids(start - 1);
+        }
+        for row_idx in start..end {
+            ui.push_id(row_idx, |ui| add_row(ui, row_idx));
+        }
+        if end < total_rows {
+            ui.allocate_space(egui::vec2(ui.available_width().max(0.0), (total_rows - end) as f32 * row_h));
+        }
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
+    });
 }
 
 fn hero_title(hero: &str) -> &str {
@@ -114,45 +145,51 @@ impl LauncherApp {
     // ------------------------------------------------------------ hero grid
 
     fn hero_picker(&mut self, ctx: &egui::Context) {
-        let selected = self.selected_ids();
-        let active_ab_fx = &self.active_profile().ability_effects;
-        let active_persona_items = &self.active_profile().persona_items;
-        // hero -> (portrait, item count, equipped count); portraits come from single-hero items
-        let mut heroes: std::collections::BTreeMap<String, (Option<String>, usize, usize)> =
-            Default::default();
-        let mut general = (0usize, 0usize);
-        for skin in &self.catalog.skins {
-            let eq = usize::from(selected.contains(&skin.id));
-            if skin.is_general() {
-                general.0 += 1;
-                general.1 += eq;
-                continue;
-            }
-            let names = skin.hero_names();
-            for h in &names {
-                let entry = heroes.entry(h.to_string()).or_default();
-                entry.1 += 1;
-                entry.2 += eq;
-                if entry.0.is_none() && names.len() == 1 {
-                    entry.0 = skin.preview.clone();
+        let active_idx = self.active_index();
+        let cache_key = (self.catalog_rev, self.store_rev, active_idx);
+        if self.hero_picker_cache.as_ref().map(|(k, _)| *k) != Some(cache_key) {
+            let profile = profile_at(&self.profiles, active_idx);
+            let selected: std::collections::HashSet<&str> =
+                profile.skins.iter().map(String::as_str).collect();
+            let active_ab_fx = &profile.ability_effects;
+            let active_persona_items = &profile.persona_items;
+            // hero -> (portrait, item count, equipped count); portraits come from single-hero items
+            let mut heroes: std::collections::BTreeMap<String, (Option<String>, usize, usize)> =
+                Default::default();
+            let mut general = (0usize, 0usize);
+            for skin in &self.catalog.skins {
+                let eq = usize::from(selected.contains(skin.id.as_str()));
+                if skin.is_general() {
+                    general.0 += 1;
+                    general.1 += eq;
+                    continue;
+                }
+                let names = skin.hero_names();
+                for h in &names {
+                    let entry = heroes.entry(h.to_string()).or_default();
+                    entry.1 += 1;
+                    entry.2 += eq;
+                    if entry.0.is_none() && names.len() == 1 {
+                        entry.0 = skin.preview.clone();
+                    }
                 }
             }
-        }
-        for key in active_ab_fx.keys().chain(active_persona_items.keys()) {
-            if let Some((h, _)) = key.rsplit_once('|') {
-                if let Some(entry) = heroes.get_mut(h) {
-                    entry.2 += 1;
+            for key in active_ab_fx.keys().chain(active_persona_items.keys()) {
+                if let Some((h, _)) = key.rsplit_once('|') {
+                    if let Some(entry) = heroes.get_mut(h) {
+                        entry.2 += 1;
+                    }
                 }
             }
+            let mut tiles: Vec<(String, Option<String>, usize, usize)> = Vec::with_capacity(heroes.len() + 1);
+            if general.0 > 0 {
+                tiles.push((NO_HERO.to_string(), None, general.0, general.1));
+            }
+            tiles.extend(heroes.into_iter().map(|(h, (p, n, eq))| (h, p, n, eq)));
+            let equipped_heroes = tiles.iter().filter(|(_, _, _, eq)| *eq > 0).count();
+            self.hero_picker_cache = Some((cache_key, HeroPickerCache { tiles, equipped_heroes }));
         }
-        let mut tiles: Vec<(String, Option<String>, usize, usize)> = Vec::new();
-        if general.0 > 0 {
-            tiles.push((NO_HERO.to_string(), None, general.0, general.1));
-        }
-        tiles.extend(heroes.into_iter().map(|(h, (p, n, eq))| (h, p, n, eq)));
-        let equipped_heroes = tiles.iter().filter(|(_, _, _, eq)| *eq > 0).count();
         let only_equipped = self.heroes_only_equipped;
-        tiles.retain(|(_, _, _, eq)| !only_equipped || *eq > 0);
 
         // type-to-find: letters typed while no text field has the keyboard light up
         // the heroes whose names fit and dim the rest; Backspace takes a letter back,
@@ -191,11 +228,18 @@ impl LauncherApp {
             self.hero_typed_at = Instant::now();
         }
         let typed = self.hero_typed.to_lowercase();
+        let cached_picker = &self.hero_picker_cache.as_ref().expect("populated above").1;
+        let equipped_heroes = cached_picker.equipped_heroes;
+        let visible_tiles: Vec<&(String, Option<String>, usize, usize)> = cached_picker
+            .tiles
+            .iter()
+            .filter(|(_, _, _, eq)| !only_equipped || *eq > 0)
+            .collect();
         // the names that start so; else those with a word that does; else any that hold it
         let matches: Vec<usize> = if typed.is_empty() {
             Vec::new()
         } else {
-            let names: Vec<String> = tiles.iter().map(|t| hero_title(&t.0).to_lowercase()).collect();
+            let names: Vec<String> = visible_tiles.iter().map(|t| hero_title(&t.0).to_lowercase()).collect();
             let pick = |f: &dyn Fn(&str) -> bool| (0..names.len()).filter(|&i| f(&names[i])).collect::<Vec<_>>();
             let starts = pick(&|n| n.starts_with(&typed));
             let words = if starts.is_empty() { pick(&|n| n.split([' ', '-']).any(|w| w.starts_with(&typed))) } else { starts };
@@ -206,8 +250,12 @@ impl LauncherApp {
         let shown = self.hero_typed_at.elapsed().as_secs_f32();
         let fade = 1.0 - ((shown - 1.5) / 1.5).clamp(0.0, 1.0);
         if !self.hero_typed.is_empty() {
-            // the letters fade on their own: wake up to clear them
-            ctx.request_repaint();
+            // Avoid spinning at monitor refresh rate while opacity is still solid (first 1.5 s).
+            if shown < 1.5 {
+                ctx.request_repaint_after(Duration::from_secs_f32((1.5 - shown).max(0.016)));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
         }
         let typed_text = self.hero_typed.clone();
 
@@ -216,7 +264,7 @@ impl LauncherApp {
         let mut toggle_only_equipped = false;
         if open_typed {
             if let Some(i) = matched {
-                picked = Some(tiles[i].0.clone());
+                picked = Some(visible_tiles[i].0.clone());
             }
         }
         let assets = &self.assets;
@@ -250,7 +298,7 @@ impl LauncherApp {
                 });
             });
             ui.add_space(12.0);
-            if tiles.is_empty() {
+            if visible_tiles.is_empty() {
                 let hint = if only_equipped && equipped_heroes == 0 {
                     crate::tr!("В этом пресете пока не выбрано ни одного предмета", "No items selected in this preset yet")
                 } else {
@@ -263,7 +311,7 @@ impl LauncherApp {
             let avail = ui.available_width() - 8.0;
             let cols = (((avail + GAP) / (HERO_W + GAP)).floor() as usize).max(1);
             let w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
-            let rows = tiles.len().div_ceil(cols);
+            let rows = visible_tiles.len().div_ceil(cols);
             let panel = ui.max_rect();
             let pitch = HERO_H + GAP;
             let mut scroll = egui::ScrollArea::vertical().id_salt("hero_picker_page").auto_shrink([false, false]);
@@ -280,7 +328,10 @@ impl LauncherApp {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = GAP;
                             for (k, (hero, portrait, count, eq)) in
-                                tiles[row * cols..((row + 1) * cols).min(tiles.len())].iter().enumerate()
+                                visible_tiles[row * cols..((row + 1) * cols).min(visible_tiles.len())]
+                                    .iter()
+                                    .copied()
+                                    .enumerate()
                             {
                                 let key = format!("hero:{hero}");
                                 let tex = icons.get(&key, None, portrait.as_deref().map(|p| assets.join(p)));
@@ -330,9 +381,8 @@ impl LauncherApp {
     fn clear_hero_items(&mut self, hero: &str) {
         let items: Vec<(String, String)> = self
             .catalog
-            .skins
-            .iter()
-            .filter(|s| belongs(s, hero))
+            .skins_for_hero(hero)
+            .into_iter()
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
         let id_set: std::collections::HashSet<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
@@ -380,67 +430,114 @@ impl LauncherApp {
 
     fn hero_slots(&mut self, ctx: &egui::Context, hero: &str, gl: Option<&Arc<eframe::glow::Context>>) {
         let gem_textures = self.ensure_gem_textures(ctx);
-        let selected = self.selected_ids();
+        let active_idx = self.active_index();
         let rarity = self.filters.rarity.clone();
+        let sort = self.filters.sort;
+        let cached_gd = crate::gamedata::cached();
+        let gd_id = cached_gd.as_ref().map_or(0, |gd| Arc::as_ptr(gd) as usize);
 
-        let all_skins: Vec<&Skin> = self.catalog.skins.iter().filter(|s| belongs(s, hero)).collect();
-        let has_persona = all_skins.iter().any(|s| is_persona_slot(&s.slot));
-        let persona = has_persona && self.hero_persona;
-        // Normal look and persona never share a screen.
-        let skins: Vec<&Skin> = all_skins
-            .iter()
-            .copied()
-            .filter(|s| is_persona_slot(&s.slot) == persona)
-            .collect();
-        let persona_name = all_skins
-            .iter()
-            .find(|s| s.slot == "persona_selector")
-            .map(|s| s.name.clone());
-        let active_persona_items = self.active_profile().persona_items.clone();
-        // `CanEquipFromSlotType` rules for visible Automaton/persona slots (e.g. Axe/Lich/Sven
-        // allowing regular weapon/head/arms/taunt items on their persona).
-        let persona_rules: std::collections::BTreeMap<String, Vec<crate::gamedata::SlotEquipRule>> =
-            if persona && hero != NO_HERO {
-                if let Some(gd) = crate::gamedata::cached() {
-                    if let Some(npc) = gd.npcs.get(&crate::schema::norm(hero)) {
-                        let npc = npc.to_ascii_lowercase();
-                        gd.persona_slot_rules
-                            .iter()
-                            .filter(|((n, _), _)| *n == npc)
-                            .map(|((_, slot), rules)| (slot.clone(), rules.clone()))
-                            .collect()
+        // Cache hero/slot bucketing so 60-144 FPS frames do not re-scan or re-sort slots.
+        let slots_key = HeroSlotsKey {
+            hero: hero.to_string(),
+            persona: self.hero_persona,
+            catalog_rev: self.catalog_rev,
+            gd_id,
+        };
+        if self.hero_slots_cache.as_ref().map(|(k, _)| k) != Some(&slots_key) {
+            let all_indices = self.catalog.hero_skin_indices(hero);
+            let has_persona = all_indices
+                .iter()
+                .filter_map(|&i| self.catalog.skins.get(i))
+                .any(|s| is_persona_slot(&s.slot));
+            let persona = has_persona && self.hero_persona;
+            let skin_indices: Vec<usize> = all_indices
+                .iter()
+                .copied()
+                .filter(|&i| self.catalog.skins.get(i).is_some_and(|s| is_persona_slot(&s.slot) == persona))
+                .collect();
+            let persona_name = all_indices
+                .iter()
+                .filter_map(|&i| self.catalog.skins.get(i))
+                .find(|s| s.slot == "persona_selector")
+                .map(|s| s.name.clone());
+            let portrait = skin_indices
+                .iter()
+                .filter_map(|&i| self.catalog.skins.get(i))
+                .find(|s| s.hero_names().len() == 1)
+                .or_else(|| {
+                    all_indices
+                        .iter()
+                        .filter_map(|&i| self.catalog.skins.get(i))
+                        .find(|s| s.hero_names().len() == 1)
+                })
+                .and_then(|s| s.preview.clone());
+
+            let persona_rules: std::collections::BTreeMap<String, Vec<crate::gamedata::SlotEquipRule>> =
+                if persona && hero != NO_HERO {
+                    if let Some(gd) = cached_gd.as_deref() {
+                        if let Some(npc) = gd.npcs.get(&crate::schema::norm(hero)) {
+                            let npc = npc.to_ascii_lowercase();
+                            gd.persona_slot_rules
+                                .iter()
+                                .filter(|((n, _), _)| *n == npc)
+                                .map(|((_, slot), rules)| (slot.clone(), rules.clone()))
+                                .collect()
+                        } else {
+                            Default::default()
+                        }
                     } else {
                         Default::default()
                     }
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(200));
                     Default::default()
+                };
+
+            let mut slot_indices: std::collections::HashMap<String, Vec<usize>> = Default::default();
+            for &i in &skin_indices {
+                if let Some(s) = self.catalog.skins.get(i) {
+                    if !s.slot.is_empty() {
+                        slot_indices.entry(s.slot.clone()).or_default().push(i);
+                    }
                 }
-            } else {
-                Default::default()
-            };
-        let slot_skins = |slot: &str| -> Vec<&Skin> {
-            let mut list: Vec<&Skin> = skins.iter().copied().filter(|s| s.slot == slot).collect();
-            if let Some(rules) = persona_rules.get(slot) {
-                for s in &all_skins {
+            }
+            for (pslot, rules) in &persona_rules {
+                let entry = slot_indices.entry(pslot.clone()).or_default();
+                for &i in &all_indices {
+                    let Some(s) = self.catalog.skins.get(i) else { continue };
                     if is_persona_slot(&s.slot) {
                         continue;
                     }
-                    if rules.iter().any(|r| r.allows(&s.slot, s.index)) && !list.iter().any(|x| x.id == s.id) {
-                        list.push(s);
+                    if rules.iter().any(|r| r.allows(&s.slot, s.index))
+                        && !entry.iter().any(|&ei| self.catalog.skins.get(ei).is_some_and(|x| x.id == s.id))
+                    {
+                        entry.push(i);
                     }
                 }
+                if entry.is_empty() {
+                    slot_indices.remove(pslot);
+                }
             }
-            list
-        };
-        let mut slots: Vec<String> = skins.iter().map(|s| s.slot.clone()).filter(|s| !s.is_empty()).collect();
-        for pslot in persona_rules.keys() {
-            if !slot_skins(pslot).is_empty() {
-                slots.push(pslot.clone());
-            }
+            let mut slots: Vec<String> = slot_indices.keys().cloned().collect();
+            slots.sort_by_key(|s| slot_rank(s));
+            self.hero_slots_cache = Some((
+                slots_key,
+                HeroSlotsCache {
+                    all_indices,
+                    skin_indices,
+                    has_persona,
+                    persona_name,
+                    portrait,
+                    slots,
+                    slot_indices,
+                },
+            ));
         }
-        slots.sort_by_key(|s| slot_rank(s));
-        slots.dedup();
+
+        let has_persona = self.hero_slots_cache.as_ref().expect("populated above").1.has_persona;
+        let persona = has_persona && self.hero_persona;
+        if persona && hero != NO_HERO && gd_id == 0 {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
 
         // the hero's sets, shown like items: (card, members); worked out once per
         // hero and look (and again when the sets or the catalog change)
@@ -450,55 +547,145 @@ impl LauncherApp {
                 Vec::new()
             } else {
                 crate::bundles::for_hero(&self.catalog, hero, persona)
-                .into_iter()
-                .map(|(b, members)| {
-                    let card = Skin {
-                        id: format!("set:{}", b.name),
-                        name: b.name.clone(),
-                        hero: hero.to_string(),
-                        slot: "set".into(),
-                        rarity: if b.rarity.is_empty() { "common".into() } else { b.rarity.clone() },
-                        icon: b.icon.clone(),
-                        index: b.index,
-                        ..Default::default()
-                    };
-                    (card, members.iter().map(|s| s.id.clone()).collect())
-                })
-                .collect()
+                    .into_iter()
+                    .map(|(b, members)| {
+                        let card = Skin {
+                            id: format!("set:{}", b.name),
+                            name: b.name.clone(),
+                            hero: hero.to_string(),
+                            slot: "set".into(),
+                            rarity: if b.rarity.is_empty() { "common".into() } else { b.rarity.clone() },
+                            icon: b.icon.clone(),
+                            index: b.index,
+                            ..Default::default()
+                        };
+                        (card, members.iter().map(|s| s.id.clone()).collect())
+                    })
+                    .collect()
             };
             self.hero_sets = Some((sets_key, built));
         }
-        let sets: Vec<(Skin, Vec<String>)> = self.hero_sets.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
-        let set_worn = |members: &Vec<String>| members.iter().all(|m| selected.contains(m));
 
-        let ability_slot_cards: Vec<(crate::ability_fx::SlotInfo, Vec<&Skin>)> = if hero != NO_HERO && !persona {
-            crate::ability_fx::for_hero(hero)
-                .into_iter()
-                .filter_map(|info| {
-                    let mut list: Vec<&Skin> = all_skins
-                        .iter()
-                        .copied()
-                        .filter(|s| s.index.is_some_and(|d| info.defs.contains(&d)))
-                        .filter(|s| rarity.as_ref().map_or(true, |r| s.rarity == *r))
-                        .collect();
-                    let has_any = all_skins
-                        .iter()
-                        .any(|s| s.index.is_some_and(|d| info.defs.contains(&d)));
-                    if !has_any {
-                        return None;
-                    }
-                    sort_skins(&mut list, self.filters.sort);
-                    Some((info, list))
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let ab_key = HeroAbilityCardsKey {
+            hero: hero.to_string(),
+            persona,
+            rarity: rarity.clone(),
+            sort,
+            catalog_rev: self.catalog_rev,
+            ability_fx_ver: crate::ability_fx::version(),
         };
-        let active_ability_fx = self.active_profile().ability_effects.clone();
-        let active_gems = self.active_profile().gems.clone();
-        let active_kinetics = self.active_profile().kinetic_gems.clone();
-        let active_ethereals = self.active_profile().ethereal_gems.clone();
-        let cached_gd = crate::gamedata::cached();
+        if self.hero_ability_cards_cache.as_ref().map(|(k, _)| k) != Some(&ab_key) {
+            let built = if hero != NO_HERO && !persona {
+                let all_indices = &self.hero_slots_cache.as_ref().expect("populated above").1.all_indices;
+                crate::ability_fx::for_hero(hero)
+                    .into_iter()
+                    .filter_map(|info| {
+                        let has_any = all_indices.iter().any(|&i| {
+                            self.catalog
+                                .skins
+                                .get(i)
+                                .is_some_and(|s| s.index.is_some_and(|d| info.defs.contains(&d)))
+                        });
+                        if !has_any {
+                            return None;
+                        }
+                        let mut list: Vec<(usize, &Skin)> = all_indices
+                            .iter()
+                            .copied()
+                            .filter_map(|i| self.catalog.skins.get(i).map(|s| (i, s)))
+                            .filter(|(_, s)| s.index.is_some_and(|d| info.defs.contains(&d)))
+                            .filter(|(_, s)| rarity.as_ref().map_or(true, |r| s.rarity == *r))
+                            .collect();
+                        sort_indexed_skins(&mut list, sort);
+                        Some((info, list.into_iter().map(|(i, _)| i).collect()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.hero_ability_cards_cache = Some((ab_key, built));
+        }
+
+        let active_slot = {
+            let slots = &self.hero_slots_cache.as_ref().expect("populated above").1.slots;
+            let has_sets = self.hero_sets.as_ref().is_some_and(|(_, s)| !s.is_empty());
+            let has_ab = self.hero_ability_cards_cache.as_ref().is_some_and(|(_, a)| !a.is_empty());
+            self.hero_slot
+                .clone()
+                .filter(|s| {
+                    slots.contains(s)
+                        || (s == SETS && has_sets)
+                        || (s == ABILITY_FX && has_ab)
+                })
+                .or_else(|| slots.first().cloned())
+                .unwrap_or_default()
+        };
+
+        let opts_key = HeroOptionsKey {
+            hero: hero.to_string(),
+            persona,
+            slot: active_slot.clone(),
+            rarity: rarity.clone(),
+            sort,
+            catalog_rev: self.catalog_rev,
+            gd_id,
+        };
+        if self.hero_options_cache.as_ref().map(|(k, _)| k) != Some(&opts_key) {
+            let base = self
+                .hero_slots_cache
+                .as_ref()
+                .expect("populated above")
+                .1
+                .slot_indices
+                .get(&active_slot)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut filtered: Vec<(usize, &Skin)> = base
+                .iter()
+                .copied()
+                .filter_map(|i| self.catalog.skins.get(i).map(|s| (i, s)))
+                .filter(|(_, s)| rarity.as_ref().map_or(true, |r| s.rarity == *r))
+                .collect();
+            sort_indexed_skins(&mut filtered, sort);
+            let indices = filtered.into_iter().map(|(i, _)| i).collect();
+            self.hero_options_cache = Some((opts_key, indices));
+        }
+
+        // Borrow disjoint fields of `self` with zero per-frame clones of profile maps or caches.
+        let has_dota = self.has_dota();
+        let cat = &self.catalog;
+        let favorites = &self.config.favorites;
+        let rarities: &[String] = &self.cached_rarities.1;
+        let profile = profile_at(&self.profiles, active_idx);
+        let selected: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
+        let active_persona_items = &profile.persona_items;
+        let active_ability_fx = &profile.ability_effects;
+        let active_gems = &profile.gems;
+        let active_kinetics = &profile.kinetic_gems;
+        let active_ethereals = &profile.ethereal_gems;
+        let active_styles = &profile.styles;
+
+        let slots_cache = &self.hero_slots_cache.as_ref().expect("populated above").1;
+        let all_indices = &slots_cache.all_indices;
+        let skin_indices = &slots_cache.skin_indices;
+        let persona_name = slots_cache.persona_name.as_deref();
+        let portrait = slots_cache.portrait.as_deref();
+        let slots = &slots_cache.slots;
+        let slot_indices = &slots_cache.slot_indices;
+        let sets: &[(Skin, Vec<String>)] = self.hero_sets.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]);
+        let ability_slot_cards: &[(crate::ability_fx::SlotInfo, Vec<usize>)] = self
+            .hero_ability_cards_cache
+            .as_ref()
+            .map(|(_, a)| a.as_slice())
+            .unwrap_or(&[]);
+        let option_indices: &[usize] = self
+            .hero_options_cache
+            .as_ref()
+            .map(|(_, o)| o.as_slice())
+            .unwrap_or(&[]);
+
+        let set_worn = |members: &[String]| members.iter().all(|m| selected.contains(m.as_str()));
+
         let gem_items_list: Option<&[String]> = cached_gd.as_deref().map(|gd| gd.index.gem_items_slice());
         let gem_palette: &[crate::gems::GemColor] = cached_gd
             .as_deref()
@@ -508,7 +695,11 @@ impl LauncherApp {
             .as_deref()
             .map(|gd| gd.ethereal_gems.as_slice())
             .unwrap_or(&[]);
-        let hero_worn_skins: Vec<&Skin> = all_skins.iter().copied().filter(|s| selected.contains(&s.id)).collect();
+        let hero_worn_skins: Vec<&Skin> = all_indices
+            .iter()
+            .filter_map(|&i| cat.skins.get(i))
+            .filter(|s| selected.contains(s.id.as_str()))
+            .collect();
         let hero_active_kin_count: usize = {
             let mut ids: Vec<u32> = Vec::new();
             for s in &hero_worn_skins {
@@ -518,7 +709,7 @@ impl LauncherApp {
                     }
                 }
             }
-            for (k, list) in &active_kinetics {
+            for (k, list) in active_kinetics {
                 if crate::gems::parse_hero_key(k).is_some_and(|(h, _)| h == hero) {
                     for &id in list {
                         if !ids.contains(&id) { ids.push(id); }
@@ -541,60 +732,42 @@ impl LauncherApp {
             .filter(|k| k.starts_with(&ability_fx_prefix))
             .count();
 
-        let active_slot = self
-            .hero_slot
-            .clone()
-            .filter(|s| {
-                slots.contains(s)
-                    || (s == SETS && !sets.is_empty())
-                    || (s == ABILITY_FX && !ability_slot_cards.is_empty())
-            })
-            .or_else(|| slots.first().cloned())
-            .unwrap_or_default();
-        let set_cards: Vec<&(Skin, Vec<String>)> = sets
-            .iter()
-            .filter(|_| active_slot == SETS)
-            .filter(|(c, _)| rarity.as_ref().map_or(true, |r| c.rarity == *r))
-            .collect();
+        let set_cards: Vec<&(Skin, Vec<String>)> = if active_slot == SETS {
+            sets.iter()
+                .filter(|(c, _)| rarity.as_ref().map_or(true, |r| c.rarity == *r))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let equipped = |slot: &str| -> Option<&Skin> {
             if persona {
                 let key = catalog::persona_item_key(hero, slot);
                 if let Some(id) = active_persona_items.get(&key) {
-                    if let Some(s) = all_skins.iter().copied().find(|s| s.id == *id) {
+                    if let Some(s) = cat.get(id) {
                         return Some(s);
                     }
                 }
             }
-            skins
-                .iter()
-                .copied()
-                .find(|s| s.slot == slot && selected.contains(&s.id))
+            slot_indices
+                .get(slot)
+                .and_then(|idxs| {
+                    idxs.iter()
+                        .filter_map(|&i| cat.skins.get(i))
+                        .find(|s| s.slot == slot && selected.contains(s.id.as_str()))
+                })
         };
         let hero_persona_equipped = active_persona_items
             .keys()
             .filter(|k| k.starts_with(&ability_fx_prefix))
             .count();
-        let total_hero_equipped = all_skins.iter().filter(|s| selected.contains(&s.id)).count()
+        let total_hero_equipped = hero_worn_skins.len()
             + ability_fx_equipped
             + hero_persona_equipped
             + hero_active_kin_count
             + hero_active_eth_count;
 
-        let mut options: Vec<&Skin> = slot_skins(&active_slot)
-            .into_iter()
-            .filter(|s| rarity.as_ref().map_or(true, |r| s.rarity == *r))
-            .collect();
-        let sort = self.filters.sort;
-        sort_skins(&mut options, sort);
         let current = equipped(&active_slot).map(|s| s.id.clone());
-        let rarities = self.rarities().to_vec();
-        let has_dota = self.has_dota();
-        let portrait = skins
-            .iter()
-            .find(|s| s.hero_names().len() == 1)
-            .or_else(|| all_skins.iter().find(|s| s.hero_names().len() == 1))
-            .and_then(|s| s.preview.clone());
 
         let mut back = false;
         let mut switch_persona: Option<bool> = None;
@@ -609,33 +782,43 @@ impl LauncherApp {
         let mut set_events: Vec<(String, Vec<String>)> = Vec::new();
         let mut ability_fx_events: Vec<(u32, Option<String>)> = Vec::new();
         let mut clear_all_ability_fx = false;
-        let favorites = &self.config.favorites;
-        let active_styles = self.active_profile().styles.clone();
-        let abilities = if hero==NO_HERO {Vec::new()} else {
+        let abilities = if hero == NO_HERO {
+            Vec::new()
+        } else {
             let persona_extra: Vec<Skin> = if persona {
-                catalog::persona_slot_skins(&self.catalog, &active_persona_items)
+                catalog::persona_slot_skins(cat, active_persona_items)
                     .into_iter()
                     .filter(|s| s.hero == hero)
                     .collect()
             } else {
                 Vec::new()
             };
-            let mut worn:Vec<_>=skins.iter().copied()
-                .filter(|s|selected.contains(&s.id) || persona && s.slot=="persona_selector").collect();
+            let mut worn: Vec<&Skin> = skin_indices
+                .iter()
+                .filter_map(|&i| cat.skins.get(i))
+                .filter(|s| selected.contains(s.id.as_str()) || (persona && s.slot == "persona_selector"))
+                .collect();
             worn.extend(persona_extra.iter());
-            let mut items=crate::visuals::hero_items(&worn);
-            for item in &mut items {item.item.style=active_styles.get(&item.item.name).copied().unwrap_or(0);}
-            let picks:Vec<_>=active_ability_fx.iter().filter_map(|(key,id)| {
-                let slot=key.strip_prefix(&ability_fx_prefix)?.parse::<u32>().ok()?;
-                let skin=all_skins.iter().find(|s|s.id==*id || s.name.eq_ignore_ascii_case(id))?;
-                let mut item=crate::visuals::ItemRef::of(skin);
-                item.style=active_styles.get(&item.name).copied().unwrap_or(0);
-                Some(crate::ability_fx::AbilityEffectPick{hero:hero.to_string(),slot,item})
-            }).collect();
-            crate::ability_fx::loadout_abilities(hero,persona,&items,&picks)
+            let mut items = crate::visuals::hero_items(&worn);
+            for item in &mut items {
+                item.item.style = active_styles.get(&item.item.name).copied().unwrap_or(0);
+            }
+            let picks: Vec<_> = active_ability_fx
+                .iter()
+                .filter_map(|(key, id)| {
+                    let slot = key.strip_prefix(&ability_fx_prefix)?.parse::<u32>().ok()?;
+                    let skin = cat.get(id).or_else(|| cat.get_by_name_ci(id))?;
+                    let mut item = crate::visuals::ItemRef::of(skin);
+                    item.style = active_styles.get(&item.name).copied().unwrap_or(0);
+                    Some(crate::ability_fx::AbilityEffectPick {
+                        hero: hero.to_string(),
+                        slot,
+                        item,
+                    })
+                })
+                .collect();
+            crate::ability_fx::loadout_abilities(hero, persona, &items, &picks)
         };
-        let cat = &self.catalog;
-
 
         let assets = &self.assets;
         let icons = &mut self.icons;
@@ -654,7 +837,7 @@ impl LauncherApp {
                 }
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(86.0, 48.0), Sense::hover());
                 let key = format!("hero:{hero}");
-                match icons.get(&key, None, portrait.as_deref().map(|p| assets.join(p))) {
+                match icons.get(&key, None, portrait.map(|p| assets.join(p))) {
                     Some(tex) => {
                         let [tw, th] = tex.size();
                         egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
@@ -679,7 +862,7 @@ impl LauncherApp {
                         egui::RichText::new(crate::trf!(
                             "Предметов в каталоге: {}",
                             "Catalog items: {}",
-                            skins.len()
+                            skin_indices.len()
                         ))
                         .size(12.0)
                         .color(theme::TEXT_FAINT),
@@ -706,7 +889,7 @@ impl LauncherApp {
                     if has_persona {
                         let looks = [
                             crate::tr!("Обычный облик", "Classic look").to_string(),
-                            match &persona_name {
+                            match persona_name {
                                 Some(n) => crate::trf!("Персона: {}", "Persona: {}", n),
                                 None => crate::tr!("Персона", "Persona").to_string(),
                             },
@@ -759,7 +942,7 @@ impl LauncherApp {
                                 } else if slot == ABILITY_FX {
                                     ability_slot_cards.iter().find_map(|(info, _)| {
                                         let id = active_ability_fx.get(&crate::ability_fx::key(hero, info.slot))?;
-                                        all_skins.iter().copied().find(|s| &s.id == id)
+                                        cat.get(id)
                                     })
                                 } else {
                                     equipped(slot)
@@ -772,7 +955,7 @@ impl LauncherApp {
                                 } else if slot == ABILITY_FX {
                                     ability_slot_cards.len()
                                 } else {
-                                    slot_skins(slot).len()
+                                    slot_indices.get(slot).map_or(0, Vec::len)
                                 };
                                 let can_clear = slot != SETS && slot != ABILITY_FX && item.is_some();
                                 let can_gems = hero != NO_HERO
@@ -798,7 +981,7 @@ impl LauncherApp {
                                         })
                                         .or_else(|| {
                                             item.and_then(|s| {
-                                                gem_badge_for(s, &active_gems, gem_items_list, gem_palette)
+                                                gem_badge_for(s, active_gems, gem_items_list, gem_palette)
                                                     .flatten()
                                                     .map(|(_, rgb)| SlotGemKind::Prismatic(rgb))
                                             })
@@ -851,7 +1034,7 @@ impl LauncherApp {
                                 } else if active_slot == ABILITY_FX {
                                     ability_slot_cards.iter().map(|(_, list)| list.len()).sum()
                                 } else {
-                                    options.len()
+                                    option_indices.len()
                                 }
                             ))
                             .size(12.5)
@@ -902,7 +1085,7 @@ impl LauncherApp {
                         if theme::chip(ui, crate::tr!("Все", "All"), rarity.is_none(), None).clicked() {
                             new_rarity = Some(None);
                         }
-                        for r in &rarities {
+                        for r in rarities {
                             let active = rarity.as_deref() == Some(r.as_str());
                             let label = catalog::rarity_label(r);
                             if theme::chip(ui, &label, active, Some(catalog::rarity_color(r))).clicked() {
@@ -922,10 +1105,22 @@ impl LauncherApp {
                             .color(theme::TEXT_DIM),
                         );
                         ui.add_space(10.0);
-                        let avail = ui.available_width() - 8.0;
-                        let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
-                        let card_w = (avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
-                        for (info, list) in &ability_slot_cards {
+                        let (cols, card_w) = card_grid_layout(ui.available_width());
+                        let row_h = CARD_H_COMPACT + CARD_GAP;
+                        let mut card_env = SkinCardEnv {
+                            icons,
+                            assets,
+                            favorites,
+                            active_styles,
+                            active_gems,
+                            active_kinetics,
+                            active_ethereals,
+                            gem_items_list,
+                            gem_palette,
+                            ethereal_list,
+                            gem_textures: gem_textures.as_ref(),
+                        };
+                        for (info, list) in ability_slot_cards {
                             if list.is_empty() {
                                 continue;
                             }
@@ -959,50 +1154,16 @@ impl LauncherApp {
                                 }
                             });
                             ui.add_space(6.0);
-                            for row in list.chunks(cols) {
+                            show_virtual_rows(ui, ("ab_fx_grid", info.slot), row_h, list.len().div_ceil(cols), |ui, row_idx| {
+                                let start = row_idx * cols;
+                                let end = (start + cols).min(list.len());
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = CARD_GAP;
-                                    for skin in row {
+                                    for &skin_idx in &list[start..end] {
+                                        let Some(skin) = cat.skins.get(skin_idx) else { continue };
                                         let is_selected = chosen_id.is_some_and(|id| id == &skin.id);
-                                        let probe = ui.available_rect_before_wrap();
-                                        let visible = ui.is_rect_visible(Rect::from_min_size(
-                                            probe.min,
-                                            egui::vec2(card_w, CARD_H_COMPACT),
-                                        ));
-                                        let tex = if visible {
-                                            icons.get(&skin.id, skin.icon.as_deref(), skin.preview.as_deref().map(|p| assets.join(p)))
-                                        } else {
-                                            None
-                                        };
                                         let can_3d = hero == NO_HERO && has_dota && cat.can_preview(skin);
-                                        let is_fav = favorites.contains(&skin.id);
-                                        let styles = crate::styles::of(&skin.name);
-                                        let style = active_styles.get(&skin.name).copied().unwrap_or(0);
-                                        let gem_badge = card_gem_badge_for(
-                                            skin,
-                                            &active_gems,
-                                            &active_kinetics,
-                                            &active_ethereals,
-                                            gem_items_list,
-                                            gem_palette,
-                                            ethereal_list,
-                                        );
-                                        let action = draw_card(
-                                            ui,
-                                            &CardDrawCtx {
-                                                skin,
-                                                is_selected,
-                                                is_fav,
-                                                tex: tex.as_ref(),
-                                                w: card_w,
-                                                can_3d,
-                                                styles: &styles,
-                                                style,
-                                                gem: &gem_badge,
-                                                gem_textures: gem_textures.as_ref(),
-                                                show_meta: false,
-                                            },
-                                        );
+                                        let action = draw_skin_card(ui, &mut card_env, skin, is_selected, card_w, can_3d, false);
                                         match action {
                                             CardAction::Toggle => {
                                                 let next = if is_selected { None } else { Some(skin.id.clone()) };
@@ -1014,107 +1175,87 @@ impl LauncherApp {
                                     }
                                 });
                                 ui.add_space(CARD_GAP);
-                            }
+                            });
                             ui.add_space(6.0);
                         }
                         return;
                     }
                     if active_slot == SETS {
-                        let avail = ui.available_width() - 8.0;
-                        let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
-                        let card_w = (avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
-                        for row in set_cards.chunks(cols) {
+                        let (cols, card_w) = card_grid_layout(ui.available_width());
+                        let row_h = CARD_H_COMPACT + CARD_GAP;
+                        show_virtual_rows(ui, "sets_grid", row_h, set_cards.len().div_ceil(cols), |ui, row_idx| {
+                            let start = row_idx * cols;
+                            let end = (start + cols).min(set_cards.len());
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = CARD_GAP;
-                                for (card, members) in row.iter().map(|x| (&x.0, &x.1)) {
-                                    let probe = ui.available_rect_before_wrap();
-                                    let visible = ui.is_rect_visible(Rect::from_min_size(probe.min, egui::vec2(card_w, CARD_H_COMPACT)));
-                                    let tex = if visible { icons.get(&card.id, card.icon.as_deref(), None) } else { None };
+                                for &(card, members) in &set_cards[start..end] {
+                                    let tex = icons.get(&card.id, card.icon.as_deref(), None);
                                     let no_gem = CardGemBadge::default();
-                                    let action = draw_card(
-                                        ui,
-                                        &CardDrawCtx {
-                                            skin: card,
-                                            is_selected: set_worn(members),
-                                            is_fav: false,
-                                            tex: tex.as_ref(),
-                                            w: card_w,
-                                            can_3d: false,
-                                            styles: &[],
-                                            style: 0,
-                                            gem: &no_gem,
-                                            gem_textures: gem_textures.as_ref(),
-                                            show_meta: false,
-                                        },
-                                    );
+                                    let action = ui
+                                        .push_id(&card.id, |ui| {
+                                            draw_card(
+                                                ui,
+                                                &CardDrawCtx {
+                                                    skin: card,
+                                                    is_selected: set_worn(members),
+                                                    is_fav: false,
+                                                    tex: tex.as_ref(),
+                                                    w: card_w,
+                                                    can_3d: false,
+                                                    styles: &[],
+                                                    style: 0,
+                                                    gem: &no_gem,
+                                                    gem_textures: gem_textures.as_ref(),
+                                                    show_meta: false,
+                                                },
+                                            )
+                                        })
+                                        .inner;
                                     if action == CardAction::Toggle {
                                         set_events.push((card.name.clone(), members.clone()));
                                     }
                                 }
                             });
                             ui.add_space(CARD_GAP);
-                        }
+                        });
                         return;
                     }
-                    if options.is_empty() {
+                    if option_indices.is_empty() {
                         nothing_found(ui, crate::tr!("Нет вариантов под текущие фильтры", "No variants for the current filters"));
                         return;
                     }
-                    let avail = ui.available_width() - 8.0;
-                    let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
-                    let card_w = (avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
-                    for row in options.chunks(cols) {
+                    let (cols, card_w) = card_grid_layout(ui.available_width());
+                    let row_h = CARD_H_COMPACT + CARD_GAP;
+                    let mut card_env = SkinCardEnv {
+                        icons,
+                        assets,
+                        favorites,
+                        active_styles,
+                        active_gems,
+                        active_kinetics,
+                        active_ethereals,
+                        gem_items_list,
+                        gem_palette,
+                        ethereal_list,
+                        gem_textures: gem_textures.as_ref(),
+                    };
+                    show_virtual_rows(ui, ("slot_grid", &active_slot), row_h, option_indices.len().div_ceil(cols), |ui, row_idx| {
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(option_indices.len());
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = CARD_GAP;
-                            for skin in row {
+                            for &skin_idx in &option_indices[start..end] {
+                                let Some(skin) = cat.skins.get(skin_idx) else { continue };
                                 let is_cross = persona && !is_persona_slot(&skin.slot);
                                 let is_selected = if is_cross {
                                     active_persona_items
                                         .get(&catalog::persona_item_key(hero, &active_slot))
                                         .is_some_and(|cur| cur == &skin.id)
                                 } else {
-                                    selected.contains(&skin.id)
-                                };
-                                // decode icons only for cards that are on screen
-                                let probe = ui.available_rect_before_wrap();
-                                let visible = ui.is_rect_visible(Rect::from_min_size(
-                                    probe.min,
-                                    egui::vec2(card_w, CARD_H_COMPACT),
-                                ));
-                                let tex = if visible {
-                                    icons.get(&skin.id, skin.icon.as_deref(), skin.preview.as_deref().map(|p| assets.join(p)))
-                                } else {
-                                    None
+                                    selected.contains(skin.id.as_str())
                                 };
                                 let can_3d = hero == NO_HERO && has_dota && cat.can_preview(skin);
-                                let is_fav = favorites.contains(&skin.id);
-                                let styles = crate::styles::of(&skin.name);
-                                let style = active_styles.get(&skin.name).copied().unwrap_or(0);
-                                let gem_badge = card_gem_badge_for(
-                                    skin,
-                                    &active_gems,
-                                    &active_kinetics,
-                                    &active_ethereals,
-                                    gem_items_list,
-                                    gem_palette,
-                                    ethereal_list,
-                                );
-                                let action = draw_card(
-                                    ui,
-                                    &CardDrawCtx {
-                                        skin,
-                                        is_selected,
-                                        is_fav,
-                                        tex: tex.as_ref(),
-                                        w: card_w,
-                                        can_3d,
-                                        styles: &styles,
-                                        style,
-                                        gem: &gem_badge,
-                                        gem_textures: gem_textures.as_ref(),
-                                        show_meta: false,
-                                    },
-                                );
+                                let action = draw_skin_card(ui, &mut card_env, skin, is_selected, card_w, can_3d, false);
                                 match action {
                                     CardAction::Toggle if is_cross => {
                                         persona_toggles.push((active_slot.clone(), skin.id.clone()));
@@ -1125,7 +1266,7 @@ impl LauncherApp {
                             }
                         });
                         ui.add_space(CARD_GAP);
-                    }
+                    });
             };
             let width=ui.available_width();
             if hero!=NO_HERO && width>=760.0 {
@@ -1606,5 +1747,43 @@ fn slot_tile(
         SlotAction::Gems
     } else {
         SlotAction::Select
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show_virtual_rows;
+    use eframe::egui;
+
+    #[test]
+    fn show_virtual_rows_keeps_stable_ids_across_scroll() {
+        let ctx = egui::Context::default();
+        let row_h = 50.0;
+        let sample_row4_id = |scroll_y: f32| -> egui::Id {
+            let mut found = None;
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 260.0)));
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .vertical_scroll_offset(scroll_y)
+                        .show(ui, |ui| {
+                            show_virtual_rows(ui, "test_grid", row_h, 20, |ui, row_idx| {
+                                let (_, resp) = ui.allocate_exact_size(egui::vec2(100.0, row_h), egui::Sense::click());
+                                if row_idx == 4 {
+                                    found = Some(resp.id);
+                                }
+                            });
+                        });
+                });
+            });
+            found.expect("row 4 should be rendered in viewport")
+        };
+
+        // Cover start=0 (y=0), start=1 (y=100), start=2 (y=150), start=3 (y=200).
+        let id_at_0 = sample_row4_id(0.0);
+        assert_eq!(sample_row4_id(100.0), id_at_0);
+        assert_eq!(sample_row4_id(150.0), id_at_0);
+        assert_eq!(sample_row4_id(200.0), id_at_0);
     }
 }

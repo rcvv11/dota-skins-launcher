@@ -351,10 +351,6 @@ impl Catalog {
         }
     }
 
-    pub fn has_general(&self) -> bool {
-        self.has_general_cache
-    }
-
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Skin> {
         if self.indexed {
             let idx = *self.by_id.get(id)?;
@@ -608,18 +604,6 @@ impl Catalog {
         }
         out.dedup();
         Some((out, worn))
-    }
-
-    pub fn outfit_with_persona(
-        &self,
-        hero: &str,
-        persona: bool,
-        selected: &std::collections::BTreeSet<String>,
-        persona_items: &std::collections::BTreeMap<String, String>,
-        forced: Option<&str>,
-    ) -> Option<Vec<String>> {
-        self.outfit_models_and_skins_with_persona(hero, persona, selected, persona_items, forced)
-            .map(|(models, _)| models)
     }
 
     pub fn slots(&self) -> &[String] {

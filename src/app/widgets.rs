@@ -100,7 +100,7 @@ pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
     let px = (size * ppp).round().max(1.0) as u32;
     let id = egui::Id::new(("brand_icon", px));
     let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let img = image::load_from_memory(include_bytes!("../../res/icon.png"))
+        let img = image::load_from_memory(theme::APP_ICON_PNG)
             .map(|i| i.resize_exact(px, px, image::imageops::FilterType::Lanczos3).into_rgba8())
             .unwrap_or_default();
         let size = [img.width() as usize, img.height() as usize];
@@ -118,81 +118,106 @@ pub(super) fn brand_mark(ui: &mut egui::Ui, size: f32) {
 /// its own width, so no kerning pair can open a gap.
 /// Bold face read directly for exact outline metrics (egui only exposes pixel-rounded,
 /// padded glyph boxes, which makes optical spacing uneven by up to a pixel).
-pub(super) fn bold_outlines() -> Option<&'static ab_glyph::FontArc> {
-    static FONT: std::sync::OnceLock<Option<ab_glyph::FontArc>> = std::sync::OnceLock::new();
+pub(super) fn bold_outlines() -> Option<&'static ab_glyph::FontRef<'static>> {
+    static FONT: std::sync::OnceLock<Option<ab_glyph::FontRef<'static>>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         let bytes = theme::semibold_font_bytes()?;
-        ab_glyph::FontArc::try_from_vec(bytes.to_vec()).ok()
+        ab_glyph::FontRef::try_from_slice(bytes).ok()
     })
     .as_ref()
 }
 
+#[derive(Clone)]
+struct CachedSpacedLabel {
+    /// `(char, x_offset)` computed from exact `ab_glyph` outlines; galleys are fetched
+    /// from `epaint`'s own `GalleyCache` per frame so font atlas rebuilds never leave stale UVs.
+    glyphs: std::sync::Arc<[(char, f32)]>,
+    size: egui::Vec2,
+}
+
 pub(super) fn spaced_label(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32, spacing: f32) {
     use ab_glyph::Font as _;
-    // Optical spacing: an even gap between the exact glyph outlines (from the font file)
-    // plus the pair's kerning; the font's advance is not used: with it Segoe UI Bold's «D» drifts apart.
-    struct G {
-        galley: std::sync::Arc<egui::Galley>,
-        id: Option<ab_glyph::GlyphId>,
-        ink: Option<(f32, f32)>, // left/right edge of the outline from the glyph's origin, pt
-        advance: f32,
-    }
-    let outlines = bold_outlines();
-    let glyphs: Vec<G> = text
-        .chars()
-        .map(|c| {
-            let galley = ui.fonts(|f| f.layout_no_wrap(c.to_string(), font.clone(), color));
-            let first = galley.rows.first().and_then(|r| r.glyphs.first()).cloned();
-            let advance = first.as_ref().map_or(galley.size().x, |g| g.advance_width);
-            let id = outlines.map(|f| f.glyph_id(c));
-            let exact = outlines.zip(id).and_then(|(f, id)| {
-                let units = f.h_advance_unscaled(id);
-                let b = f.outline(id)?.bounds;
-                (units > 0.0).then(|| {
-                    let k = advance / units;
-                    (b.min.x * k, b.max.x * k)
-                })
-            });
-            let ink = exact.or_else(|| {
-                first
-                    .filter(|g| g.uv_rect.size.x > 0.0)
-                    .map(|g| (g.pos.x + g.uv_rect.offset.x, g.pos.x + g.uv_rect.offset.x + g.uv_rect.size.x))
-            });
-            G { galley, id, ink, advance }
-        })
-        .collect();
-    // kerning of a pair in pt (negative for «TA», «AV»…)
-    let kern = |a: &G, b: &G| -> f32 {
-        match (outlines, a.id, b.id) {
-            (Some(f), Some(x), Some(y)) if a.ink.is_some() && b.ink.is_some() => {
-                let units = f.h_advance_unscaled(x);
-                if units > 0.0 { f.kern_unscaled(x, y) * a.advance / units } else { 0.0 }
-            }
-            _ => 0.0,
-        }
-    };
-    // egui lays out a lone space almost zero wide: set it ourselves
-    let space_w = font.size * 0.35;
     let ppp = ui.ctx().pixels_per_point();
-    // layout: x is the left edge of the next letter's outline
-    let mut placed = Vec::with_capacity(glyphs.len());
-    let mut x = 0.0f32;
-    for (i, g) in glyphs.iter().enumerate() {
-        if i > 0 {
-            x += spacing + kern(&glyphs[i - 1], g);
+    let cache_id = egui::Id::new(("spaced_label", text, &font, spacing.to_bits(), ppp.to_bits()));
+    let cached = ui
+        .ctx()
+        .data(|d| d.get_temp::<CachedSpacedLabel>(cache_id))
+        .unwrap_or_else(|| {
+            // Optical spacing: an even gap between the exact glyph outlines (from the font file)
+            // plus the pair's kerning; the font's advance is not used: with it Segoe UI Bold's «D» drifts apart.
+            struct G {
+                ch: char,
+                height: f32,
+                id: Option<ab_glyph::GlyphId>,
+                ink: Option<(f32, f32)>,
+                advance: f32,
+            }
+            let outlines = bold_outlines();
+            let glyphs: Vec<G> = text
+                .chars()
+                .map(|c| {
+                    let galley = ui.fonts(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::PLACEHOLDER));
+                    let first = galley.rows.first().and_then(|r| r.glyphs.first()).cloned();
+                    let advance = first.as_ref().map_or(galley.size().x, |g| g.advance_width);
+                    let id = outlines.map(|f| f.glyph_id(c));
+                    let exact = outlines.zip(id).and_then(|(f, id)| {
+                        let units = f.h_advance_unscaled(id);
+                        let b = f.outline(id)?.bounds;
+                        (units > 0.0).then(|| {
+                            let k = advance / units;
+                            (b.min.x * k, b.max.x * k)
+                        })
+                    });
+                    let ink = exact.or_else(|| {
+                        first
+                            .filter(|g| g.uv_rect.size.x > 0.0)
+                            .map(|g| (g.pos.x + g.uv_rect.offset.x, g.pos.x + g.uv_rect.offset.x + g.uv_rect.size.x))
+                    });
+                    G { ch: c, height: galley.size().y, id, ink, advance }
+                })
+                .collect();
+            let kern = |a: &G, b: &G| -> f32 {
+                match (outlines, a.id, b.id) {
+                    (Some(f), Some(x), Some(y)) if a.ink.is_some() && b.ink.is_some() => {
+                        let units = f.h_advance_unscaled(x);
+                        if units > 0.0 { f.kern_unscaled(x, y) * a.advance / units } else { 0.0 }
+                    }
+                    _ => 0.0,
+                }
+            };
+            let space_w = font.size * 0.35;
+            let mut placed = Vec::with_capacity(glyphs.len());
+            let mut x = 0.0f32;
+            for (i, g) in glyphs.iter().enumerate() {
+                if i > 0 {
+                    x += spacing + kern(&glyphs[i - 1], g);
+                }
+                let (left, w) = match g.ink {
+                    Some((l, r)) => (l, r - l),
+                    None => (0.0, g.advance.max(space_w)),
+                };
+                placed.push(x - left);
+                x += w;
+            }
+            let height = glyphs.iter().map(|g| g.height).fold(0.0, f32::max);
+            let pairs: Vec<(char, f32)> = glyphs.into_iter().map(|g| g.ch).zip(placed).collect();
+            let built = CachedSpacedLabel {
+                glyphs: std::sync::Arc::from(pairs),
+                size: egui::vec2(x.max(0.0), height),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, built.clone()));
+            built
+        });
+    let (rect, _) = ui.allocate_exact_size(cached.size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let mut buf = [0u8; 4];
+        let painter = ui.painter();
+        for &(ch, off) in cached.glyphs.iter() {
+            let s = ch.encode_utf8(&mut buf);
+            let galley = ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), color));
+            let px = ((rect.min.x + off) * ppp).round() / ppp;
+            painter.galley(egui::pos2(px, rect.min.y), galley, color);
         }
-        let (left, w) = match g.ink {
-            Some((l, r)) => (l, r - l),
-            None => (0.0, g.advance.max(space_w)),
-        };
-        placed.push(x - left);
-        x += w;
-    }
-    let height = glyphs.iter().map(|g| g.galley.size().y).fold(0.0, f32::max);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(x.max(0.0), height), Sense::hover());
-    for (g, off) in glyphs.into_iter().zip(placed) {
-        let px = ((rect.min.x + off) * ppp).round() / ppp;
-        ui.painter().galley(egui::pos2(px, rect.min.y), g.galley, color);
     }
 }
 
@@ -579,15 +604,6 @@ pub(super) fn rarity_rank(r: &str) -> usize {
     RARITY_ORDER.iter().position(|x| *x == r).unwrap_or(0)
 }
 
-pub(super) fn sort_skins(list: &mut [&Skin], mode: SortMode) {
-    match mode {
-        SortMode::Default => {}
-        SortMode::Rarity => list.sort_by_key(|s| std::cmp::Reverse(rarity_rank(&s.rarity))),
-        SortMode::Name => list.sort_by_cached_key(|s| s.name.to_lowercase()),
-        SortMode::Newest => list.sort_by_key(|s| std::cmp::Reverse(s.index.unwrap_or(0))),
-    }
-}
-
 pub(super) fn sort_indexed_skins(list: &mut [(usize, &Skin)], mode: SortMode) {
     match mode {
         SortMode::Default => {}
@@ -895,70 +911,40 @@ pub(super) fn color_swatch_dot(ui: &mut egui::Ui, rgb: [u8; 3], active: bool, to
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gem_socket_tile(
+fn gem_tile_shell(
     ui: &mut egui::Ui,
     label: &str,
     sub: &str,
-    icon_tex: Option<&egui::TextureHandle>,
-    accent_rgb: Option<[u8; 3]>,
     active: bool,
     w: f32,
     h: f32,
+    paint_left: impl FnOnce(&mut egui::Ui, Rect, bool) -> f32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    let p = ui.painter();
+    let hovered = resp.hovered();
     let fill = if active {
         theme::SURFACE_HI
-    } else if resp.hovered() {
+    } else if hovered {
         theme::SURFACE_HI.gamma_multiply(0.85)
     } else {
         theme::SURFACE
     };
     let stroke = if active {
         Stroke::new(1.5_f32, theme::EQUIPPED)
-    } else if resp.hovered() {
+    } else if hovered {
         Stroke::new(1.0_f32, theme::BORDER_HI)
     } else {
         Stroke::new(1.0_f32, theme::BORDER)
     };
-    p.rect(rect, Rounding::same(theme::R_MD), fill, stroke);
+    ui.painter().rect(rect, Rounding::same(theme::R_MD), fill, stroke);
 
-    let text_x = if let Some(tex) = icon_tex {
-        let icon_w = 48.0_f32;
-        let icon_h = 32.0_f32;
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 8.0, rect.center().y - icon_h * 0.5),
-            egui::vec2(icon_w, icon_h),
-        );
-        let round = Rounding::same(5.0);
-        egui::Image::new(egui::load::SizedTexture::new(tex.id(), icon_rect.size()))
-            .rounding(round)
-            .paint_at(ui, icon_rect);
-        if let Some([r, g, b]) = accent_rgb {
-            let border_col = Color32::from_rgba_unmultiplied(r, g, b, if active || resp.hovered() { 180 } else { 95 });
-            p.rect_stroke(icon_rect, round, Stroke::new(1.2_f32, border_col));
-            // Subtle color dot in bottom-right of the icon for colorable ethereals
-            let dot = Pos2::new(icon_rect.max.x - 5.5, icon_rect.max.y - 5.5);
-            p.circle_filled(dot, 4.0, Color32::from_black_alpha(190));
-            p.circle_filled(dot, 2.8, Color32::from_rgb(r, g, b));
-        } else {
-            p.rect_stroke(icon_rect, round, Stroke::new(1.0_f32, Color32::from_white_alpha(28)));
-        }
-        icon_rect.max.x + 10.0
-    } else {
-        let sc = Pos2::new(rect.min.x + 20.0, rect.center().y);
-        let col = accent_rgb
-            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-            .unwrap_or(theme::ACCENT_HI);
-        p.circle_filled(sc, 10.0, col.gamma_multiply(0.25));
-        p.circle_filled(sc, 6.5, col);
-        rect.min.x + 36.0
-    };
+    let text_x = paint_left(ui, rect, hovered);
 
+    let p = ui.painter();
     let max_tw = (rect.max.x - text_x - if active { 26.0 } else { 10.0 }).max(20.0);
     let lg = theme::galley(ui, label, bold_font(12.0), theme::TEXT, max_tw);
     let sg = theme::galley(ui, sub, FontId::proportional(10.5), theme::TEXT_FAINT, max_tw);
@@ -976,6 +962,51 @@ pub(super) fn gem_socket_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn gem_socket_tile(
+    ui: &mut egui::Ui,
+    label: &str,
+    sub: &str,
+    icon_tex: Option<&egui::TextureHandle>,
+    accent_rgb: Option<[u8; 3]>,
+    active: bool,
+    w: f32,
+    h: f32,
+) -> egui::Response {
+    gem_tile_shell(ui, label, sub, active, w, h, |ui, rect, hovered| {
+        if let Some(tex) = icon_tex {
+            let icon_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x + 8.0, rect.center().y - 16.0),
+                egui::vec2(48.0, 32.0),
+            );
+            let round = Rounding::same(5.0);
+            egui::Image::new(egui::load::SizedTexture::new(tex.id(), icon_rect.size()))
+                .rounding(round)
+                .paint_at(ui, icon_rect);
+            let p = ui.painter();
+            if let Some([r, g, b]) = accent_rgb {
+                let border_col = Color32::from_rgba_unmultiplied(r, g, b, if active || hovered { 180 } else { 95 });
+                p.rect_stroke(icon_rect, round, Stroke::new(1.2_f32, border_col));
+                let dot = Pos2::new(icon_rect.max.x - 5.5, icon_rect.max.y - 5.5);
+                p.circle_filled(dot, 4.0, Color32::from_black_alpha(190));
+                p.circle_filled(dot, 2.8, Color32::from_rgb(r, g, b));
+            } else {
+                p.rect_stroke(icon_rect, round, Stroke::new(1.0_f32, Color32::from_white_alpha(28)));
+            }
+            icon_rect.max.x + 10.0
+        } else {
+            let p = ui.painter();
+            let sc = Pos2::new(rect.min.x + 20.0, rect.center().y);
+            let col = accent_rgb
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                .unwrap_or(theme::ACCENT_HI);
+            p.circle_filled(sc, 10.0, col.gamma_multiply(0.25));
+            p.circle_filled(sc, 6.5, col);
+            rect.min.x + 36.0
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn gem_color_tile(
     ui: &mut egui::Ui,
     label: &str,
@@ -986,81 +1017,116 @@ pub(super) fn gem_color_tile(
     w: f32,
     h: f32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if !ui.is_rect_visible(rect) {
-        return resp;
-    }
-    let p = ui.painter();
-    let fill = if active {
-        theme::SURFACE_HI
-    } else if resp.hovered() {
-        theme::SURFACE_HI.gamma_multiply(0.85)
-    } else {
-        theme::SURFACE
-    };
-    let stroke = if active {
-        Stroke::new(1.5_f32, theme::EQUIPPED)
-    } else if resp.hovered() {
-        Stroke::new(1.0_f32, theme::BORDER_HI)
-    } else {
-        Stroke::new(1.0_f32, theme::BORDER)
-    };
-    p.rect(rect, Rounding::same(theme::R_MD), fill, stroke);
-
-    let text_x = if let Some((base_tex, mask_tex)) = gem_tex {
-        let icon_w = 48.0_f32;
-        let icon_h = 32.0_f32;
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 8.0, rect.center().y - icon_h * 0.5),
-            egui::vec2(icon_w, icon_h),
-        );
-        let round = Rounding::same(5.0);
-        egui::Image::new(egui::load::SizedTexture::new(base_tex.id(), icon_rect.size()))
-            .rounding(round)
-            .paint_at(ui, icon_rect);
-        let stone_tint = match rgb {
-            Some([r, g, b]) => Color32::from_rgb(r, g, b),
-            None => Color32::from_rgb(0xC2, 0xCC, 0xDA),
-        };
-        egui::Image::new(egui::load::SizedTexture::new(mask_tex.id(), icon_rect.size()))
-            .rounding(round)
-            .tint(stone_tint)
-            .paint_at(ui, icon_rect);
-        let border_col = match rgb {
-            Some([r, g, b]) if active || resp.hovered() => Color32::from_rgba_unmultiplied(r, g, b, 140),
-            _ => Color32::from_white_alpha(28),
-        };
-        p.rect_stroke(icon_rect, round, Stroke::new(1.0_f32, border_col));
-        icon_rect.max.x + 10.0
-    } else {
-        let sc = Pos2::new(rect.min.x + 20.0, rect.center().y);
-        if let Some([r, g, b]) = rgb {
-            let col = Color32::from_rgb(r, g, b);
-            p.circle_filled(sc, 11.5, col.gamma_multiply(0.28));
-            p.circle_filled(sc, 8.0, col);
-            p.circle_stroke(sc, 8.0, Stroke::new(1.0_f32, Color32::from_white_alpha(90)));
+    gem_tile_shell(ui, label, sub, active, w, h, |ui, rect, hovered| {
+        if let Some((base_tex, mask_tex)) = gem_tex {
+            let icon_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x + 8.0, rect.center().y - 16.0),
+                egui::vec2(48.0, 32.0),
+            );
+            let round = Rounding::same(5.0);
+            egui::Image::new(egui::load::SizedTexture::new(base_tex.id(), icon_rect.size()))
+                .rounding(round)
+                .paint_at(ui, icon_rect);
+            let stone_tint = match rgb {
+                Some([r, g, b]) => Color32::from_rgb(r, g, b),
+                None => Color32::from_rgb(0xC2, 0xCC, 0xDA),
+            };
+            egui::Image::new(egui::load::SizedTexture::new(mask_tex.id(), icon_rect.size()))
+                .rounding(round)
+                .tint(stone_tint)
+                .paint_at(ui, icon_rect);
+            let border_col = match rgb {
+                Some([r, g, b]) if active || hovered => Color32::from_rgba_unmultiplied(r, g, b, 140),
+                _ => Color32::from_white_alpha(28),
+            };
+            ui.painter().rect_stroke(icon_rect, round, Stroke::new(1.0_f32, border_col));
+            icon_rect.max.x + 10.0
         } else {
-            p.circle_stroke(sc, 8.0, Stroke::new(1.5_f32, theme::TEXT_DIM));
-            p.circle_filled(sc, 3.0, theme::TEXT_DIM);
+            let p = ui.painter();
+            let sc = Pos2::new(rect.min.x + 20.0, rect.center().y);
+            if let Some([r, g, b]) = rgb {
+                let col = Color32::from_rgb(r, g, b);
+                p.circle_filled(sc, 11.5, col.gamma_multiply(0.28));
+                p.circle_filled(sc, 8.0, col);
+                p.circle_stroke(sc, 8.0, Stroke::new(1.0_f32, Color32::from_white_alpha(90)));
+            } else {
+                p.circle_stroke(sc, 8.0, Stroke::new(1.5_f32, theme::TEXT_DIM));
+                p.circle_filled(sc, 3.0, theme::TEXT_DIM);
+            }
+            rect.min.x + 38.0
         }
-        rect.min.x + 38.0
-    };
+    })
+}
 
-    let max_tw = (rect.max.x - text_x - if active { 26.0 } else { 10.0 }).max(20.0);
-    let lg = theme::galley(ui, label, bold_font(12.0), theme::TEXT, max_tw);
-    let sg = theme::galley(ui, sub, FontId::proportional(10.5), theme::TEXT_FAINT, max_tw);
-    let total_h = lg.size().y + sg.size().y + 1.0;
-    let top_y = rect.center().y - total_h * 0.5;
-    p.galley(Pos2::new(text_x, top_y), lg, theme::TEXT);
-    p.galley(Pos2::new(text_x, top_y + total_h - sg.size().y), sg, theme::TEXT_FAINT);
+/// Computes `(columns, card_width)` for a responsive card grid within `avail_w`.
+pub(super) fn card_grid_layout(avail_w: f32) -> (usize, f32) {
+    let avail = avail_w - 8.0;
+    let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
+    let card_w = (avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32;
+    (cols, card_w)
+}
 
-    if active {
-        let ck = Pos2::new(rect.max.x - 14.0, rect.center().y);
-        p.circle_filled(ck, 8.0, theme::EQUIPPED);
-        theme::paint_icon(p, ck, Icon::Check, 8.5, Color32::from_rgb(0x04, 0x1c, 0x10));
-    }
-    resp
+/// Shared read-only context used by all skin card grids to build and draw a single card.
+pub(super) struct SkinCardEnv<'a> {
+    pub(super) icons: &'a mut crate::icons::IconLoader,
+    pub(super) assets: &'a Path,
+    pub(super) favorites: &'a std::collections::BTreeSet<String>,
+    pub(super) active_styles: &'a std::collections::BTreeMap<String, u32>,
+    pub(super) active_gems: &'a std::collections::BTreeMap<String, String>,
+    pub(super) active_kinetics: &'a std::collections::BTreeMap<String, Vec<u32>>,
+    pub(super) active_ethereals: &'a std::collections::BTreeMap<String, config::EtherealPick>,
+    pub(super) gem_items_list: Option<&'a [String]>,
+    pub(super) gem_palette: &'a [crate::gems::GemColor],
+    pub(super) ethereal_list: &'a [crate::gems::EtherealGem],
+    pub(super) gem_textures: Option<&'a GemTextures>,
+}
+
+/// Draws one catalog item card inside a stable `ui.push_id(&skin.id, ...)` scope.
+pub(super) fn draw_skin_card(
+    ui: &mut egui::Ui,
+    env: &mut SkinCardEnv<'_>,
+    skin: &Skin,
+    is_selected: bool,
+    w: f32,
+    can_3d: bool,
+    show_meta: bool,
+) -> CardAction {
+    let tex = env.icons.get(
+        &skin.id,
+        skin.icon.as_deref(),
+        skin.preview.as_deref().map(|p| env.assets.join(p)),
+    );
+    let is_fav = env.favorites.contains(&skin.id);
+    let styles = crate::styles::of(&skin.name);
+    let style = env.active_styles.get(&skin.name).copied().unwrap_or(0);
+    let gem_badge = card_gem_badge_for(
+        skin,
+        env.active_gems,
+        env.active_kinetics,
+        env.active_ethereals,
+        env.gem_items_list,
+        env.gem_palette,
+        env.ethereal_list,
+    );
+    ui.push_id(&skin.id, |ui| {
+        draw_card(
+            ui,
+            &CardDrawCtx {
+                skin,
+                is_selected,
+                is_fav,
+                tex: tex.as_ref(),
+                w,
+                can_3d,
+                styles: &styles,
+                style,
+                gem: &gem_badge,
+                gem_textures: env.gem_textures,
+                show_meta,
+            },
+        )
+    })
+    .inner
 }
 
 pub(super) struct CardDrawCtx<'a> {

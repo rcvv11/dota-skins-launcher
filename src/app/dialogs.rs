@@ -1,5 +1,48 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalChoice {
+    Open,
+    Cancel,
+    Confirm,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_modal(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: &str,
+    body: &str,
+    note: Option<(&str, Color32)>,
+    confirm_icon: Option<Icon>,
+    confirm_label: &str,
+    confirm_kind: Kind,
+) -> ModalChoice {
+    let mut choice = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ModalChoice::Cancel
+    } else {
+        ModalChoice::Open
+    };
+    theme::modal(ctx, id, width, |ui| {
+        dialog_title(ui, title);
+        dialog_text(ui, body, theme::TEXT_DIM);
+        if let Some((text, color)) = note {
+            dialog_text(ui, text, color);
+        }
+        ui.add_space(14.0);
+        dialog_buttons(ui, |ui| {
+            if theme::button(ui, confirm_icon, confirm_label, egui::Vec2::ZERO, confirm_kind).clicked() {
+                choice = ModalChoice::Confirm;
+            }
+            if theme::button(ui, None, crate::tr!("Отмена", "Cancel"), egui::Vec2::ZERO, Kind::Secondary).clicked() {
+                choice = ModalChoice::Cancel;
+            }
+        });
+    });
+    choice
+}
+
 impl LauncherApp {
     pub(super) fn files_dialog(&mut self, ctx: &egui::Context) {
         if !matches!(self.modals.active, Some(ActiveModal::Files { .. })) {
@@ -27,17 +70,20 @@ impl LauncherApp {
         // Items of the same hero and slot that the user could be wearing:
         // picking one of them beats typing a model path by hand.
         let donors: Vec<(String, String)> = if needs_target {
-            self.catalog
-                .skins
-                .iter()
-                .filter(|s| {
-                    s.id != id
+            let mut seen = std::collections::HashSet::new();
+            let mut list = Vec::new();
+            for h in skin.hero_names() {
+                for s in self.catalog.skins_for_hero(h) {
+                    if s.id != id
                         && s.slot == skin.slot
                         && s.model.as_deref().is_some_and(|m| !m.trim().is_empty())
-                        && s.hero_names().iter().any(|h| skin.hero_names().contains(h))
-                })
-                .map(|s| (s.name.clone(), s.model.clone().unwrap_or_default()))
-                .collect()
+                        && seen.insert(s.id.as_str())
+                    {
+                        list.push((s.name.clone(), s.model.clone().unwrap_or_default()));
+                    }
+                }
+            }
+            list
         } else {
             Vec::new()
         };
@@ -372,32 +418,27 @@ impl LauncherApp {
         if !matches!(self.modals.active, Some(ActiveModal::ConfirmRestart)) {
             return;
         }
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut go = false;
-        theme::modal(ctx, "confirm_restart", 400.0, |ui| {
-            dialog_title(ui, crate::tr!("Перезапустить Dota 2?", "Restart Dota 2?"));
-            dialog_text(
-                ui,
-                crate::tr!("Не удалось узнать, идёт ли матч: Dota запущена без параметра \
-                 -gamestateintegration (лаунчер добавляет его сам, когда запускает игру).", "Could not tell whether a match is on: Dota was started without -gamestateintegration (the launcher adds it itself when it starts the game)."),
-                theme::TEXT_DIM,
-            );
-            dialog_text(ui, crate::tr!("Перезапускайте только из главного меню.", "Restart only from the main menu."), theme::ACCENT_HI);
-            ui.add_space(14.0);
-            dialog_buttons(ui, |ui| {
-                if theme::button(ui, None, crate::tr!("Я в меню, перезапустить", "I am in the menu, restart"), egui::Vec2::ZERO, Kind::Primary).clicked() {
-                    go = true;
-                }
-                if theme::button(ui, None, crate::tr!("Отмена", "Cancel"), egui::Vec2::ZERO, Kind::Secondary).clicked() {
-                    close = true;
-                }
-            });
-        });
-        if go {
-            self.modals.active = None;
-            self.start_job(ctx, true);
-        } else if close {
-            self.modals.active = None;
+        match confirm_modal(
+            ctx,
+            "confirm_restart",
+            400.0,
+            crate::tr!("Перезапустить Dota 2?", "Restart Dota 2?"),
+            crate::tr!(
+                "Не удалось узнать, идёт ли матч: Dota запущена без параметра \
+                 -gamestateintegration (лаунчер добавляет его сам, когда запускает игру).",
+                "Could not tell whether a match is on: Dota was started without -gamestateintegration (the launcher adds it itself when it starts the game)."
+            ),
+            Some((crate::tr!("Перезапускайте только из главного меню.", "Restart only from the main menu."), theme::ACCENT_HI)),
+            None,
+            crate::tr!("Я в меню, перезапустить", "I am in the menu, restart"),
+            Kind::Primary,
+        ) {
+            ModalChoice::Confirm => {
+                self.modals.active = None;
+                self.start_job(ctx, true);
+            }
+            ModalChoice::Cancel => self.modals.active = None,
+            ModalChoice::Open => {}
         }
     }
 
@@ -405,38 +446,30 @@ impl LauncherApp {
         if !matches!(self.modals.active, Some(ActiveModal::ConfirmRevert)) {
             return;
         }
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut go = false;
-        theme::modal(ctx, "confirm_revert", 420.0, |ui| {
-            dialog_title(ui, crate::tr!("Откатить все изменения?", "Revert everything?"));
-            dialog_text(
-                ui,
-                crate::tr!(
-                    "Лаунчер уберёт всё, что менял в игре: подмены моделей и эффектов (в памяти и файлами), \
-                     таблицу предметов для пустых слотов и её строки в gameinfo и dota.signatures, \
-                     свои строки в autoexec.cfg и конфиг GSI.",
-                    "The launcher takes back everything it changed in the game: model and effect swaps (in memory \
-                     and as files), the item table for empty slots with its gameinfo and dota.signatures lines, \
-                     its autoexec.cfg lines and the GSI config."
-                ),
-                theme::TEXT_DIM,
-            );
-            dialog_text(ui, crate::tr!("Пресеты и настройки лаунчера останутся.", "Presets and launcher settings stay."), theme::TEXT_FAINT);
-            ui.add_space(14.0);
-            dialog_buttons(ui, |ui| {
-                if theme::button(ui, Some(Icon::Revert), crate::tr!("Откатить", "Revert"), egui::Vec2::ZERO, Kind::Danger).clicked() {
-                    go = true;
-                }
-                if theme::button(ui, None, crate::tr!("Отмена", "Cancel"), egui::Vec2::ZERO, Kind::Secondary).clicked() {
-                    close = true;
-                }
-            });
-        });
-        if go {
-            self.modals.active = None;
-            self.revert_all();
-        } else if close {
-            self.modals.active = None;
+        match confirm_modal(
+            ctx,
+            "confirm_revert",
+            420.0,
+            crate::tr!("Откатить все изменения?", "Revert everything?"),
+            crate::tr!(
+                "Лаунчер уберёт всё, что менял в игре: подмены моделей и эффектов (в памяти и файлами), \
+                 таблицу предметов для пустых слотов и её строки в gameinfo и dota.signatures, \
+                 свои строки в autoexec.cfg и конфиг GSI.",
+                "The launcher takes back everything it changed in the game: model and effect swaps (in memory \
+                 and as files), the item table for empty slots with its gameinfo and dota.signatures lines, \
+                 its autoexec.cfg lines and the GSI config."
+            ),
+            Some((crate::tr!("Пресеты и настройки лаунчера останутся.", "Presets and launcher settings stay."), theme::TEXT_FAINT)),
+            Some(Icon::Revert),
+            crate::tr!("Откатить", "Revert"),
+            Kind::Danger,
+        ) {
+            ModalChoice::Confirm => {
+                self.modals.active = None;
+                self.revert_all();
+            }
+            ModalChoice::Cancel => self.modals.active = None,
+            ModalChoice::Open => {}
         }
     }
 
@@ -496,54 +529,50 @@ impl LauncherApp {
                 if let Some(idx) = self.profile_index_by_id(id) {
                     let name = self.profiles[idx].name.clone();
                     let count = self.profiles[idx].skins.len();
-                    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-                    let mut go = false;
-                    theme::modal(ctx, "confirm_clear_preset", 400.0, |ui| {
-                        dialog_title(ui, crate::tr!("Очистить пресет?", "Clear preset?"));
-                        dialog_text(
-                            ui,
-                            &crate::trf!(
-                                "Из пресета «{name}» будут сняты все выбранные предметы ({count}), стили, гемы и эффекты способностей.",
-                                "All selected items ({count}), styles, gems and ability effects will be removed from preset “{name}”."
-                            ),
-                            theme::TEXT_DIM,
-                        );
-                        ui.add_space(14.0);
-                        dialog_buttons(ui, |ui| {
-                            if theme::button(ui, Some(Icon::Delete), crate::tr!("Очистить", "Clear"), egui::Vec2::ZERO, Kind::Danger).clicked() {
-                                go = true;
+                    let body = crate::trf!(
+                        "Из пресета «{name}» будут сняты все выбранные предметы ({count}), стили, гемы и эффекты способностей.",
+                        "All selected items ({count}), styles, gems and ability effects will be removed from preset “{name}”."
+                    );
+                    match confirm_modal(
+                        ctx,
+                        "confirm_clear_preset",
+                        400.0,
+                        crate::tr!("Очистить пресет?", "Clear preset?"),
+                        &body,
+                        None,
+                        Some(Icon::Delete),
+                        crate::tr!("Очистить", "Clear"),
+                        Kind::Danger,
+                    ) {
+                        ModalChoice::Confirm => {
+                            if let Some(Some(was_active)) = self.mutate_profiles_atomic(false, |profiles, active, _| {
+                                let Some(pos) = profiles.iter().position(|p| p.id == id) else {
+                                    return (None, false);
+                                };
+                                let p = &mut profiles[pos];
+                                p.skins.clear();
+                                p.styles.clear();
+                                p.gems.clear();
+                                p.kinetic_gems.clear();
+                                p.ethereal_gems.clear();
+                                p.ability_effects.clear();
+                                p.persona_items.clear();
+                                (Some(pos == *active), true)
+                            }) {
+                                if was_active {
+                                    self.filters.only_selected = false;
+                                    self.heroes_only_equipped = false;
+                                }
+                                self.set_status(
+                                    StatusKind::Ok,
+                                    crate::trf!("Пресет «{name}» очищен", "Preset “{name}” cleared"),
+                                );
                             }
-                            if theme::button(ui, None, crate::tr!("Отмена", "Cancel"), egui::Vec2::ZERO, Kind::Secondary).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    if go {
-                        if let Some(Some(was_active)) = self.mutate_profiles_atomic(false, |profiles, active, _| {
-                            let Some(pos) = profiles.iter().position(|p| p.id == id) else {
-                                return (None, false);
-                            };
-                            let p = &mut profiles[pos];
-                            p.skins.clear();
-                            p.styles.clear();
-                            p.gems.clear();
-                            p.kinetic_gems.clear();
-                            p.ethereal_gems.clear();
-                            p.ability_effects.clear();
-                            p.persona_items.clear();
-                            (Some(pos == *active), true)
-                        }) {
-                            if was_active {
-                                self.filters.only_selected = false;
-                                self.heroes_only_equipped = false;
-                            }
-                            self.set_status(
-                                StatusKind::Ok,
-                                crate::trf!("Пресет «{name}» очищен", "Preset “{name}” cleared"),
-                            );
                         }
-                    } else if !close {
-                        self.modals.active = Some(ActiveModal::ConfirmClearPreset(id));
+                        ModalChoice::Open => {
+                            self.modals.active = Some(ActiveModal::ConfirmClearPreset(id));
+                        }
+                        ModalChoice::Cancel => {}
                     }
                 }
             }
@@ -551,51 +580,47 @@ impl LauncherApp {
                 if let Some(idx) = self.profile_index_by_id(id).filter(|_| self.profiles.len() > 1) {
                     let name = self.profiles[idx].name.clone();
                     let count = self.profiles[idx].skins.len();
-                    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-                    let mut go = false;
-                    theme::modal(ctx, "confirm_delete_preset", 400.0, |ui| {
-                        dialog_title(ui, crate::tr!("Удалить пресет?", "Delete preset?"));
-                        dialog_text(
-                            ui,
-                            &crate::trf!(
-                                "Пресет «{name}» (предметов: {count}) будет удалён без возможности восстановления.",
-                                "Preset “{name}” ({count} items) will be permanently deleted."
-                            ),
-                            theme::TEXT_DIM,
-                        );
-                        ui.add_space(14.0);
-                        dialog_buttons(ui, |ui| {
-                            if theme::button(ui, Some(Icon::Delete), crate::tr!("Удалить", "Delete"), egui::Vec2::ZERO, Kind::Danger).clicked() {
-                                go = true;
+                    let body = crate::trf!(
+                        "Пресет «{name}» (предметов: {count}) будет удалён без возможности восстановления.",
+                        "Preset “{name}” ({count} items) will be permanently deleted."
+                    );
+                    match confirm_modal(
+                        ctx,
+                        "confirm_delete_preset",
+                        400.0,
+                        crate::tr!("Удалить пресет?", "Delete preset?"),
+                        &body,
+                        None,
+                        Some(Icon::Delete),
+                        crate::tr!("Удалить", "Delete"),
+                        Kind::Danger,
+                    ) {
+                        ModalChoice::Confirm => {
+                            if self
+                                .mutate_profiles_atomic(true, |profiles, active, _| {
+                                    let Some(pos) = profiles.iter().position(|p| p.id == id).filter(|_| profiles.len() > 1) else {
+                                        return (false, false);
+                                    };
+                                    profiles.remove(pos);
+                                    *active = if *active > pos {
+                                        *active - 1
+                                    } else {
+                                        (*active).min(profiles.len().saturating_sub(1))
+                                    };
+                                    (true, true)
+                                })
+                                == Some(true)
+                            {
+                                self.set_status(
+                                    StatusKind::Ok,
+                                    crate::trf!("Пресет «{name}» удалён", "Preset “{name}” deleted"),
+                                );
                             }
-                            if theme::button(ui, None, crate::tr!("Отмена", "Cancel"), egui::Vec2::ZERO, Kind::Secondary).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    if go {
-                        if self
-                            .mutate_profiles_atomic(true, |profiles, active, _| {
-                                let Some(pos) = profiles.iter().position(|p| p.id == id).filter(|_| profiles.len() > 1) else {
-                                    return (false, false);
-                                };
-                                profiles.remove(pos);
-                                *active = if *active > pos {
-                                    *active - 1
-                                } else {
-                                    (*active).min(profiles.len().saturating_sub(1))
-                                };
-                                (true, true)
-                            })
-                            == Some(true)
-                        {
-                            self.set_status(
-                                StatusKind::Ok,
-                                crate::trf!("Пресет «{name}» удалён", "Preset “{name}” deleted"),
-                            );
                         }
-                    } else if !close {
-                        self.modals.active = Some(ActiveModal::ConfirmDeletePreset(id));
+                        ModalChoice::Open => {
+                            self.modals.active = Some(ActiveModal::ConfirmDeletePreset(id));
+                        }
+                        ModalChoice::Cancel => {}
                     }
                 }
             }

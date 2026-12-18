@@ -44,6 +44,9 @@ pub const R_LG: f32 = 12.0;
 /// Height of buttons, inputs and dropdowns in a row.
 pub const CONTROL_H: f32 = 34.0;
 
+/// Embedded launcher PNG icon shared by the window title bar and sidebar brand mark.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../res/icon.png");
+
 // ---------------------------------------------------------------- fonts
 
 /// Segoe UI Semibold, else Bold: the face of headings and labels.
@@ -56,18 +59,18 @@ fn windows_fonts_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"))
 }
 
-/// Loads and caches the semibold UI font bytes once so theme setup and glyph outline metrics share one read.
-pub fn semibold_font_bytes() -> Option<std::sync::Arc<[u8]>> {
-    static BYTES: std::sync::OnceLock<Option<std::sync::Arc<[u8]>>> = std::sync::OnceLock::new();
+/// Loads and caches the semibold UI font bytes once as a static slice so egui and ab_glyph share one RAM copy.
+pub fn semibold_font_bytes() -> Option<&'static [u8]> {
+    static BYTES: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
     BYTES
         .get_or_init(|| {
             let dir = windows_fonts_dir();
             SEMIBOLD_FILES
                 .iter()
                 .find_map(|name| std::fs::read(dir.join(name)).ok())
-                .map(std::sync::Arc::from)
+                .map(Vec::into_boxed_slice)
         })
-        .clone()
+        .as_deref()
 }
 
 /// Icon fonts: Segoe Fluent Icons (Windows 11), Segoe MDL2 Assets (Windows 10).
@@ -129,7 +132,7 @@ fn install_fonts(ctx: &egui::Context) {
     if let Some(bytes) = semibold_font_bytes() {
         fonts
             .font_data
-            .insert("segoe-bold".into(), egui::FontData::from_owned(bytes.to_vec()));
+            .insert("segoe-bold".into(), egui::FontData::from_static(bytes));
         bold_list.insert(0, "segoe-bold".into());
     } else if regular.first().map(String::as_str) == Some("segoe") {
         bold_list.insert(0, "segoe".into());
@@ -463,7 +466,7 @@ pub enum Kind {
 /// `size.y` 0: [`CONTROL_H`].
 pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, size: Vec2, kind: Kind) -> Response {
     let font = bold_font(13.0);
-    let measured = galley(ui, label, font.clone(), TEXT, f32::INFINITY);
+    let measured = galley(ui, label, font.clone(), Color32::PLACEHOLDER, f32::INFINITY);
     let icon_w = match (icon, label.is_empty()) {
         (None, _) => 0.0,
         (Some(_), true) => 16.0,
@@ -517,7 +520,12 @@ pub fn button(ui: &mut Ui, icon: Option<Icon>, label: &str, size: Vec2, kind: Ki
             Stroke::new(1.0_f32, stroke)
         };
         p.rect(rect, Rounding::same(R_MD), fill, border);
-        let g = galley(ui, label, font, text, (rect.width() - icon_w - 16.0).max(0.0));
+        let max_w = (rect.width() - icon_w - 16.0).max(0.0);
+        let g = if measured.size().x <= max_w {
+            measured
+        } else {
+            galley(ui, label, font, Color32::PLACEHOLDER, max_w)
+        };
         let total = icon_w + g.size().x;
         let x0 = rect.center().x - total / 2.0;
         if let Some(icon) = icon {
@@ -605,8 +613,7 @@ pub fn icon_button_ex(ui: &mut Ui, icon: Icon, side: f32, color: Color32, toolti
 
 /// Filter pill. A `dot` colour (a rarity) goes before the label.
 pub fn chip(ui: &mut Ui, label: &str, active: bool, dot: Option<Color32>) -> Response {
-    let font = if active { bold_font(12.5) } else { FontId::proportional(12.5) };
-    let measured = galley(ui, label, bold_font(12.5), TEXT, f32::INFINITY);
+    let measured = galley(ui, label, bold_font(12.5), Color32::PLACEHOLDER, f32::INFINITY);
     let lead = if dot.is_some() { 13.0 } else { 0.0 };
     let size = egui::vec2(measured.size().x + lead + 24.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -631,7 +638,11 @@ pub fn chip(ui: &mut Ui, label: &str, active: bool, dot: Option<Color32>) -> Res
             p.circle_filled(dc, 3.5, c);
             x += lead;
         }
-        let g = galley(ui, label, font, text, f32::INFINITY);
+        let g = if active {
+            measured
+        } else {
+            galley(ui, label, FontId::proportional(12.5), Color32::PLACEHOLDER, f32::INFINITY)
+        };
         p.galley(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, text);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -641,8 +652,10 @@ pub fn chip(ui: &mut Ui, label: &str, active: bool, dot: Option<Color32>) -> Res
 pub fn toggle_chip(ui: &mut Ui, icon: Icon, label: &str, count: usize, active: bool, color: Color32) -> Response {
     let font = FontId::proportional(12.5);
     let count = count.to_string();
-    let lw = galley(ui, label, font.clone(), TEXT, f32::INFINITY).size().x;
-    let cw = galley(ui, &count, bold_font(11.5), TEXT, f32::INFINITY).size().x;
+    let label_g = galley(ui, label, font, Color32::PLACEHOLDER, f32::INFINITY);
+    let count_g = galley(ui, &count, bold_font(11.5), Color32::PLACEHOLDER, f32::INFINITY);
+    let lw = label_g.size().x;
+    let cw = count_g.size().x;
     let size = egui::vec2(12.0 + 14.0 + 7.0 + lw + 8.0 + cw + 12.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -655,12 +668,10 @@ pub fn toggle_chip(ui: &mut Ui, icon: Icon, label: &str, count: usize, active: b
         p.rect(rect, Rounding::same(rect.height() / 2.0), fill, Stroke::new(1.0_f32, stroke));
         let icon_c = lerp_color(lerp_color(TEXT_FAINT, TEXT_DIM, hover), color, act);
         paint_icon(p, Pos2::new(rect.min.x + 19.0, rect.center().y), icon, 12.5, icon_c);
-        let g = galley(ui, label, font, text, f32::INFINITY);
         let x = rect.min.x + 33.0;
-        p.galley(Pos2::new(x, rect.center().y - g.size().y / 2.0), g, text);
+        p.galley(Pos2::new(x, rect.center().y - label_g.size().y / 2.0), label_g, text);
         let cc = lerp_color(TEXT_FAINT, TEXT_DIM, act.max(hover));
-        let g = galley(ui, &count, bold_font(11.5), cc, f32::INFINITY);
-        p.galley(Pos2::new(x + lw + 8.0, rect.center().y - g.size().y / 2.0), g, cc);
+        p.galley(Pos2::new(x + lw + 8.0, rect.center().y - count_g.size().y / 2.0), count_g, cc);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -675,10 +686,11 @@ pub fn segmented(ui: &mut Ui, id_salt: &str, options: &[String], selected: usize
     let font = FontId::proportional(13.0);
     let pad = 3.0;
     let h = CONTROL_H;
-    let widths: Vec<f32> = options
+    let galleys: Vec<std::sync::Arc<egui::Galley>> = options
         .iter()
-        .map(|o| galley(ui, o, font.clone(), TEXT, 360.0).size().x + 30.0)
+        .map(|o| galley(ui, o, font.clone(), Color32::PLACEHOLDER, 360.0))
         .collect();
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 30.0).collect();
     let total = widths.iter().sum::<f32>() + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), Sense::hover());
     let id = ui.id().with(id_salt);
@@ -697,12 +709,11 @@ pub fn segmented(ui: &mut Ui, id_salt: &str, options: &[String], selected: usize
     let hi = Rect::from_min_size(Pos2::new(ax, target.min.y), egui::vec2(aw, target.height()));
     p.rect(hi, Rounding::same(R_MD - 1.0), SURFACE_HI, Stroke::new(1.0_f32, BORDER_HI));
     let mut clicked = None;
-    for (i, seg) in segs.iter().enumerate() {
+    for (i, (seg, g)) in segs.iter().zip(galleys).enumerate() {
         let resp = ui
             .interact(*seg, id.with(i), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let color = if i == selected || resp.hovered() { TEXT } else { TEXT_DIM };
-        let g = galley(ui, &options[i], font.clone(), color, seg.width() - 16.0);
         ui.painter().galley(seg.center() - g.size() / 2.0, g, color);
         if resp.clicked() && i != selected {
             clicked = Some(i);
@@ -844,7 +855,7 @@ pub const TOGGLE_HEIGHT: f32 = 24.0;
 /// On/off switch with a label to its right. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let font = FontId::proportional(13.5);
-    let measured = galley(ui, label, font.clone(), TEXT, f32::INFINITY);
+    let measured = galley(ui, label, font, Color32::PLACEHOLDER, f32::INFINITY);
     let size = egui::vec2(36.0 + 12.0 + measured.size().x, TOGGLE_HEIGHT);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
@@ -861,8 +872,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         let x = egui::lerp(track.min.x + 10.0..=track.max.x - 10.0, t);
         p.circle_filled(Pos2::new(x, track.center().y), 7.0, Color32::WHITE);
         let text = lerp_color(TEXT_DIM, TEXT, t.max(hover));
-        let g = galley(ui, label, font, text, f32::INFINITY);
-        p.galley(Pos2::new(track.max.x + 12.0, rect.center().y - g.size().y / 2.0), g, text);
+        p.galley(Pos2::new(track.max.x + 12.0, rect.center().y - measured.size().y / 2.0), measured, text);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

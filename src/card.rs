@@ -38,7 +38,7 @@ fn run(ctx: egui::Context, store: Arc<SharedStore>) {
     if let Some(snap) = store.snapshot_if_changed(u64::MAX) {
         let (catalog, _) = store.catalog_and_assets();
         if let Some(profile) = snap.profiles.get(snap.active) {
-            let selected: Vec<&Skin> = catalog.skins.iter().filter(|s| profile.skins.contains(&s.id)).collect();
+            let selected: Vec<&Skin> = profile.skins.iter().filter_map(|id| catalog.get(id)).collect();
             if !selected.is_empty() {
                 crate::glow::warm_up(initial_cfg.dota_path, crate::visuals::hero_items(&selected));
             }
@@ -174,10 +174,20 @@ fn run(ctx: egui::Context, store: Arc<SharedStore>) {
         }
 
         if let Some(w) = &watcher {
-            if w.wait(2000) {
-                woke = true;
-                // Brief settle so temp-file write + rename finishes before reading.
-                std::thread::sleep(Duration::from_millis(5));
+            match w.wait(2000) {
+                Some(true) => {
+                    woke = true;
+                    // Brief settle so temp-file write + rename finishes before reading.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Some(false) => {}
+                None => {
+                    // Watch handle became invalid (e.g. directory removed); avoid busy-spin and recreate.
+                    // Still trigger one pass in case a write landed right before `FindNextChangeNotification` failed.
+                    woke = true;
+                    watcher = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
         } else {
             std::thread::sleep(Duration::from_millis(100));
@@ -240,7 +250,7 @@ fn resolve_page_item(
     let names_on_page: Vec<String> = press.labels.iter().skip(skip).cloned().collect();
     names_on_page
         .iter()
-        .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
+        .find_map(|n| catalog.get_by_name_ci(n))
         .or_else(|| {
             let at = crate::picks::Press { tick: press.tick, def: press.def, labels: names_on_page.clone() };
             crate::picks::items_at(catalog, &at, names).into_iter().next()
@@ -264,7 +274,7 @@ fn resolve_page_items(
     if ids.is_empty() {
         if let Some(s) = names_on_page
             .iter()
-            .find_map(|n| catalog.skins.iter().find(|s| s.name.eq_ignore_ascii_case(n.trim())))
+            .find_map(|n| catalog.get_by_name_ci(n))
         {
             ids.push(s.id.clone());
         }
@@ -436,15 +446,13 @@ fn set_kinetic(ctx: &egui::Context, store: &SharedStore, item_id: Option<&str>, 
                 gamedata
                     .as_deref()
                     .and_then(|gd| {
-                        catalog.skins.iter().find_map(|s| {
-                            s.hero_names().into_iter().find(|h| {
-                                gd.npcs
-                                    .get(&crate::schema::norm(h))
-                                    .is_some_and(|n| n.eq_ignore_ascii_case(npc))
-                            })
+                        catalog.heroes().iter().find(|h| {
+                            gd.npcs
+                                .get(&crate::schema::norm(h))
+                                .is_some_and(|n| n.eq_ignore_ascii_case(npc))
                         })
                     })
-                    .map(str::to_string)
+                    .cloned()
             });
         profile_ops::apply_kinetic_op(profile, catalog, item_id, hero_display.as_deref(), op);
         Ok(Some(()))
@@ -553,7 +561,7 @@ fn wear(ctx: &egui::Context, store: &SharedStore, picks: &[(Vec<String>, Option<
             .collect();
         // in the order pressed: a later pick of the same slot wins
         for (ids, style, persona) in picks {
-            let items: Vec<&Skin> = catalog.skins.iter().filter(|s| ids.contains(&s.id)).collect();
+            let items: Vec<&Skin> = ids.iter().filter_map(|id| catalog.get(id)).collect();
             if items.is_empty() {
                 continue;
             }

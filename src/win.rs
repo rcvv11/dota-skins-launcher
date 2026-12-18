@@ -48,21 +48,6 @@ extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
     fn GetTickCount64() -> u64;
     fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
-}
-
-#[link(name = "bcrypt")]
-extern "system" {
-    fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
-    fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
     fn GetCurrentProcess() -> isize;
     fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
     fn OpenMutexW(desired_access: u32, inherit: i32, name: *const u16) -> isize;
@@ -74,6 +59,28 @@ extern "system" {
     fn GlobalLock(hmem: isize) -> *const c_void;
     fn GlobalUnlock(hmem: isize) -> i32;
     fn GlobalSize(hmem: isize) -> usize;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    fn RegSetKeyValueW(hkey: isize, subkey: *const u16, value: *const u16, kind: u32, data: *const c_void, size: u32) -> i32;
+    fn RegDeleteKeyValueW(hkey: isize, subkey: *const u16, value: *const u16) -> i32;
+    fn RegGetValueW(
+        hkey: isize,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -158,18 +165,45 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Opens a folder in Windows Explorer.
+/// Opens a folder in Windows Explorer (refuses to launch non-directory targets).
 pub fn open_folder(dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(dir);
-    let (op, target) = (wide("open"), wide(&dir.to_string_lossy()));
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let op = wide("explore");
+    let target: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
     }
 }
 
+/// Reads up to `max_units` UTF-16 code units from `ptr`, stopping at the first `NUL`
+/// without forming a slice over potentially uninitialized bytes past `NUL`.
+///
+/// # Safety
+/// Every code unit read up to and including the first `0` (or `max_units`, whichever comes first)
+/// must be valid for reads and properly aligned and initialized.
+unsafe fn read_utf16_until_nul(ptr: *const u16, max_units: usize) -> String {
+    let mut len = 0usize;
+    while len < max_units && ptr.add(len).read() != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(test)]
 fn utf16_until_nul(units: &[u16]) -> String {
-    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-    String::from_utf16_lossy(&units[..len])
+    // SAFETY: `units` is a valid initialized slice of length `units.len()`.
+    unsafe { read_utf16_until_nul(units.as_ptr(), units.len()) }
 }
 
 /// Reads UTF-16 text from the Windows clipboard, if available.
@@ -189,8 +223,7 @@ pub fn clipboard_text() -> Option<String> {
                 let out = if max_units == 0 {
                     String::new()
                 } else {
-                    let slice = std::slice::from_raw_parts(ptr, max_units);
-                    utf16_until_nul(slice)
+                    read_utf16_until_nul(ptr, max_units)
                 };
                 GlobalUnlock(handle);
                 Some(out)
@@ -243,9 +276,37 @@ const INSTANCE_MUTEX_NAME: &str = "Local\\DotaSkinsLauncher";
 pub const TRAY_WINDOW_TITLE: &str = "DotaSkinsTray";
 pub const ACTIVATE_MESSAGE: &str = "DotaSkinsLauncherActivate";
 
-fn focus_window_by_title(title: &str) {
+pub fn register_window_message(name: &str) -> u32 {
+    unsafe { RegisterWindowMessageW(wide(name).as_ptr()) }
+}
+
+pub fn post_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> bool {
+    unsafe { PostMessageW(hwnd, msg, wparam, lparam) != 0 }
+}
+
+pub fn show_window(hwnd: HWND, cmd: i32) {
+    unsafe {
+        ShowWindow(hwnd, cmd);
+    }
+}
+
+pub fn set_foreground_window(hwnd: HWND) {
+    unsafe {
+        SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn show_and_focus_window(hwnd: HWND) {
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn focus_window_by_title(title: &str) {
     // Notify the running (possibly elevated) instance via its tray window using a
     // UIPI-whitelisted registered message, so Medium IL launches can restore High IL windows
     // even when hidden in the system tray.
@@ -255,17 +316,13 @@ fn focus_window_by_title(title: &str) {
         if pid != 0 {
             unsafe { AllowSetForegroundWindow(pid) };
         }
-        let msg = unsafe { RegisterWindowMessageW(wide(ACTIVATE_MESSAGE).as_ptr()) };
-        if msg != 0 && unsafe { PostMessageW(tray_hwnd, msg, 0, 0) } != 0 {
+        let msg = register_window_message(ACTIVATE_MESSAGE);
+        if msg != 0 && post_message(tray_hwnd, msg, 0, 0) {
             return;
         }
     }
     if let Some(hwnd) = find_window(title) {
-        unsafe {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
-        }
+        show_and_focus_window(hwnd);
     }
 }
 
@@ -319,21 +376,6 @@ pub fn release_single_instance() {
     if h != 0 {
         unsafe { CloseHandle(h); }
     }
-}
-
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegSetKeyValueW(hkey: isize, subkey: *const u16, value: *const u16, kind: u32, data: *const c_void, size: u32) -> i32;
-    fn RegDeleteKeyValueW(hkey: isize, subkey: *const u16, value: *const u16) -> i32;
-    fn RegGetValueW(
-        hkey: isize,
-        subkey: *const u16,
-        value: *const u16,
-        flags: u32,
-        kind: *mut u32,
-        data: *mut c_void,
-        size: *mut u32,
-    ) -> i32;
 }
 
 const TH32CS_SNAPPROCESS: u32 = 0x2;
@@ -505,15 +547,20 @@ impl DirWatcher {
     }
 
     /// Blocks until a file changes in the watched directory or `timeout_ms` elapses.
-    /// Returns `true` when woken by a filesystem change.
-    pub fn wait(&self, timeout_ms: u32) -> bool {
+    /// Returns `Some(true)` on a change, `Some(false)` on timeout, or `None` if the watch failed.
+    pub fn wait(&self, timeout_ms: u32) -> Option<bool> {
         const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
         let r = unsafe { WaitForSingleObject(self.0, timeout_ms) };
         if r == WAIT_OBJECT_0 {
-            unsafe { FindNextChangeNotification(self.0) };
-            true
+            if unsafe { FindNextChangeNotification(self.0) } == 0 {
+                return None;
+            }
+            Some(true)
+        } else if r == WAIT_TIMEOUT {
+            Some(false)
         } else {
-            false
+            None
         }
     }
 }
@@ -537,9 +584,10 @@ pub fn wait_for_process_exit(pid: u32) -> bool {
         if h == 0 {
             return false;
         }
-        let _ = WaitForSingleObject(h, INFINITE);
+        const WAIT_OBJECT_0: u32 = 0;
+        let r = WaitForSingleObject(h, INFINITE);
         CloseHandle(h);
-        true
+        r == WAIT_OBJECT_0
     }
 }
 
@@ -645,6 +693,13 @@ mod tests {
         assert_eq!(utf16_until_nul(&[b'A' as u16, b'B' as u16, 0, b'C' as u16]), "AB");
         // Missing NUL terminator must stop cleanly at the slice bound.
         assert_eq!(utf16_until_nul(&[b'X' as u16, b'Y' as u16]), "XY");
+        // Uninitialized tail bytes after NUL must never be read or turned into a slice.
+        let mut raw = [std::mem::MaybeUninit::<u16>::uninit(); 4];
+        raw[0].write(b'O' as u16);
+        raw[1].write(b'K' as u16);
+        raw[2].write(0);
+        let s = unsafe { super::read_utf16_until_nul(raw.as_ptr() as *const u16, raw.len()) };
+        assert_eq!(s, "OK");
     }
 
     #[test]

@@ -95,16 +95,13 @@ impl LauncherApp {
             PreviewRequest::Item(id) => {
                 let skin = self
                     .catalog
-                    .skins
-                    .iter()
-                    .find(|s| &s.id == id)
+                    .get(id)
                     .ok_or_else(|| crate::trf!("Предмет {id} не найден в каталоге", "Item {id} is not in the catalog"))?;
                 let persona = catalog::is_persona_slot(&skin.slot);
                 let on_hero = skin.hero_names().into_iter().find_map(|h| {
                     self.catalog
-                        .outfit_with_persona(h, persona, &selected, persona_items, Some(id))
-                        .map(|models| {
-                            let worn = self.catalog.outfit_skins_with_persona(h, persona, &selected, persona_items, Some(id));
+                        .outfit_models_and_skins_with_persona(h, persona, &selected, persona_items, Some(id))
+                        .map(|(models, worn)| {
                             let refs: Vec<&Skin> = worn.iter().collect();
                             (h.to_string(), models, self.fx_items_for(&refs, Some(h)))
                         })
@@ -131,11 +128,10 @@ impl LauncherApp {
                 })
             }
             PreviewRequest::Hero { hero, persona } => {
-                let models = self
+                let (models, worn) = self
                     .catalog
-                    .outfit_with_persona(hero, *persona, &selected, persona_items, None)
+                    .outfit_models_and_skins_with_persona(hero, *persona, &selected, persona_items, None)
                     .ok_or_else(|| crate::trf!("Нет данных о модели героя {hero}: пересоберите каталог", "No hero model data for {hero}: rebuild the catalog"))?;
-                let worn = self.catalog.outfit_skins_with_persona(hero, *persona, &selected, persona_items, None);
                 let refs: Vec<&Skin> = worn.iter().collect();
                 let fx_items = self.fx_items_for(&refs, Some(hero));
                 let title = if *persona {
@@ -177,6 +173,7 @@ impl LauncherApp {
         if let Some(mut old) = self.preview.take() {
             old.destroy(gl);
         }
+        self.preview_sync_key = None;
         self.preview = Some(Preview::new(
             ctx,
             title,
@@ -189,19 +186,37 @@ impl LauncherApp {
 
     /// Keeps an open hero preview in sync with the preset (items, styles, or gems changed).
     pub(super) fn sync_preview(&mut self, ctx: &egui::Context, gl: Option<&Arc<eframe::glow::Context>>) {
-        let Some(p) = &self.preview else { return };
+        let Some(p) = &self.preview else {
+            self.preview_sync_key = None;
+            return;
+        };
         let Subject::Hero { hero, persona, forced } = &p.subject else {
             return;
         };
-        let hero = hero.clone();
-        let persona = *persona;
-        let forced = forced.clone();
+        let active_idx = self.active_index();
+        let sync_key = (
+            self.store_rev,
+            self.catalog_rev,
+            active_idx,
+            hero.clone(),
+            *persona,
+            forced.clone(),
+        );
+        if self.preview_sync_key.as_ref() == Some(&sync_key) {
+            return;
+        }
+        let hero = sync_key.3.clone();
+        let persona = sync_key.4;
+        let forced = sync_key.5.clone();
+        self.preview_sync_key = Some(sync_key);
         let selected = self.selected_ids();
         let persona_items = &self.active_profile().persona_items;
-        let Some(models) = self.catalog.outfit_with_persona(&hero, persona, &selected, persona_items, forced.as_deref()) else {
+        let Some((models, worn)) = self
+            .catalog
+            .outfit_models_and_skins_with_persona(&hero, persona, &selected, persona_items, forced.as_deref())
+        else {
             return;
         };
-        let worn = self.catalog.outfit_skins_with_persona(&hero, persona, &selected, persona_items, forced.as_deref());
         let refs: Vec<&Skin> = worn.iter().collect();
         let fx_items = self.fx_items_for(&refs, Some(&hero));
         if let Some(p) = &mut self.preview {
@@ -219,20 +234,33 @@ impl LauncherApp {
             self.hero_preview_error=None;
             return;
         }
-        let profile=self.active_profile();
+        let active_idx = self.active_index();
+        let effective_persona = self.hero_persona
+            && self
+                .catalog
+                .hero_skin_indices(&self.filters.hero)
+                .iter()
+                .filter_map(|&i| self.catalog.skins.get(i))
+                .any(|s| catalog::is_persona_slot(&s.slot));
         let unchanged=self.hero_preview_input.as_ref().is_some_and(|input|
-            input.hero==self.filters.hero && input.persona==self.hero_persona
-                && input.dota_path==self.config.dota_path && input.profile==*profile
+            input.hero==self.filters.hero && input.persona==effective_persona
+                && input.dota_path==self.config.dota_path
+                && input.store_rev==self.store_rev
+                && input.active==active_idx
                 && input.catalog_rev==self.catalog_rev);
         if unchanged { return; }
         let same_install=self.hero_preview_input.as_ref().is_some_and(|input|input.dota_path==self.config.dota_path);
         self.hero_preview_input=Some(HeroPreviewInput {
-            hero:self.filters.hero.clone(),persona:self.hero_persona,dota_path:self.config.dota_path.clone(),
-            profile:profile.clone(),catalog_rev:self.catalog_rev,
+            hero:self.filters.hero.clone(),
+            persona:effective_persona,
+            dota_path:self.config.dota_path.clone(),
+            store_rev:self.store_rev,
+            active:active_idx,
+            catalog_rev:self.catalog_rev,
         });
         let plan=crate::vpk::game_dir_from_exe(&self.config.dota_path)
             .ok_or_else(||crate::tr!("Укажите путь к Dota 2 в настройках", "Set the Dota 2 path in Settings").to_string())
-            .and_then(|dir|self.preview_plan(&PreviewRequest::Hero {hero:self.filters.hero.clone(),persona:self.hero_persona})
+            .and_then(|dir|self.preview_plan(&PreviewRequest::Hero {hero:self.filters.hero.clone(),persona:effective_persona})
                 .map(|plan|(dir.join("pak01_dir.vpk"),plan)));
         match plan {
             Ok((pak,(title,subject,models,fx_items))) => {

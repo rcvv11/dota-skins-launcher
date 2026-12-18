@@ -41,7 +41,6 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_NONOTIFY: u32 = 0x0080;
 
 const SW_SHOW: i32 = 5;
-const SW_RESTORE: i32 = 9;
 
 const ID_OPEN: usize = 1001;
 const ID_EXIT: usize = 1002;
@@ -129,8 +128,6 @@ extern "system" {
     fn TranslateMessage(msg: *const MSG) -> i32;
     fn DispatchMessageW(msg: *const MSG) -> isize;
     fn PostQuitMessage(code: i32);
-    fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> i32;
-    fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn LoadImageW(hinst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
     fn LoadIconW(hinst: isize, name: *const u16) -> isize;
     fn DestroyIcon(icon: isize) -> i32;
@@ -140,8 +137,6 @@ extern "system" {
     fn TrackPopupMenu(menu: isize, flags: u32, x: i32, y: i32, reserved: i32, hwnd: HWND, rect: *const c_void) -> i32;
     fn DestroyMenu(menu: isize) -> i32;
     fn GetCursorPos(pt: *mut POINT) -> i32;
-    fn SetForegroundWindow(hwnd: HWND) -> i32;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn IsWindow(hwnd: HWND) -> i32;
     fn ChangeWindowMessageFilterEx(hwnd: HWND, msg: u32, action: u32, info: *mut c_void) -> i32;
 }
@@ -204,7 +199,7 @@ impl Tray {
         self.shutdown_req.store(true, Ordering::SeqCst);
         let h = self.hwnd.swap(0, Ordering::SeqCst);
         if h != 0 {
-            unsafe { PostMessageW(h, WM_TRAY_QUIT, 0, 0) };
+            win::post_message(h, WM_TRAY_QUIT, 0, 0);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -235,11 +230,7 @@ fn fill_nid(hwnd: HWND, hicon: isize) -> NOTIFYICONDATAW {
 fn show_main_window(state: &TrayState) {
     set_window_hidden(false);
     if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
-        unsafe {
-            ShowWindow(main, SW_SHOW);
-            ShowWindow(main, SW_RESTORE);
-            SetForegroundWindow(main);
-        }
+        win::show_and_focus_window(main);
     }
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -250,10 +241,8 @@ fn show_main_window(state: &TrayState) {
 fn exit_main_window(state: &TrayState) {
     set_window_hidden(false);
     if let Some(main) = win::find_window(crate::WINDOW_TITLE) {
-        unsafe {
-            ShowWindow(main, SW_SHOW);
-            PostMessageW(main, WM_CLOSE, 0, 0);
-        }
+        win::show_window(main, SW_SHOW);
+        win::post_message(main, WM_CLOSE, 0, 0);
     }
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -275,7 +264,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
-        SetForegroundWindow(hwnd);
+        win::set_foreground_window(hwnd);
         let cmd = TrackPopupMenu(
             menu,
             TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -289,7 +278,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
         if IsWindow(hwnd) == 0 {
             return;
         }
-        PostMessageW(hwnd, 0, 0, 0);
+        win::post_message(hwnd, 0, 0, 0);
 
         match cmd {
             ID_OPEN => show_main_window(state),
@@ -370,8 +359,8 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
         };
         RegisterClassExW(&wc);
 
-        let taskbar_msg = RegisterWindowMessageW(win::wide("TaskbarCreated").as_ptr());
-        let activate_msg = RegisterWindowMessageW(win::wide(win::ACTIVATE_MESSAGE).as_ptr());
+        let taskbar_msg = win::register_window_message("TaskbarCreated");
+        let activate_msg = win::register_window_message(win::ACTIVATE_MESSAGE);
         let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
         let (hicon, own_icon) = if loaded != 0 {
             (loaded, true)
@@ -417,9 +406,12 @@ fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<At
             }
             return;
         }
+        const MSGFLT_ALLOW: u32 = 1;
         if activate_msg != 0 {
-            const MSGFLT_ALLOW: u32 = 1;
             ChangeWindowMessageFilterEx(hwnd, activate_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
+        if taskbar_msg != 0 {
+            ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, std::ptr::null_mut());
         }
         out_hwnd.store(hwnd, Ordering::SeqCst);
         if shutdown_req.load(Ordering::SeqCst) {

@@ -371,7 +371,7 @@ impl LauncherApp {
                                         && self.config.memory_swap
                                     {
                                         self.config.memory_swap = false;
-                                        save = true;
+                                        remount = true;
                                     }
                                 });
                                 ui.add_space(8.0);

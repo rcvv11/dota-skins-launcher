@@ -100,7 +100,8 @@ fn main() -> eframe::Result<()> {
     }
     update::cleanup_old_files();
 
-    i18n::set(&config::load_config().language);
+    let initial_config = config::load_config();
+    i18n::set(&initial_config.language);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -116,13 +117,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "dota-skins-launcher",
         options,
-        Box::new(|cc| Ok(Box::new(app::LauncherApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::LauncherApp::new(cc, initial_config)))),
     )
 }
 
 /// The launcher icon for the window title and taskbar (res/icon.png).
 fn window_icon() -> egui::IconData {
-    let img = image::load_from_memory(include_bytes!("../res/icon.png"))
+    let img = image::load_from_memory(theme::APP_ICON_PNG)
         .map(|i| i.into_rgba8())
         .unwrap_or_default();
     let (width, height) = img.dimensions();

@@ -51,19 +51,29 @@ impl LauncherApp {
             0
         };
         let loaded = crate::vpk::game_dir_from_exe(&self.config.dota_path).and_then(|dir| {
+            const PATHS: &[&str] = &[
+                "panorama/images/econ/sockets/gem_color_png.vtex_c",
+                "panorama/images/econ/sockets/gem_color_mask_png.vtex_c",
+                "panorama/images/econ/sockets/gem_animation_png.vtex_c",
+                "panorama/images/econ/sockets/gem_effect_png.vtex_c",
+                "panorama/images/control_icons/socket_empty_png.vtex_c",
+                "panorama/images/control_icons/socket_full_png.vtex_c",
+                "panorama/images/econ/sockets/gem_stat_empty_png.vtex_c",
+            ];
+            let blobs = crate::vpk::read_matching(&dir, |p| PATHS.contains(&p)).ok()?;
             let load_one = |vpk_path: &str, name: &str| -> Option<egui::TextureHandle> {
-                let blob = crate::vpk::read_file(&dir, vpk_path).ok()??;
-                let (size, rgba) = crate::s2res::decode_vtex_rgba(&blob)?;
+                let blob = blobs.get(vpk_path)?;
+                let (size, rgba) = crate::s2res::decode_vtex_rgba(blob)?;
                 let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                 Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
             };
-            let color_base = load_one("panorama/images/econ/sockets/gem_color_png.vtex_c", "dsl_gem_color")?;
-            let color_mask = load_one("panorama/images/econ/sockets/gem_color_mask_png.vtex_c", "dsl_gem_color_mask")?;
-            let kinetic = load_one("panorama/images/econ/sockets/gem_animation_png.vtex_c", "dsl_gem_kinetic");
-            let ethereal = load_one("panorama/images/econ/sockets/gem_effect_png.vtex_c", "dsl_gem_ethereal");
-            let socket_empty = load_one("panorama/images/control_icons/socket_empty_png.vtex_c", "dsl_socket_empty");
-            let socket_full = load_one("panorama/images/control_icons/socket_full_png.vtex_c", "dsl_socket_full");
-            let gem_stat_empty = load_one("panorama/images/econ/sockets/gem_stat_empty_png.vtex_c", "dsl_gem_stat_empty");
+            let color_base = load_one(PATHS[0], "dsl_gem_color")?;
+            let color_mask = load_one(PATHS[1], "dsl_gem_color_mask")?;
+            let kinetic = load_one(PATHS[2], "dsl_gem_kinetic");
+            let ethereal = load_one(PATHS[3], "dsl_gem_ethereal");
+            let socket_empty = load_one(PATHS[4], "dsl_socket_empty");
+            let socket_full = load_one(PATHS[5], "dsl_socket_full");
+            let gem_stat_empty = load_one(PATHS[6], "dsl_gem_stat_empty");
             Some(GemTextures {
                 color_base,
                 color_mask,
@@ -144,9 +154,14 @@ impl LauncherApp {
                 let belongs_hero = crate::gems::parse_hero_key(k).is_some_and(|(h, _)| h == hero_name)
                     || self
                         .catalog
-                        .skins
-                        .iter()
-                        .any(|s| (s.id == *k || s.name == *k) && s.fits_hero(&hero_name) && (selected_set.contains(s.id.as_str()) || s.id == target_id));
+                        .get(k)
+                        .into_iter()
+                        .chain(self.catalog.skins_by_name(k))
+                        .any(|s| {
+                            (s.id == *k || s.name == *k)
+                                && s.fits_hero(&hero_name)
+                                && (selected_set.contains(s.id.as_str()) || s.id == target_id)
+                        });
                 if belongs_hero {
                     for &kid in ids {
                         if !cur_kinetics.contains(&kid) {
