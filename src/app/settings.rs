@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_PRESET_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+
 impl LauncherApp {
     pub(super) fn profiles_section(&mut self, ui: &mut egui::Ui, full_w: f32) {
         ui.horizontal(|ui| {
@@ -8,13 +10,17 @@ impl LauncherApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if theme::icon_button_ex(ui, Icon::Add, 26.0, theme::TEXT_FAINT, crate::tr!("Новый пресет", "New preset")).clicked() {
-                    let name = crate::trf!("Пресет {}", "Preset {}", self.profiles.len() + 1);
-                    self.profiles.push(Profile {
-                        name,
-                        ..Default::default()
+                    let prefix = crate::tr!("Пресет", "Preset");
+                    self.mutate_profiles_atomic(true, |profiles, active, _| {
+                        let name = format!("{prefix} {}", profiles.len() + 1);
+                        profiles.push(Profile {
+                            id: config::next_profile_id(),
+                            name,
+                            ..Default::default()
+                        });
+                        *active = profiles.len().saturating_sub(1);
+                        ((), true)
                     });
-                    self.set_active(self.profiles.len().saturating_sub(1));
-                    self.profiles_dirty = true;
                 }
             });
         });
@@ -28,9 +34,10 @@ impl LauncherApp {
             let (clicked, menu_act) = profile_row(
                 ui,
                 full_w,
-                i,
+                profile.id,
                 &profile.name,
                 profile.skins.len(),
+                !profile.is_empty(),
                 i == active_idx,
                 can_delete,
             );
@@ -48,7 +55,11 @@ impl LauncherApp {
             match act {
                 PresetMenuAction::Rename => {
                     if let Some(p) = self.profiles.get(idx) {
-                        self.modals.rename_preset = Some((idx, p.name.clone(), true));
+                        self.modals.active = Some(ActiveModal::RenamePreset {
+                            id: p.id,
+                            draft: p.name.clone(),
+                            need_focus: true,
+                        });
                     }
                 }
                 PresetMenuAction::Duplicate => self.duplicate_preset(idx),
@@ -56,24 +67,40 @@ impl LauncherApp {
                 PresetMenuAction::ImportFile => self.import_preset_file(),
                 PresetMenuAction::CopyClipboard => self.copy_preset_clipboard(ui.ctx(), idx),
                 PresetMenuAction::PasteClipboard => self.paste_preset_clipboard(),
-                PresetMenuAction::Clear => self.modals.confirm_clear_preset = Some(idx),
-                PresetMenuAction::Delete => self.modals.confirm_delete_preset = Some(idx),
+                PresetMenuAction::Clear => {
+                    if let Some(p) = self.profiles.get(idx) {
+                        self.modals.active = Some(ActiveModal::ConfirmClearPreset(p.id));
+                    }
+                }
+                PresetMenuAction::Delete => {
+                    if let Some(p) = self.profiles.get(idx) {
+                        self.modals.active = Some(ActiveModal::ConfirmDeletePreset(p.id));
+                    }
+                }
             }
         }
     }
 
     pub(super) fn duplicate_preset(&mut self, idx: usize) {
-        let Some(src) = self.profiles.get(idx).cloned() else { return };
-        let mut copy = src;
-        copy.name = crate::trf!("{} (копия)", "{} (copy)", copy.name);
-        let name = copy.name.clone();
-        self.profiles.push(copy);
-        self.set_active(self.profiles.len().saturating_sub(1));
-        self.profiles_dirty = true;
-        self.set_status(
-            StatusKind::Ok,
-            crate::trf!("Создана копия пресета: «{name}»", "Preset duplicated: “{name}”"),
-        );
+        let Some(src_id) = self.profiles.get(idx).map(|p| p.id) else { return };
+        let suffix = crate::tr!("копия", "copy");
+        if let Some(Some(name)) = self.mutate_profiles_atomic(true, |profiles, active, _| {
+            let Some(src) = profiles.iter().find(|p| p.id == src_id).cloned() else {
+                return (None, false);
+            };
+            let mut copy = src;
+            copy.id = config::next_profile_id();
+            copy.name = format!("{} ({suffix})", copy.name);
+            let name = copy.name.clone();
+            profiles.push(copy);
+            *active = profiles.len().saturating_sub(1);
+            (Some(name), true)
+        }) {
+            self.set_status(
+                StatusKind::Ok,
+                crate::trf!("Создана копия пресета: «{name}»", "Preset duplicated: “{name}”"),
+            );
+        }
     }
 
     pub(super) fn export_preset_file(&mut self, idx: usize) {
@@ -98,6 +125,10 @@ impl LauncherApp {
     }
 
     pub(super) fn import_preset_json(&mut self, raw: &str) {
+        if raw.len() > MAX_PRESET_IMPORT_BYTES {
+            self.set_status(StatusKind::Error, crate::tr!("Файл пресета слишком большой (максимум 4 МБ)", "Preset data is too large (max 4 MB)"));
+            return;
+        }
         let trimmed = raw.trim();
         let imported: Vec<Profile> = if let Ok(one) = serde_json::from_str::<Profile>(trimmed) {
             vec![one]
@@ -112,33 +143,55 @@ impl LauncherApp {
             return;
         }
         let added = imported.len();
-        for mut p in imported {
-            if p.name.trim().is_empty() {
-                p.name = crate::trf!("Импорт {}", "Imported {}", self.profiles.len() + 1);
+        let prefix = crate::tr!("Импорт", "Imported");
+        if let Some(active_name) = self.mutate_profiles_atomic(true, |profiles, active, catalog| {
+            for mut p in imported {
+                if p.name.trim().is_empty() {
+                    p.name = format!("{prefix} {}", profiles.len() + 1);
+                }
+                p.id = config::next_profile_id();
+                crate::picks::dedupe_slots(&mut p, catalog);
+                p.normalize_keys(catalog);
+                profiles.push(p);
             }
-            p.normalize_keys(&self.catalog);
-            self.profiles.push(p);
+            *active = profiles.len().saturating_sub(1);
+            (profiles[*active].name.clone(), true)
+        }) {
+            self.set_status(
+                StatusKind::Ok,
+                crate::trf!(
+                    "Импортировано пресетов: {added} ({active_name})",
+                    "Imported presets: {added} ({active_name})",
+                ),
+            );
         }
-        self.set_active(self.profiles.len().saturating_sub(1));
-        self.profiles_dirty = true;
-        self.set_status(
-            StatusKind::Ok,
-            crate::trf!(
-                "Импортировано пресетов: {added} ({})",
-                "Imported presets: {added} ({})",
-                self.active_profile().name
-            ),
-        );
     }
 
     pub(super) fn import_preset_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let picked = rfd::FileDialog::new()
             .add_filter("Preset JSON", &["json"])
-            .pick_file()
-        else {
+            .pick_file();
+        self.sync_store_from_bg();
+        let Some(path) = picked else {
             return;
         };
-        match std::fs::read_to_string(&path) {
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.set_status(StatusKind::Error, crate::trf!("Не удалось прочитать файл: {e}", "Could not read file: {e}"));
+                return;
+            }
+        };
+        let mut buf = Vec::new();
+        if let Err(e) = std::io::Read::read_to_end(&mut std::io::Read::take(file, (MAX_PRESET_IMPORT_BYTES + 1) as u64), &mut buf) {
+            self.set_status(StatusKind::Error, crate::trf!("Не удалось прочитать файл: {e}", "Could not read file: {e}"));
+            return;
+        }
+        if buf.len() > MAX_PRESET_IMPORT_BYTES {
+            self.set_status(StatusKind::Error, crate::tr!("Файл пресета слишком большой (максимум 4 МБ)", "Preset file is too large (max 4 MB)"));
+            return;
+        }
+        match String::from_utf8(buf) {
             Ok(raw) => self.import_preset_json(&raw),
             Err(e) => self.set_status(StatusKind::Error, crate::trf!("Не удалось прочитать файл: {e}", "Could not read file: {e}")),
         }
@@ -203,6 +256,7 @@ impl LauncherApp {
     pub(super) fn settings_central(&mut self, ctx: &egui::Context) {
         let mut revert = false;
         let mut reload = false;
+        let mut lang_changed = false;
         let mut save = false;
         let mut remount = false;
         let mut browse_dota = false;
@@ -242,7 +296,7 @@ impl LauncherApp {
                                 ui.horizontal(|ui| {
                                     let w = (ui.available_width() - 134.0).max(160.0);
                                     let edit = theme::input(ui, &mut self.config.dota_path, r"C:\...\dota2.exe", w, None, false);
-                                    if edit.lost_focus() {
+                                    if edit.lost_focus() && self.config.dota_path != self.applied_dota_path {
                                         reload = true; // icons come from this install
                                         save = true;
                                     }
@@ -398,6 +452,7 @@ impl LauncherApp {
                                 if lang != self.config.language {
                                     self.config.language = lang;
                                     crate::i18n::set(&self.config.language);
+                                    lang_changed = true;
                                     save = true;
                                     ui.ctx().request_repaint();
                                 }
@@ -470,21 +525,23 @@ impl LauncherApp {
         });
 
         if browse_dota {
-            if let Some(path) = rfd::FileDialog::new()
+            let picked = rfd::FileDialog::new()
                 .set_title(crate::tr!("Укажите dota2.exe", "Select dota2.exe"))
                 .add_filter("dota2.exe", &["exe"])
-                .pick_file()
-            {
+                .pick_file();
+            self.sync_store_from_bg();
+            if let Some(path) = picked {
                 self.config.dota_path = path.to_string_lossy().to_string();
                 reload = true;
                 save = true;
             }
         }
         if browse_mod_dir {
-            if let Some(dir) = rfd::FileDialog::new()
+            let picked = rfd::FileDialog::new()
                 .set_title(crate::tr!("Папка оверрайдов", "Overrides folder"))
-                .pick_folder()
-            {
+                .pick_folder();
+            self.sync_store_from_bg();
+            if let Some(dir) = picked {
                 self.config.mod_dir = dir.to_string_lossy().to_string();
                 remount = true;
             }
@@ -493,13 +550,15 @@ impl LauncherApp {
             // a new overrides folder is mounted in place of the old one
             self.save_all();
         } else if save {
-            let _ = config::save_config(&self.config);
+            let _ = self.persist_config();
         }
         if reload {
             self.reload_catalog(ctx);
+        } else if lang_changed {
+            self.on_language_changed(ctx);
         }
         if revert {
-            self.modals.confirm_revert = true;
+            self.modals.active = Some(ActiveModal::ConfirmRevert);
         }
     }
 }

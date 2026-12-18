@@ -28,6 +28,7 @@ mod math;
 mod mount;
 mod owned;
 mod picks;
+mod profile_ops;
 mod quick_equip;
 mod preview;
 mod preview_fx;

@@ -53,17 +53,20 @@ pub struct Plan {
     pub menu_only: std::collections::HashSet<String>,
     /// Explicit per-ability cosmetic effect overrides (independent of worn wearables).
     pub ability_effects: Vec<crate::ability_fx::AbilityEffectPick>,
+    /// Shared catalog snapshot (avoids re-reading catalog.json from disk inside `run`).
+    pub catalog: std::sync::Arc<crate::catalog::Catalog>,
 }
 
 impl Plan {
     /// Builds an install/apply plan for the given preset profile.
     pub fn build(
         config: &crate::config::Config,
-        catalog: &crate::catalog::Catalog,
+        catalog_arc: &std::sync::Arc<crate::catalog::Catalog>,
         assets: &std::path::Path,
         profile: &crate::config::Profile,
         restart: bool,
     ) -> Self {
+        let catalog = catalog_arc.as_ref();
         let selected: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
         let persona_extra = crate::catalog::persona_slot_skins(catalog, &profile.persona_items);
         let mut all: Vec<&crate::catalog::Skin> = catalog
@@ -105,6 +108,7 @@ impl Plan {
             ethereal_gems: crate::gems::chosen_ethereals(&chosen, &profile.ethereal_gems),
             menu_only,
             ability_effects: crate::ability_fx::chosen(catalog, &profile.ability_effects, &profile.styles),
+            catalog: std::sync::Arc::clone(catalog_arc),
         }
     }
 }
@@ -123,6 +127,10 @@ pub fn spawn(plan: Plan, ctx: egui::Context) -> Receiver<Msg> {
         })
         .ok();
     rx
+}
+
+pub fn run_sync(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
+    run(plan, step)
 }
 
 fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
@@ -149,6 +157,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
     }
 
     let mut skipped = plan.unsupported.clone();
+    let mut mem_errors: Vec<crate::extract::Skip> = Vec::new();
     let mut install = plan.install.clone();
     // Item models first: the first override of a file wins.
     let mut reqs = plan.overrides.clone();
@@ -470,7 +479,9 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
             for pick in &plan.schema_picks {
                 let Some(npc) = npcs.get(&crate::schema::norm(&pick.hero)) else { continue };
                 if !crate::schema::wearable_slot(&pick.slot) || !pick.model.trim().ends_with(".vmdl") {
-                    skipped.push(crate::extract::Skip::new(&pick.name, crate::tr!("пустой слот, файла для подмены нет", "empty slot, no file to replace")));
+                    let skip = crate::extract::Skip::new(&pick.name, crate::tr!("пустой слот, файла для подмены нет", "empty slot, no file to replace"));
+                    mem_errors.push(skip.clone());
+                    skipped.push(skip);
                     continue;
                 }
                 reqs.push(crate::extract::Req {
@@ -483,7 +494,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
             if !was_running || plan.restart || crate::schema_mount::loaded_current(&plan.dota_exe) {
                 need_restart.clear();
             }
-            let catalog = crate::catalog::Catalog::load(&crate::config::assets_dir()).unwrap_or_default();
+            let catalog = plan.catalog.as_ref();
             // Tag menu-only classic swaps with their hero NPC so changer.dll can suppress
             // them while the hero's Automaton/persona is shown in the menu.
             for name in &plan.menu_only {
@@ -500,8 +511,8 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
             }
             // Switches also work with an empty preset, including after its last
             // persona is removed. The definition table must always reach the DLL.
-            glow_lines.extend(crate::slot_icons::persona_lines(data, &catalog, &plan.hero_items));
-            let layout = schema_layout(data, &catalog);
+            glow_lines.extend(crate::slot_icons::persona_lines(data, catalog, &plan.hero_items));
+            let layout = schema_layout(data, catalog);
             if was_running && !plan.restart {
                 deferred_schema = Some((std::sync::Arc::clone(&data_arc), layout));
             } else {
@@ -514,7 +525,9 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                         ));
                     }
                     for pick in &plan.schema_picks {
-                        skipped.push(crate::extract::Skip::new(&pick.name, crate::trf!("пустой слот: {e}", "empty slot: {e}")));
+                        let skip = crate::extract::Skip::new(&pick.name, crate::trf!("пустой слот: {e}", "empty slot: {e}"));
+                        mem_errors.push(skip.clone());
+                        skipped.push(skip);
                     }
                 }
             }
@@ -535,7 +548,9 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
             let (effect, attack) = if plan.memory_swap { (v.effect, v.attack) } else { (None, None) };
             let r = if plan.memory_swap { Vec::new() } else { crate::emblem::ring_override(&index, emblem).unwrap_or_default() };
             if r.is_empty() && effect.is_none() && attack.is_none() {
-                skipped.push(crate::extract::Skip::new(&emblem.name, crate::tr!("нет эффектов", "no effects")));
+                let skip = crate::extract::Skip::new(&emblem.name, crate::tr!("нет эффектов", "no effects"));
+                mem_errors.push(skip.clone());
+                skipped.push(skip);
             }
             reqs.extend(r);
             if let Some(attack) = attack {
@@ -565,6 +580,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
     // An item that got any file (an arcana with no model of its own, but a
     // body swap and effects) is applied.
     skipped.retain(|s| !reqs.iter().any(|r| r.id == s.name));
+    mem_errors.retain(|s| !reqs.iter().any(|r| r.id == s.name));
 
     if plan.memory_swap {
         // items for empty slots wait for a Dota restart (the running one started
@@ -572,10 +588,19 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
         if let Some(line) = crate::schema_mount::restart_line(&need_restart) {
             glow_lines.push(line);
         }
-        let result = run_in_memory(plan, &reqs, &glow_lines, &hero_of, empty_slots, weather, river, no_combine, skipped, was_running, step);
-        if let (Ok(_), Some((data, layout))) = (&result, deferred_schema) {
+        let mut result = run_in_memory(plan, &reqs, &glow_lines, &hero_of, empty_slots, weather, river, no_combine, skipped, mem_errors, was_running, step);
+        if let (Ok(msg), Some((data, layout))) = (&mut result, deferred_schema) {
             step(crate::tr!("Записываю таблицу предметов для пустых слотов…", "Writing the item table for empty slots…"));
-            let _ = crate::schema_mount::apply(&plan.dota_exe, &data.table, &layout.0, &layout.1);
+            if let Err(e) = crate::schema_mount::apply(&plan.dota_exe, &data.table, &layout.0, &layout.1) {
+                crate::picks::trace(&format!("  deferred schema_mount::apply failed: {e}"));
+                if crate::schema_mount::is_mounted(&plan.dota_exe) {
+                    return Err(crate::trf!(
+                        "Не удалось обновить таблицу предметов (dota_skins_schema): {e}",
+                        "Failed to refresh the item table (dota_skins_schema): {e}"
+                    ));
+                }
+                msg.push_str(&crate::trf!(" (таблица пустых слотов: {e})", " (empty-slot table: {e})"));
+            }
         }
         return result;
     }
@@ -728,6 +753,7 @@ fn run_in_memory(
     river: Option<u32>,
     no_combine: bool,
     skipped: Vec<crate::extract::Skip>,
+    mem_errors: Vec<crate::extract::Skip>,
     was_running: bool,
     step: &dyn Fn(&str),
 ) -> Result<String, String> {
@@ -761,7 +787,11 @@ fn run_in_memory(
         let _ = gsi::install_cfg(&game_dir);
     }
 
-    let _ = (rules, &skipped);
+    let _ = rules;
+    for s in &skipped {
+        crate::picks::trace(&format!("  skipped in memory mode: {} ({})", s.name, s.reason));
+    }
+    mem_skipped.extend(mem_errors);
     let note = skipped_note(&mem_skipped);
     if was_running && !plan.restart {
         step(crate::tr!("Передаю пресет в запущенную Dota…", "Passing the preset to the running Dota…"));

@@ -322,23 +322,25 @@ pub(super) fn preset_menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, dange
 pub(super) fn profile_row(
     ui: &mut egui::Ui,
     w: f32,
-    index: usize,
+    profile_id: u64,
     name: &str,
     count: usize,
+    can_clear: bool,
     active: bool,
     can_delete: bool,
 ) -> (bool, Option<PresetMenuAction>) {
+    ui.push_id(profile_id, |ui| {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), Sense::click());
     let more_rect = Rect::from_min_size(
         Pos2::new(rect.max.x - 28.0, rect.center().y - 11.0),
         egui::vec2(22.0, 22.0),
     );
     let more_resp = ui
-        .interact(more_rect, resp.id.with(("more", index)), Sense::click())
+        .interact(more_rect, resp.id.with(("more", profile_id)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(crate::tr!("Действия с пресетом", "Preset actions"));
 
-    let popup_id = ui.make_persistent_id(("preset_menu", index));
+    let popup_id = ui.make_persistent_id(("preset_menu", profile_id));
     let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
 
     if more_resp.clicked() {
@@ -443,11 +445,15 @@ pub(super) fn profile_row(
             if preset_menu_item(ui, Icon::Paste, crate::tr!("Вставить из буфера", "Paste from clipboard"), false).clicked() {
                 chosen = Some(PresetMenuAction::PasteClipboard);
             }
-            if count > 0 || can_delete {
+            if can_clear || can_delete {
                 ui.separator();
             }
-            if count > 0 {
-                let clear_lbl = crate::trf!("Очистить пресет ({count})…", "Clear preset ({count})…");
+            if can_clear {
+                let clear_lbl = if count > 0 {
+                    crate::trf!("Очистить пресет ({count})…", "Clear preset ({count})…")
+                } else {
+                    crate::tr!("Очистить пресет…", "Clear preset…").to_string()
+                };
                 if preset_menu_item(ui, Icon::Close, &clear_lbl, true).clicked() {
                     chosen = Some(PresetMenuAction::Clear);
                 }
@@ -465,6 +471,7 @@ pub(super) fn profile_row(
 
     let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !more_resp.clicked();
     (clicked, chosen)
+    }).inner
 }
 
 pub(super) fn empty_state(
@@ -773,7 +780,7 @@ pub(super) fn gem_socket_card(
     let h = 56.0f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let pointer = ui.ctx().pointer_hover_pos();
+    let pointer = occluded_pointer(ui, &resp);
     let clear_rect = Rect::from_min_size(
         Pos2::new(rect.max.x - 26.0, rect.center().y - 10.0),
         egui::vec2(20.0, 20.0),
@@ -1248,8 +1255,8 @@ pub(super) fn draw_card(ui: &mut egui::Ui, c: &CardDrawCtx<'_>) -> CardAction {
 
     // "3D" in the picture's bottom-right corner
     let badge = Rect::from_min_size(Pos2::new(pic.max.x - 52.0, pic.max.y - 31.0), egui::vec2(44.0, 22.0));
-    let pointer = ui.ctx().pointer_hover_pos();
-    let on_badge = can_3d && pointer.is_some_and(|p| badge.contains(p));
+    let pointer = occluded_pointer(ui, &resp);
+    let on_badge = can_3d && hover > 0.05 && pointer.is_some_and(|p| badge.contains(p));
     if can_3d && hover > 0.05 {
         let p = ui.painter();
         let fill = if on_badge { theme::ACCENT } else { Color32::from_black_alpha(180) };
@@ -1309,7 +1316,7 @@ pub(super) fn draw_card(ui: &mut egui::Ui, c: &CardDrawCtx<'_>) -> CardAction {
 
     // favourite star in the picture's bottom-left corner
     let star = Rect::from_min_size(Pos2::new(pic.min.x + 8.0, pic.max.y - 31.0), egui::vec2(26.0, 22.0));
-    let on_star = pointer.is_some_and(|p| star.contains(p));
+    let on_star = (is_fav || hover > 0.05) && pointer.is_some_and(|p| star.contains(p));
     if is_fav || hover > 0.05 {
         let p = ui.painter();
         let a = if is_fav { 1.0 } else { hover };
@@ -1458,6 +1465,17 @@ pub(super) fn draw_card(ui: &mut egui::Ui, c: &CardDrawCtx<'_>) -> CardAction {
         CardAction::Favorite
     } else {
         CardAction::Toggle
+    }
+}
+
+/// Returns the pointer position only when `resp` is not occluded by an upper layer.
+pub(super) fn occluded_pointer(ui: &egui::Ui, resp: &egui::Response) -> Option<Pos2> {
+    if resp.hovered() {
+        ui.ctx().pointer_hover_pos()
+    } else if resp.clicked() {
+        resp.interact_pointer_pos()
+    } else {
+        None
     }
 }
 

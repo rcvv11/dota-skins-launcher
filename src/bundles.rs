@@ -1,14 +1,15 @@
 //! Hero item sets (bundles) parsed once in the background from `items_game.txt`.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::catalog::{Catalog, Skin};
 use crate::vdf::tokenize_bytes as tokenize;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bundle {
-    /// The set's name in the table (e.g. "Jagged Honor").
+    /// The set's name in the table.
     pub name: String,
     /// Member item names (= catalog ids).
     pub members: Vec<String>,
@@ -18,32 +19,63 @@ pub struct Bundle {
     pub index: Option<u32>,
 }
 
-static BUNDLES: OnceLock<Vec<Bundle>> = OnceLock::new();
+static BUNDLES: RwLock<Option<Arc<Vec<Bundle>>>> = RwLock::new(None);
+static LOADED_FOR: Mutex<Option<String>> = Mutex::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static VERSION: AtomicU64 = AtomicU64::new(0);
 
-/// Sets once loaded (empty until then, or if the game was not found).
-pub fn all() -> &'static [Bundle] {
-    BUNDLES.get().map(Vec::as_slice).unwrap_or(&[])
+/// Monotonic revision incremented whenever cached bundles are cleared or replaced.
+pub fn version() -> u64 {
+    VERSION.load(Ordering::Acquire)
 }
 
-/// Starts reading the sets from the game's packs (once).
+/// Clears cached bundles so the next `load_in_background` reloads for the current install path.
+pub fn reset() {
+    let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bundles = BUNDLES.write().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    *loaded = None;
+    *bundles = None;
+    VERSION.fetch_add(1, Ordering::Release);
+}
+
+/// Starts reading the sets from the game's packs in the background.
 pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
-    if BUNDLES.get().is_some() {
+    if dota_exe.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
+    let gen = {
+        let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.as_deref() == Some(dota_exe.as_str()) {
+            return;
+        }
+        let _bundles = BUNDLES.write().unwrap_or_else(|e| e.into_inner());
+        *loaded = Some(dota_exe.clone());
+        GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let _ = std::thread::Builder::new().name("bundles-load".into()).spawn(move || {
         let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) else { return };
         let Ok(table) = crate::gamedata::raw_table(&dir) else { return };
-        let _ = BUNDLES.set(parse(&table));
-        ctx.request_repaint();
+        let parsed = Arc::new(parse(&table));
+        let mut bundles = BUNDLES.write().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Ordering::SeqCst) == gen {
+            *bundles = Some(parsed);
+            VERSION.fetch_add(1, Ordering::Release);
+            drop(bundles);
+            ctx.request_repaint();
+        }
     });
 }
 
 /// The hero's sets: at least two catalog pieces the hero wears, none for another
 /// hero (persona sets only on the persona screen, the others only on the normal one).
-pub fn for_hero<'a>(catalog: &'a Catalog, hero: &str, persona: bool) -> Vec<(&'static Bundle, Vec<&'a Skin>)> {
+pub fn for_hero<'a>(catalog: &'a Catalog, hero: &str, persona: bool) -> Vec<(Bundle, Vec<&'a Skin>)> {
+    let Some(bundles) = BUNDLES.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return Vec::new();
+    };
     let by_id: std::collections::HashMap<&str, &Skin> = catalog.skins.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut out = Vec::new();
-    for b in all() {
+    for b in bundles.iter() {
         // the set's pieces this hero wears; pieces of no hero (its loading screen)
         // come along, pieces missing from the catalog are left out
         let found: Vec<&Skin> = b.members.iter().filter_map(|m| by_id.get(m.as_str()).copied()).collect();
@@ -53,7 +85,7 @@ pub fn for_hero<'a>(catalog: &'a Catalog, hero: &str, persona: bool) -> Vec<(&'s
         }
         let persona_set = found.iter().any(|s| crate::catalog::is_persona_slot(&s.slot));
         if persona_set == persona {
-            out.push((b, found));
+            out.push((b.clone(), found));
         }
     }
     out.sort_by_key(|(b, _)| std::cmp::Reverse(b.index.unwrap_or(0)));

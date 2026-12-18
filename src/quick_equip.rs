@@ -106,7 +106,8 @@ fn write_requests(rows: Vec<(u64, String)>, tick: u64) {
 /// full preset's effects/materials job. Keep recent presses so a later write
 /// cannot hide an earlier slot change from the DLL's file watcher.
 pub fn request(catalog: &crate::catalog::Catalog, ids: &[String], style: Option<u32>, persona: bool, tick: u64) {
-    let rows = request_rows(catalog, ids, style, persona, tick, crate::styles::get());
+    let styles = crate::styles::get();
+    let rows = request_rows(catalog, ids, style, persona, tick, styles.as_deref());
     write_requests(rows, tick);
 }
 

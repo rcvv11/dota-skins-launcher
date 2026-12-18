@@ -223,12 +223,12 @@ impl LauncherApp {
         let unchanged=self.hero_preview_input.as_ref().is_some_and(|input|
             input.hero==self.filters.hero && input.persona==self.hero_persona
                 && input.dota_path==self.config.dota_path && input.profile==*profile
-                && input.catalog_size==self.catalog.skins.len());
+                && input.catalog_rev==self.catalog_rev);
         if unchanged { return; }
         let same_install=self.hero_preview_input.as_ref().is_some_and(|input|input.dota_path==self.config.dota_path);
         self.hero_preview_input=Some(HeroPreviewInput {
             hero:self.filters.hero.clone(),persona:self.hero_persona,dota_path:self.config.dota_path.clone(),
-            profile:profile.clone(),catalog_size:self.catalog.skins.len(),
+            profile:profile.clone(),catalog_rev:self.catalog_rev,
         });
         let plan=crate::vpk::game_dir_from_exe(&self.config.dota_path)
             .ok_or_else(||crate::tr!("Укажите путь к Dota 2 в настройках", "Set the Dota 2 path in Settings").to_string())

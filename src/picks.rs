@@ -11,17 +11,19 @@ const MAX_AGE_MS: u64 = 10 * 60 * 1000;
 /// (same hero and slot). Returns whether the preset changed.
 pub fn wear(profile: &mut Profile, catalog: &Catalog, items: &[&Skin]) -> bool {
     let before = profile.skins.clone();
+    let mut persona_changed = false;
     profile.skins.retain(|id| {
         let Some(worn) = catalog.get(id) else { return true };
         !items.iter().any(|new| new.conflicts_with(worn))
     });
     for s in items {
+        persona_changed |= crate::profile_ops::clear_persona_item_for(profile, s);
         if !profile.skins.contains(&s.id) {
             profile.skins.push(s.id.clone());
         }
     }
     dedupe_slots(profile, catalog);
-    profile.skins != before
+    profile.skins != before || persona_changed
 }
 
 /// One item per hero and slot: of conflicting items the last added stays

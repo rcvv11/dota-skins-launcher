@@ -45,8 +45,9 @@ const SIDE_W: f32 = 236.0;
 /// Gap between the content panel and the window's edges.
 const PANEL_GAP: f32 = 10.0;
 
-/// Hero-filter value for items that are not tied to a hero (terrain, HUD...).
-const NO_HERO: &str = "\u{0}general";
+use crate::catalog::NO_HERO;
+/// Serialized representation of `NO_HERO` stored in `config.json` (avoids writing a NUL byte).
+const NO_HERO_CONFIG: &str = "@general";
 
 /// Display order for rarity chips.
 const RARITY_ORDER: [&str; 9] = [
@@ -195,42 +196,44 @@ impl FilterState {
     }
 }
 
-/// Open modal dialogs and their transient UI drafts.
+/// Single active modal dialog and its transient draft state.
+#[derive(Clone)]
+pub(super) enum ActiveModal {
+    ConfirmRestart,
+    ConfirmRevert,
+    Files { id: String, donor_draft: String },
+    Gem(String),
+    RenamePreset { id: u64, draft: String, need_focus: bool },
+    ConfirmClearPreset(u64),
+    ConfirmDeletePreset(u64),
+}
+
+/// Open modal dialog and shared transient gem-picker tab/search state.
 struct ModalState {
-    confirm_restart: bool,
-    confirm_revert: bool,
-    files_window: Option<String>,
-    gem_window: Option<String>,
+    active: Option<ActiveModal>,
     gem_tab: GemTab,
     gem_search: String,
-    rename_preset: Option<(usize, String, bool)>,
-    confirm_clear_preset: Option<usize>,
-    confirm_delete_preset: Option<usize>,
 }
 
 impl Default for ModalState {
     fn default() -> Self {
         Self {
-            confirm_restart: false,
-            confirm_revert: false,
-            files_window: None,
-            gem_window: None,
+            active: None,
             gem_tab: GemTab::Ethereal,
             gem_search: String::new(),
-            rename_preset: None,
-            confirm_clear_preset: None,
-            confirm_delete_preset: None,
         }
     }
 }
 
 pub struct LauncherApp {
     assets: PathBuf,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     catalog_error: Option<String>,
     config: Config,
     profiles: Vec<Profile>,
     active: usize,
+    store: Arc<crate::profile_ops::SharedStore>,
+    store_rev: u64,
     icons: IconLoader,
     filters: FilterState,
     status: (StatusKind, String),
@@ -238,9 +241,8 @@ pub struct LauncherApp {
     job: Option<Receiver<job::Msg>>,
     modals: ModalState,
     profiles_dirty: bool,
-    /// profiles.json write time after our own last load/save; a newer one
-    /// means a preset changed on disk (e.g. «SELECT» in Dota).
-    profiles_seen: Option<std::time::SystemTime>,
+    profiles_retry_at: Option<Instant>,
+    applied_dota_path: String,
     view: View,
     /// Slot opened on the hero screen.
     hero_slot: Option<String>,
@@ -254,9 +256,8 @@ pub struct LauncherApp {
     pending_preview: Option<PreviewRequest>,
     /// Files attached by the user, per item id.
     custom: config::CustomFiles,
-    /// Cached Dota 2 gem socket textures (`gem_color`, `gem_color_mask`, `gem_animation`, `gem_effect`)
-    /// keyed by `dota_path`.
-    gem_textures: Option<(String, Option<GemTextures>)>,
+    /// Cached gem socket textures keyed by `dota_path` (failures back off and stop after a few retries).
+    gem_textures: Option<(String, Result<GemTextures, (Instant, u32)>)>,
     /// Running catalog refresh (gencatalog), if any.
     catalog_job: Option<Receiver<Result<String, String>>>,
     /// First-start catalog setup was started.
@@ -265,9 +266,9 @@ pub struct LauncherApp {
     catalog_outdated: Option<String>,
     /// Override folder currently mounted in gameinfo.gi.
     mounted_mod_dir: PathBuf,
-    /// The Heroes tab's sets of one hero, as cards: (hero, persona, sets loaded,
-    /// catalog size) -> (card, members). Worked out once, not every frame.
-    hero_sets: Option<((String, bool, usize, usize), Vec<(Skin, Vec<String>)>)>,
+    /// The Heroes tab's sets of one hero, as cards: (hero, persona, bundles version,
+    /// catalog revision) -> (card, members). Worked out once, not every frame.
+    hero_sets: Option<((String, bool, u64, u64), Vec<(Skin, Vec<String>)>)>,
     /// Letters typed on the hero picker (type-to-find) and when the last one came.
     hero_typed: String,
     hero_typed_at: Instant,
@@ -281,8 +282,6 @@ pub struct LauncherApp {
     /// Focus the top-bar search input on the next frame (Ctrl+F).
     focus_search: bool,
     fs_probe: FsProbeCache,
-    /// Throttles `profiles.json` mtime checks in `update()`.
-    profiles_poll: Instant,
     /// Monotonic counter incremented when `self.catalog` is reloaded.
     catalog_rev: u64,
     /// Cached present rarities for the current catalog revision.
@@ -317,7 +316,7 @@ struct HeroPreviewInput {
     persona: bool,
     dota_path: String,
     profile: Profile,
-    catalog_size: usize,
+    catalog_rev: u64,
 }
 
 impl LauncherApp {
@@ -370,6 +369,7 @@ impl LauncherApp {
                 let _ = config::save_profiles(&profiles);
             }
         }
+        assign_profile_ids(&mut profiles);
         let active = config.active_profile.min(profiles.len().saturating_sub(1));
 
         let no_icons = !catalog.skins.is_empty() && catalog.skins.iter().all(|s| s.icon.is_none());
@@ -400,19 +400,31 @@ impl LauncherApp {
             }
         }
 
+        let catalog = Arc::new(catalog);
+        let store = Arc::new(crate::profile_ops::SharedStore::new(
+            profiles.clone(),
+            active,
+            Arc::clone(&catalog),
+            assets.clone(),
+            config.clone(),
+        ));
         crate::card::remove_legacy_companion();
         // «SELECT» in Dota puts an item on (memory mode)
-        crate::card::start(cc.egui_ctx.clone());
+        crate::card::start(cc.egui_ctx.clone(), Arc::clone(&store));
         // style names of items (style switcher on the cards)
-        crate::styles::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
+        crate::styles::load_in_background(config.dota_path.clone(), cc.egui_ctx.clone());
         // item sets (the Heroes tab's "Sets" tile)
-        crate::bundles::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
+        crate::bundles::load_in_background(config.dota_path.clone(), cc.egui_ctx.clone());
         // per-ability cosmetic effects (the Heroes tab's "Ability Effects" tile)
-        crate::ability_fx::load_in_background(config::load_config().dota_path, cc.egui_ctx.clone());
+        crate::ability_fx::load_in_background(config.dota_path.clone(), cc.egui_ctx.clone());
 
         // The launcher always opens on the Heroes tab (last hero is restored).
         let view = View::Heroes;
-        let hero_filter = config.ui_hero.clone();
+        let hero_filter = if config.ui_hero == NO_HERO || config.ui_hero == NO_HERO_CONFIG {
+            NO_HERO.to_string()
+        } else {
+            config.ui_hero.clone()
+        };
 
 
         let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone()));
@@ -420,6 +432,7 @@ impl LauncherApp {
         let fs_probe = FsProbeCache::new(config.dota_path.clone(), initial_has_dota);
         let initial_rarities = (0, present_rarities(&catalog));
 
+        let applied_dota_path = config.dota_path.clone();
         Self {
             assets,
             catalog,
@@ -427,6 +440,8 @@ impl LauncherApp {
             config,
             profiles,
             active,
+            store,
+            store_rev: 0,
             icons,
             filters: FilterState::new(hero_filter),
             status,
@@ -434,7 +449,8 @@ impl LauncherApp {
             job: None,
             modals: ModalState::default(),
             profiles_dirty: false,
-            profiles_seen: config::profiles_modified(),
+            profiles_retry_at: None,
+            applied_dota_path,
             view,
             hero_slot: None,
             hero_persona: false,
@@ -470,7 +486,6 @@ impl LauncherApp {
             heroes_only_equipped: false,
             focus_search: false,
             fs_probe,
-            profiles_poll: Instant::now(),
             catalog_rev: 0,
             cached_rarities: initial_rarities,
             catalog_cache: None,
@@ -488,9 +503,12 @@ impl LauncherApp {
                     if !self.config.favorites.remove(&id) {
                         self.config.favorites.insert(id);
                     }
-                    let _ = config::save_config(&self.config);
+                    let _ = self.persist_config();
                 }
-                CardAction::Files => self.modals.files_window = Some(id),
+                CardAction::Files => {
+                    let donor_draft = self.config.override_targets.get(&id).cloned().unwrap_or_default();
+                    self.modals.active = Some(ActiveModal::Files { id, donor_draft });
+                }
                 CardAction::Style(n) => self.set_style(&id, n),
                 CardAction::Gem => {
                     self.open_gems_dialog(id, None);
@@ -520,7 +538,10 @@ impl LauncherApp {
                 list.retain(|x| x.to != f.to || x.from != f.from);
                 list.push(f.clone());
             }
-            self.catalog.merge_custom(&self.custom);
+            Arc::make_mut(&mut self.catalog).merge_custom(&self.custom);
+            self.store.set_catalog(Arc::clone(&self.catalog), self.assets.clone());
+            self.catalog_rev = self.catalog_rev.wrapping_add(1);
+            self.catalog_cache = None;
             if let Err(e) = config::save_custom_files(&self.custom) {
                 self.set_status(StatusKind::Error, e);
                 return;
@@ -543,8 +564,11 @@ impl LauncherApp {
                 self.custom.remove(id);
             }
         }
-        if let Some(skin) = self.catalog.skins.iter_mut().find(|s| s.id == id) {
+        if let Some(skin) = Arc::make_mut(&mut self.catalog).skins.iter_mut().find(|s| s.id == id) {
             skin.files.retain(|f| f != file);
+            self.store.set_catalog(Arc::clone(&self.catalog), self.assets.clone());
+            self.catalog_rev = self.catalog_rev.wrapping_add(1);
+            self.catalog_cache = None;
         }
         attach::remove_copy(file);
         let _ = config::save_custom_files(&self.custom);
@@ -628,11 +652,10 @@ impl LauncherApp {
             self.set_status(StatusKind::Error, err);
         }
         if let Some(exe) = restart_exe {
-            let _ = config::save_config(&self.config);
             if self.profiles_dirty {
-                let _ = config::save_profiles(&self.profiles);
-                self.profiles_dirty = false;
+                let _ = self.flush_profiles();
             }
+            let _ = self.persist_config();
             crate::win::release_single_instance();
             match std::process::Command::new(&exe).spawn() {
                 Ok(_) => {
@@ -673,7 +696,7 @@ impl LauncherApp {
             Ok(_) => {
                 if let Some(build) = config::dota_build_id(&self.config.dota_path) {
                     self.config.catalog_build = build;
-                    let _ = config::save_config(&self.config);
+                    let _ = self.persist_config();
                 }
                 self.catalog_outdated = None;
                 self.reload_catalog(ctx);
@@ -697,31 +720,139 @@ impl LauncherApp {
     }
 
     fn set_active(&mut self, i: usize) {
-        self.ensure_profiles_non_empty();
-        let clamped = clamp_profile_index(i, self.profiles.len());
-        self.active = clamped;
-        self.config.active_profile = clamped;
-        let _ = config::save_config(&self.config);
+        if self.profiles_dirty {
+            if let Err(e) = self.flush_profiles() {
+                self.set_status(StatusKind::Error, e);
+                return;
+            }
+        }
+        let fallback_name = crate::tr!("Основной", "Main").to_string();
+        self.mutate_profiles_atomic(true, |profiles, active, _| {
+            let mut changed = false;
+            if profiles.is_empty() {
+                profiles.push(Profile {
+                    id: config::next_profile_id(),
+                    name: fallback_name,
+                    ..Default::default()
+                });
+                changed = true;
+            }
+            *active = crate::profile_ops::clamp_index(i, profiles.len());
+            ((), changed)
+        });
     }
 
-    fn ensure_profiles_non_empty(&mut self) {
-        if self.profiles.is_empty() {
-            self.profiles.push(Profile {
-                name: crate::tr!("Основной", "Main").to_string(),
-                ..Default::default()
-            });
-            self.active = 0;
-            self.profiles_dirty = true;
-        } else if self.active >= self.profiles.len() {
-            self.active = self.profiles.len() - 1;
+    pub(super) fn persist_config(&self) -> Result<(), String> {
+        self.store.set_config(self.config.clone());
+        config::save_config(&self.config)
+    }
+
+    fn apply_store_snapshot(&mut self, mut snap: crate::profile_ops::StoreSnapshot, persist_active: bool) {
+        assign_profile_ids(&mut snap.profiles);
+        self.profiles = snap.profiles;
+        self.active = clamp_profile_index(snap.active, self.profiles.len());
+        self.store_rev = snap.rev;
+        if persist_active && self.config.active_profile != self.active {
+            self.config.active_profile = self.active;
+            let _ = self.persist_config();
         }
+    }
+
+    /// Runs a UI profile-list mutation directly under `SharedStore`'s lock so background
+    /// in-game picks are never overwritten and `profiles.json` persists before `config.json`.
+    pub(super) fn mutate_profiles_atomic<T, F>(&mut self, persist_active: bool, f: F) -> Option<T>
+    where
+        F: FnOnce(&mut Vec<Profile>, &mut usize, &Catalog) -> (T, bool),
+    {
+        match self.store.update_profiles(f) {
+            Ok((val, snap)) => {
+                self.apply_store_snapshot(snap, persist_active);
+                self.profiles_dirty = false;
+                self.profiles_retry_at = None;
+                Some(val)
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                None
+            }
+        }
+    }
+
+    /// Runs a UI mutation against the active profile under `SharedStore`'s lock.
+    pub(super) fn mutate_active_atomic<T, F>(&mut self, f: F) -> Option<T>
+    where
+        F: FnOnce(&mut Profile, &Catalog) -> (T, bool),
+    {
+        let fallback_name = crate::tr!("Основной", "Main").to_string();
+        self.mutate_profiles_atomic(false, |profiles, active, catalog| {
+            let mut ensured = false;
+            if profiles.is_empty() {
+                profiles.push(Profile {
+                    id: config::next_profile_id(),
+                    name: fallback_name,
+                    ..Default::default()
+                });
+                *active = 0;
+                ensured = true;
+            }
+            let idx = clamp_profile_index(*active, profiles.len());
+            *active = idx;
+            let (val, changed) = f(&mut profiles[idx], catalog);
+            (val, changed || ensured)
+        })
+    }
+
+    fn flush_profiles(&mut self) -> Result<(), String> {
+        match self.store.replace_profiles(self.store_rev, &self.profiles, self.active) {
+            Ok(rev) => {
+                self.store_rev = rev;
+                self.profiles_dirty = false;
+                self.profiles_retry_at = None;
+                Ok(())
+            }
+            Err(crate::profile_ops::ReplaceError::Conflict(snap)) => {
+                self.apply_store_snapshot(snap, false);
+                self.profiles_dirty = false;
+                self.profiles_retry_at = None;
+                Err(crate::tr!("Пресет изменился из игры, повторите действие.", "Preset changed from the game, please retry.").into())
+            }
+            Err(crate::profile_ops::ReplaceError::Persist(e)) => {
+                self.profiles_dirty = true;
+                self.profiles_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) fn sync_store_from_bg(&mut self) {
+        if self.profiles_dirty {
+            return;
+        }
+        if let Some(snap) = self.store.snapshot_if_changed(self.store_rev) {
+            let changed = !snap.profiles.is_empty() && snap.profiles != self.profiles;
+            self.apply_store_snapshot(snap, false);
+            if changed {
+                self.set_status(StatusKind::Ok, crate::tr!("Пресет изменён из игры.", "Preset changed from the game."));
+            }
+        }
+    }
+
+    pub(super) fn profile_index_by_id(&self, id: u64) -> Option<usize> {
+        self.profiles.iter().position(|p| p.id == id)
     }
 
     fn refresh_fs_probes(&mut self, ctx: &egui::Context) {
         let had_dota = self.fs_probe.has_dota;
         self.fs_probe.refresh(&self.config.dota_path);
         if !had_dota && self.fs_probe.has_dota {
+            crate::styles::reset();
+            crate::styles::load_in_background(self.config.dota_path.clone(), ctx.clone());
+            crate::bundles::reset();
+            crate::bundles::load_in_background(self.config.dota_path.clone(), ctx.clone());
             crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
+            if self.gem_textures.as_ref().is_some_and(|(_, s)| s.is_err()) {
+                self.gem_textures = None;
+            }
         }
     }
 
@@ -744,18 +875,6 @@ impl LauncherApp {
             .unwrap_or_else(|| FALLBACK.get_or_init(Profile::default))
     }
 
-    pub(super) fn active_profile_mut(&mut self) -> &mut Profile {
-        self.ensure_profiles_non_empty();
-        let idx = self.active_index();
-        &mut self.profiles[idx]
-    }
-
-    fn active_profile_and_catalog_mut(&mut self) -> (&mut Profile, &Catalog) {
-        self.ensure_profiles_non_empty();
-        let idx = self.active_index();
-        (&mut self.profiles[idx], &self.catalog)
-    }
-
     fn selected_ids(&self) -> BTreeSet<String> {
         self.active_profile().skins.iter().cloned().collect()
     }
@@ -763,95 +882,61 @@ impl LauncherApp {
     /// Puts a whole set on (replacing the items of the same slots), or takes it
     /// off when every piece is worn already.
     fn wear_set(&mut self, name: &str, members: &[String]) {
-        let (profile, catalog) = self.active_profile_and_catalog_mut();
-        let removed = if members.iter().all(|m| profile.skins.contains(m)) {
-            profile.skins.retain(|id| !members.contains(id));
-            true
-        } else {
-            let items: Vec<&Skin> = catalog.skins.iter().filter(|s| members.contains(&s.id)).collect();
-            crate::picks::wear(profile, catalog, &items);
-            false
+        let Some(removed) = self.mutate_active_atomic(|profile, catalog| {
+            if members.iter().all(|m| profile.skins.contains(m)) {
+                let before = profile.skins.len();
+                profile.skins.retain(|id| !members.contains(id));
+                (true, profile.skins.len() != before)
+            } else {
+                let items: Vec<&Skin> = catalog.skins.iter().filter(|s| members.contains(&s.id)).collect();
+                let changed = crate::picks::wear(profile, catalog, &items);
+                (false, changed)
+            }
+        }) else {
+            return;
         };
         if removed {
             self.set_status(StatusKind::Ok, crate::trf!("Набор «{name}» снят", "Set “{name}” taken off"));
         } else {
             self.set_status(StatusKind::Ok, crate::trf!("Надет набор «{name}»: предметов {}", "Set “{name}” put on: {} items", members.len()));
         }
-        self.profiles_dirty = true;
     }
 
     /// Adds or removes an item; adding replaces items of the same hero and slot.
     fn toggle_skin(&mut self, id: &str) {
-        self.profiles_dirty = true;
-        let (profile, catalog) = self.active_profile_and_catalog_mut();
-        if let Some(pos) = profile.skins.iter().position(|s| s == id) {
-            profile.skins.remove(pos);
-            return;
-        }
-
-        let mut replaced: Vec<String> = Vec::new();
-        if let Some(new_skin) = catalog.get(id) {
-            if catalog::is_persona_slot(&new_skin.slot) {
-                for h in new_skin.hero_names() {
-                    profile
-                        .persona_items
-                        .remove(&catalog::persona_item_key(h, &new_skin.slot));
-                }
+        if let Some(crate::profile_ops::ToggleOutcome::Added { replaced }) =
+            self.mutate_active_atomic(|profile, catalog| (crate::profile_ops::toggle_skin(profile, catalog, id), true))
+        {
+            if !replaced.is_empty() {
+                self.set_status(
+                    StatusKind::Ok,
+                    crate::trf!("Заменено: {}", "Replaced: {}", replaced.join(", ")),
+                );
             }
-            profile.skins.retain(|other_id| {
-                let other = catalog.get(other_id);
-                match other {
-                    Some(o) if new_skin.conflicts_with(o) => {
-                        replaced.push(o.name.clone());
-                        false
-                    }
-                    _ => true,
-                }
-            });
-        }
-        profile.skins.push(id.to_string());
-
-        if !replaced.is_empty() {
-            self.set_status(
-                StatusKind::Ok,
-                crate::trf!("Заменено: {}", "Replaced: {}", replaced.join(", ")),
-            );
         }
     }
 
     /// Equips or removes a regular hero item inside a persona slot (Automaton `CanEquipFromSlotType`),
     /// independently of the hero's classic loadout.
     fn toggle_persona_item(&mut self, hero: &str, persona_slot: &str, id: &str) {
-        self.profiles_dirty = true;
-        let key = catalog::persona_item_key(hero, persona_slot);
-        let (profile, catalog) = self.active_profile_and_catalog_mut();
-        if profile.persona_items.get(&key).is_some_and(|cur| cur == id) {
-            profile.persona_items.remove(&key);
-            return;
-        }
-        // Clear any native item in the same persona slot from `profile.skins`.
-        profile.skins.retain(|other_id| {
-            !catalog
-                .skins
-                .iter()
-                .any(|s| s.id == *other_id && s.slot == persona_slot && s.fits_hero(hero))
+        self.mutate_active_atomic(|profile, catalog| {
+            crate::profile_ops::toggle_persona_item(profile, catalog, hero, persona_slot, id);
+            ((), true)
         });
-        profile.persona_items.insert(key, id.to_string());
     }
 
     /// Chosen style of an item (and of its set's worn pieces) in the active preset.
     fn set_style(&mut self, id: &str, style: u32) {
-        let Some(skin) = self.catalog.get(id) else { return };
-        let name = skin.name.clone();
-        let (profile, catalog) = self.active_profile_and_catalog_mut();
-        let worn: Vec<String> = catalog
-            .skins
-            .iter()
-            .filter(|s| profile.skins.contains(&s.id))
-            .map(|s| s.name.clone())
-            .collect();
-        crate::styles::set(&mut profile.styles, &name, style, &worn);
-        self.profiles_dirty = true;
+        let Some(name) = self.catalog.get(id).map(|s| s.name.clone()) else { return };
+        if self
+            .mutate_active_atomic(|profile, catalog| {
+                let changed = crate::profile_ops::set_styles(profile, catalog, [name.as_str()], style, false);
+                ((), changed)
+            })
+            .is_none()
+        {
+            return;
+        }
         let styles = crate::styles::of(&name);
         if let Some(n) = styles.get(style as usize) {
             let msg = if self.config.memory_swap {
@@ -865,178 +950,73 @@ impl LauncherApp {
 
     /// Chosen prismatic gem of an item in the active preset (`None` = item's own default colour).
     fn set_gem(&mut self, id: &str, color: Option<&str>) {
-        let Some(skin) = self.catalog.get(id) else { return };
-        let name = skin.name.clone();
-        let hero = skin.hero.clone();
-        let same_hero_keys: Vec<String> = self
-            .catalog
-            .skins
-            .iter()
-            .filter(|s| !hero.is_empty() && hero != NO_HERO && s.hero == hero)
-            .flat_map(|s| [s.id.clone(), s.name.clone()])
-            .collect();
-        let profile = self.active_profile_mut();
-        // Keep one active prismatic colour per hero so `gems::lines` always applies the latest pick.
-        for k in &same_hero_keys {
-            profile.gems.remove(k);
-        }
-        profile.gems.remove(id);
-        profile.gems.remove(&name);
-        if let Some(c) = color.map(str::trim).filter(|c| !c.is_empty()) {
-            profile.gems.insert(id.to_string(), c.to_string());
-        }
-        self.profiles_dirty = true;
-    }
-
-    /// Ensures a catalog item is equipped in the active preset when socketing a gem into it.
-    fn ensure_item_selected(&mut self, id: &str) {
-        if id.starts_with(crate::gems::HERO_KEY_PREFIX) {
-            return;
-        }
-        if !self.active_profile().skins.iter().any(|s| s == id) {
-            self.toggle_skin(id);
-        }
+        self.mutate_active_atomic(|profile, catalog| {
+            let changed = crate::profile_ops::set_prismatic_gem(profile, catalog, id, color);
+            ((), changed)
+        });
     }
 
     fn toggle_kinetic_gem(&mut self, target_id: &str, hero_name: &str, kinetic_id: u32) {
-        let is_hero_ctx = !hero_name.is_empty() && hero_name != NO_HERO;
-        // If this kinetic gem is already active anywhere on this hero, remove it cleanly.
-        let mut removed = false;
-        let hero_skin_keys: Vec<String> = if is_hero_ctx {
-            self.catalog
-                .skins
-                .iter()
-                .filter(|s| s.fits_hero(hero_name))
-                .flat_map(|s| [s.id.clone(), s.name.clone()])
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let profile = self.active_profile_mut();
-        let keys_to_check: Vec<String> = profile
-            .kinetic_gems
-            .keys()
-            .filter(|k| {
-                *k == target_id
-                    || (is_hero_ctx
-                        && (crate::gems::parse_hero_key(k).is_some_and(|(h, _)| h == hero_name)
-                            || hero_skin_keys.iter().any(|sk| sk == *k)))
-            })
-            .cloned()
-            .collect();
-        for k in keys_to_check {
-            if let Some(list) = profile.kinetic_gems.get_mut(&k) {
-                let before = list.len();
-                list.retain(|&id| id != kinetic_id);
-                if list.len() != before {
-                    removed = true;
-                }
-                if list.is_empty() {
-                    profile.kinetic_gems.remove(&k);
-                }
-            }
-        }
-        if !removed {
-            let entry = profile
-                .kinetic_gems
-                .entry(target_id.to_string())
-                .or_default();
-            if !entry.contains(&kinetic_id) {
-                entry.push(kinetic_id);
-            }
-            self.ensure_item_selected(target_id);
-        }
-        self.profiles_dirty = true;
+        self.mutate_active_atomic(|profile, catalog| {
+            crate::profile_ops::toggle_kinetic_gem(profile, catalog, target_id, hero_name, kinetic_id);
+            ((), true)
+        });
     }
 
     fn clear_kinetic_gems(&mut self, target_id: &str, hero_name: &str) {
-        let is_hero_ctx = !hero_name.is_empty() && hero_name != NO_HERO;
-        let hero_skin_keys: std::collections::HashSet<String> = if is_hero_ctx {
-            self.catalog
-                .skins
-                .iter()
-                .filter(|s| s.fits_hero(hero_name))
-                .flat_map(|s| [s.id.clone(), s.name.clone()])
-                .collect()
-        } else {
-            Default::default()
-        };
-        let profile = self.active_profile_mut();
-        let before = profile.kinetic_gems.len();
-        profile.kinetic_gems.retain(|k, _| {
-            k != target_id
-                && !(is_hero_ctx
-                    && (crate::gems::parse_hero_key(k).is_some_and(|(h, _)| h == hero_name)
-                        || hero_skin_keys.contains(k)))
+        self.mutate_active_atomic(|profile, catalog| {
+            let changed = crate::profile_ops::clear_kinetic_gems(profile, catalog, Some(target_id), hero_name);
+            ((), changed)
         });
-        if profile.kinetic_gems.len() != before {
-            self.profiles_dirty = true;
-        }
     }
 
     fn set_ethereal_gem(&mut self, target_id: &str, effect: Option<u32>) {
-        match effect {
-            Some(eff_id) => {
-                let prev_color = self
-                    .active_profile()
-                    .ethereal_gems
-                    .get(target_id)
-                    .and_then(|p| p.color.clone());
-                let target = if let Some((_, slot_opt)) = crate::gems::parse_hero_key(target_id) {
-                    match slot_opt {
-                        Some(s) => config::EtherealTarget::Slot(s.to_string()),
-                        None => config::EtherealTarget::Hero,
-                    }
-                } else {
-                    let is_wearable = self
-                        .catalog
-                        .skins
-                        .iter()
-                        .find(|s| s.id == target_id)
-                        .is_some_and(|s| crate::schema::wearable_slot(&s.slot) && s.model.is_some());
-                    if is_wearable {
-                        config::EtherealTarget::Item
-                    } else {
-                        config::EtherealTarget::Hero
-                    }
-                };
-                let keep_color = crate::gamedata::cached()
-                    .is_some_and(|gd| gd.ethereal_gems.iter().find(|e| e.id == eff_id).is_some_and(|e| e.colorable));
-                self.active_profile_mut().ethereal_gems.insert(
-                    target_id.to_string(),
-                    config::EtherealPick {
-                        effect: eff_id,
-                        color: if keep_color { prev_color } else { None },
-                        target,
-                    },
-                );
-                self.ensure_item_selected(target_id);
-            }
-            None => {
-                self.active_profile_mut().ethereal_gems.remove(target_id);
-            }
-        }
-        self.profiles_dirty = true;
+        let gd = crate::gamedata::cached();
+        let keep_color = effect.is_some_and(|e| crate::profile_ops::is_ethereal_colorable(gd.as_deref(), e));
+        self.mutate_active_atomic(|profile, catalog| {
+            crate::profile_ops::set_ethereal_gem(profile, catalog, target_id, effect, keep_color);
+            ((), true)
+        });
     }
 
     fn set_ethereal_color(&mut self, target_id: &str, color: Option<String>) {
-        if let Some(pick) = self.active_profile_mut().ethereal_gems.get_mut(target_id) {
-            pick.color = color.filter(|s| !s.trim().is_empty());
-            self.profiles_dirty = true;
-        }
+        self.mutate_active_atomic(|profile, catalog| {
+            let changed = crate::profile_ops::set_ethereal_color(profile, catalog, target_id, color);
+            ((), changed)
+        });
+    }
+
+    pub(super) fn on_language_changed(&mut self, ctx: &egui::Context) {
+        Arc::make_mut(&mut self.catalog).rebuild_localized();
+        self.store.set_catalog(Arc::clone(&self.catalog), self.assets.clone());
+        self.catalog_rev = self.catalog_rev.wrapping_add(1);
+        self.catalog_cache = None;
+        self.hero_sets = None;
+        crate::styles::reset();
+        crate::styles::load_in_background(self.config.dota_path.clone(), ctx.clone());
+        crate::bundles::reset();
+        crate::bundles::load_in_background(self.config.dota_path.clone(), ctx.clone());
     }
 
     fn reload_catalog(&mut self, ctx: &egui::Context) {
         let (assets, mut catalog, error) = load_catalog_with_fallback();
         catalog.merge_custom(&self.custom);
         self.assets = assets;
-        self.catalog = catalog;
+        self.catalog = Arc::new(catalog);
+        self.store.set_catalog(Arc::clone(&self.catalog), self.assets.clone());
         self.catalog_rev = self.catalog_rev.wrapping_add(1);
         self.cached_rarities = (self.catalog_rev, present_rarities(&self.catalog));
         self.catalog_cache = None;
+        self.hero_sets = None;
         self.hero_preview_input = None;
+        self.gem_textures = None;
+        self.applied_dota_path = self.config.dota_path.clone();
         self.catalog_error = error;
         self.icons = IconLoader::new(ctx, vpk::game_dir_from_exe(&self.config.dota_path));
+        crate::styles::reset();
+        crate::styles::load_in_background(self.config.dota_path.clone(), ctx.clone());
+        crate::bundles::reset();
+        crate::bundles::load_in_background(self.config.dota_path.clone(), ctx.clone());
         crate::ability_fx::reset();
         crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
         match self.catalog_error.clone() {
@@ -1084,9 +1064,8 @@ impl LauncherApp {
                 }
             }
         }
-        let profiles = config::save_profiles(&self.profiles);
-        self.profiles_seen = config::profiles_modified();
-        let cfg = config::save_config(&self.config);
+        let profiles = if self.profiles_dirty { self.flush_profiles() } else { Ok(()) };
+        let cfg = self.persist_config();
         match (profiles, cfg) {
             (Ok(_), Ok(_)) => self.set_status(StatusKind::Ok, crate::tr!("Пресеты и настройки сохранены.", "Presets and settings saved.")),
             (Err(e), _) | (_, Err(e)) => self.set_status(StatusKind::Error, e),
@@ -1107,7 +1086,10 @@ impl LauncherApp {
         if self.job.is_some() {
             return;
         }
-        let _ = config::save_config(&self.config);
+        if self.profiles_dirty {
+            let _ = self.flush_profiles();
+        }
+        let _ = self.persist_config();
         let will_launch = !self.running() || restart;
         self.hide_after_job = self.config.minimize_to_tray_on_launch && will_launch;
         self.job = Some(job::spawn(self.build_plan(restart), ctx.clone()));
@@ -1135,7 +1117,7 @@ impl LauncherApp {
         if state.safe_to_close() {
             self.start_job(ctx, true);
         } else if state == gsi::GameState::Unknown {
-            self.modals.confirm_restart = true;
+            self.modals.active = Some(ActiveModal::ConfirmRestart);
         } else {
             self.set_status(
                 StatusKind::Warn,
@@ -1796,7 +1778,7 @@ impl LauncherApp {
                                             tex: tex.as_ref(),
                                             w: card_w,
                                             can_3d,
-                                            styles,
+                                            styles: &styles,
                                             style,
                                             gem: &gem_badge,
                                             gem_textures: gem_textures.as_ref(),
@@ -1840,6 +1822,7 @@ impl eframe::App for LauncherApp {
         if ctx.input(|i| i.focused) {
             crate::tray::set_window_hidden(false);
         }
+        self.sync_store_from_bg();
         self.refresh_fs_probes(ctx);
         self.poll_job(ctx);
         self.first_start_setup(ctx);
@@ -1851,7 +1834,12 @@ impl eframe::App for LauncherApp {
         }
         // the sidebar runs the window's full height; the content panel floats in
         // what is left, above the status line
+        let prev_view = self.view;
         self.side_panel(ctx);
+        if prev_view == View::Settings && self.view != View::Settings && self.config.dota_path != self.applied_dota_path {
+            let _ = self.persist_config();
+            self.reload_catalog(ctx);
+        }
         self.status_bar(ctx);
         let free = ctx.available_rect();
         let panel = Rect::from_min_max(
@@ -1888,33 +1876,20 @@ impl eframe::App for LauncherApp {
             }
         }
 
-        // Remember the hero for the next start.
-        if self.config.ui_hero != self.filters.hero {
-            self.config.ui_hero = self.filters.hero.clone();
-            let _ = config::save_config(&self.config);
+        // Remember the hero for the next start (without persisting NUL bytes for the sentinel).
+        let stored_hero = if self.filters.hero == NO_HERO {
+            NO_HERO_CONFIG
+        } else {
+            self.filters.hero.as_str()
+        };
+        if self.config.ui_hero != stored_hero {
+            self.config.ui_hero = stored_hero.to_string();
+            let _ = self.persist_config();
         }
 
-        // In-game picks change presets through profiles.json.
-        if self.profiles_dirty {
-            self.profiles_dirty = false;
-            if let Err(e) = config::save_profiles(&self.profiles) {
+        if self.profiles_dirty && self.profiles_retry_at.is_none_or(|t| Instant::now() >= t) {
+            if let Err(e) = self.flush_profiles() {
                 self.set_status(StatusKind::Error, e);
-            }
-            self.profiles_seen = config::profiles_modified();
-            self.profiles_poll = Instant::now();
-        } else if self.profiles_poll.elapsed() >= Duration::from_millis(250) {
-            self.profiles_poll = Instant::now();
-            let modified = config::profiles_modified();
-            if modified != self.profiles_seen {
-                self.profiles_seen = modified;
-                let fresh = config::load_profiles();
-                if !fresh.is_empty() && fresh != self.profiles {
-                    self.profiles = fresh;
-                    if self.active >= self.profiles.len() {
-                        self.active = self.profiles.len() - 1;
-                    }
-                    self.set_status(StatusKind::Ok, crate::tr!("Пресет изменён из игры.", "Preset changed from the game."));
-                }
             }
         }
         let hidden_or_min = crate::tray::is_window_hidden()
@@ -1933,9 +1908,9 @@ impl eframe::App for LauncherApp {
             tray.shutdown();
         }
         if self.profiles_dirty {
-            let _ = config::save_profiles(&self.profiles);
+            let _ = self.flush_profiles();
         }
-        let _ = config::save_config(&self.config);
+        let _ = self.persist_config();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1963,6 +1938,17 @@ fn present_rarities(catalog: &Catalog) -> Vec<String> {
         }
     }
     out
+}
+
+/// Ensures every profile has a unique non-zero ephemeral ID for stable UI widget keys.
+fn assign_profile_ids(profiles: &mut [Profile]) {
+    let mut seen = std::collections::HashSet::with_capacity(profiles.len());
+    for p in profiles {
+        if p.id == 0 || !seen.insert(p.id) {
+            p.id = config::next_profile_id();
+            seen.insert(p.id);
+        }
+    }
 }
 
 /// Returns the new Dota build id when `items_game.txt` changed since the last catalog refresh.

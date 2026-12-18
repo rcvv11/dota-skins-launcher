@@ -25,14 +25,31 @@ impl LauncherApp {
             _ if supports_prismatic => GemTab::Prismatic,
             _ => GemTab::Ethereal,
         };
-        self.modals.gem_window = Some(target_id);
+        self.modals.active = Some(ActiveModal::Gem(target_id));
         self.modals.gem_search.clear();
     }
 
     pub(crate) fn ensure_gem_textures(&mut self, ctx: &egui::Context) -> Option<GemTextures> {
-        if self.gem_textures.as_ref().is_some_and(|(p, _)| *p == self.config.dota_path) {
-            return self.gem_textures.as_ref().and_then(|(_, t)| t.clone());
-        }
+        const MAX_RETRIES: u32 = 4;
+        let prev_fails = if let Some((path, state)) = &self.gem_textures {
+            if *path == self.config.dota_path {
+                match state {
+                    Ok(tex) => return Some(tex.clone()),
+                    Err((_, fails)) if *fails >= MAX_RETRIES => return None,
+                    Err((failed_at, fails)) => {
+                        let backoff = Duration::from_secs((5u64 * 3u64.pow(fails.saturating_sub(1).min(3))).min(120));
+                        if failed_at.elapsed() < backoff {
+                            return None;
+                        }
+                        *fails
+                    }
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let loaded = crate::vpk::game_dir_from_exe(&self.config.dota_path).and_then(|dir| {
             let load_one = |vpk_path: &str, name: &str| -> Option<egui::TextureHandle> {
                 let blob = crate::vpk::read_file(&dir, vpk_path).ok()??;
@@ -57,12 +74,16 @@ impl LauncherApp {
                 gem_stat_empty,
             })
         });
-        self.gem_textures = Some((self.config.dota_path.clone(), loaded.clone()));
+        let entry = match &loaded {
+            Some(tex) => Ok(tex.clone()),
+            None => Err((Instant::now(), prev_fails.saturating_add(1))),
+        };
+        self.gem_textures = Some((self.config.dota_path.clone(), entry));
         loaded
     }
 
     pub(super) fn gem_dialog(&mut self, ctx: &egui::Context) {
-        let Some(target_id) = self.modals.gem_window.clone() else { return };
+        let Some(ActiveModal::Gem(target_id)) = self.modals.active.clone() else { return };
         let gem_tex = self.ensure_gem_textures(ctx);
 
         let skin_opt = self.catalog.get(&target_id).cloned();
@@ -72,7 +93,7 @@ impl LauncherApp {
         } else if let Some((ref h, _)) = parsed_hero_key {
             h.clone()
         } else {
-            self.modals.gem_window = None;
+            self.modals.active = None;
             return;
         };
 
@@ -138,7 +159,11 @@ impl LauncherApp {
             cur_kinetics.extend(ids.iter().copied());
         }
 
-        let cur_ethereal = profile.ethereal_gems.get(&target_id).cloned();
+        let cur_ethereal = profile
+            .ethereal_gems
+            .get(&target_id)
+            .or_else(|| skin_opt.as_ref().and_then(|s| profile.ethereal_gems.get(&s.name)))
+            .cloned();
 
         // Keep `self.modals.gem_tab` valid for the current target.
         let mut active_tab = self.modals.gem_tab;
@@ -168,6 +193,11 @@ impl LauncherApp {
             crate::tr!("Самоцветы", "Gems").to_string()
         };
 
+        let screen = ctx.screen_rect();
+        let default_pos = egui::pos2(
+            (screen.center().x - 330.0).max(screen.min.x + 12.0),
+            (screen.center().y - 280.0).max(screen.min.y + 12.0),
+        );
         egui::Window::new(title)
             .id(egui::Id::new("dsl_gems_modal"))
             .open(&mut open)
@@ -176,7 +206,7 @@ impl LauncherApp {
             .default_width(660.0)
             .min_width(500.0)
             .max_height(660.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_pos(default_pos)
             .show(ctx, |ui| {
                 if cached_gd.is_none() {
                     let msg = if self.config.dota_path.is_empty() {
@@ -574,7 +604,7 @@ impl LauncherApp {
             self.set_ethereal_color(&target_id, col_choice);
         }
         if !open {
-            self.modals.gem_window = None;
+            self.modals.active = None;
         }
     }
 }

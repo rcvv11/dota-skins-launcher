@@ -1,8 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static PROFILES_IO_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_PROFILE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_profile_id() -> u64 {
+    NEXT_PROFILE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -96,6 +102,9 @@ pub struct EtherealPick {
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct Profile {
+    /// Ephemeral per-session stable identifier used for UI widget and modal IDs.
+    #[serde(skip)]
+    pub id: u64,
     pub name: String,
     pub skins: Vec<String>,
     /// Chosen style per item id (absent = default style 0).
@@ -122,6 +131,17 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Whether the preset has no selections across items, styles, gems, ability effects, or persona slots.
+    pub fn is_empty(&self) -> bool {
+        self.skins.is_empty()
+            && self.gems.is_empty()
+            && self.kinetic_gems.is_empty()
+            && self.ethereal_gems.is_empty()
+            && self.ability_effects.is_empty()
+            && self.persona_items.is_empty()
+            && self.styles.is_empty()
+    }
+
     /// Migrates legacy item-name keys in `gems`, `kinetic_gems`, and `ethereal_gems`
     /// to canonical `skin.id` keys using `catalog`. Preserves `"hero:..."` keys and
     /// gives precedence to already-migrated `skin.id` entries.
@@ -249,11 +269,6 @@ fn profiles_file() -> PathBuf {
     app_dir().join("profiles.json")
 }
 
-/// Last write time of profiles.json (in-game picks edit presets too).
-pub fn profiles_modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(profiles_file()).and_then(|m| m.modified()).ok()
-}
-
 fn ensure_app_dir() -> Result<(), String> {
     std::fs::create_dir_all(app_dir()).map_err(|e| format!("cannot create app dir: {e}"))
 }
@@ -337,11 +352,6 @@ pub type CustomFiles = std::collections::BTreeMap<String, Vec<crate::catalog::Fi
 
 fn custom_file() -> PathBuf {
     app_dir().join("custom_files.json")
-}
-
-/// Last write time of custom_files.json.
-pub fn custom_files_modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(custom_file()).and_then(|m| m.modified()).ok()
 }
 
 /// Folder that holds the user's copies for one item.
@@ -544,5 +554,29 @@ mod tests {
         assert_eq!(p.kinetic_gems.get("1001"), Some(&vec![8, 9, 7]));
         assert_eq!(p.kinetic_gems.get("hero:Hero A"), Some(&vec![10]));
         assert!(!p.normalize_keys(&catalog));
+    }
+
+    #[test]
+    fn profile_is_empty_checks_all_selection_fields() {
+        use super::{EtherealPick, Profile};
+        assert!(Profile::default().is_empty());
+        let mut p = Profile::default();
+        p.styles.insert("a".into(), 1);
+        assert!(!p.is_empty());
+        let mut p = Profile::default();
+        p.gems.insert("a".into(), "c".into());
+        assert!(!p.is_empty());
+        let mut p = Profile::default();
+        p.kinetic_gems.insert("a".into(), vec![1]);
+        assert!(!p.is_empty());
+        let mut p = Profile::default();
+        p.ethereal_gems.insert("a".into(), EtherealPick::default());
+        assert!(!p.is_empty());
+        let mut p = Profile::default();
+        p.ability_effects.insert("h|0".into(), "1".into());
+        assert!(!p.is_empty());
+        let mut p = Profile::default();
+        p.persona_items.insert("h|w_persona_1".into(), "1".into());
+        assert!(!p.is_empty());
     }
 }

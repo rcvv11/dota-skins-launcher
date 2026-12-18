@@ -3,7 +3,8 @@
 //! chosen style of an item in `Profile::styles` (item name -> style number).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::sets::parse_tokens;
 use crate::vdf::tokenize_bytes as tokenize;
@@ -18,30 +19,59 @@ const LOCALIZATION: &[&str] = &[
 /// Item name (lowercase) -> its styles' display names, style 0 first.
 pub type Styles = HashMap<String, Vec<String>>;
 
-static STYLES: OnceLock<Styles> = OnceLock::new();
+static STYLES: RwLock<Option<Arc<Styles>>> = RwLock::new(None);
+static LOADED_FOR: Mutex<Option<(String, bool)>> = Mutex::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Styles once loaded (empty until then, or if the game was not found).
-pub fn get() -> Option<&'static Styles> {
-    STYLES.get()
+/// Styles once loaded (`None` until then, or if the game was not found).
+pub fn get() -> Option<Arc<Styles>> {
+    STYLES.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Display names of the item's styles; empty when it has fewer than two.
-pub fn of(item_name: &str) -> &'static [String] {
-    get().and_then(|s| s.get(&item_name.trim().to_lowercase())).map(Vec::as_slice).unwrap_or(&[])
+pub fn of(item_name: &str) -> Vec<String> {
+    let key = item_name.trim().to_lowercase();
+    STYLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.get(&key))
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// Starts reading the styles from the game's packs (once).
+/// Clears cached styles so the next `load_in_background` reloads for the current path and language.
+pub fn reset() {
+    let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut styles = STYLES.write().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    *loaded = None;
+    *styles = None;
+}
+
+/// Starts reading the styles from the game's packs in the background.
 pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
-    if STYLES.get().is_some() {
+    if dota_exe.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
+    let is_en = crate::i18n::is_en();
+    let key = (dota_exe.clone(), is_en);
+    let gen = {
+        let mut loaded = LOADED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.as_ref() == Some(&key) {
+            return;
+        }
+        let _styles = STYLES.write().unwrap_or_else(|e| e.into_inner());
+        *loaded = Some(key);
+        GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let _ = std::thread::Builder::new().name("styles-load".into()).spawn(move || {
         let Some(dir) = crate::vpk::game_dir_from_exe(&dota_exe) else { return };
         let Ok(table) = crate::gamedata::raw_table(&dir) else { return };
         let mut tokens = HashMap::new();
         // the UI language's file last: its text is taken first below
         let mut files: Vec<&str> = LOCALIZATION.to_vec();
-        if crate::i18n::is_en() {
+        if is_en {
             files.reverse();
         }
         let loc_set: std::collections::HashSet<&str> = files.iter().copied().collect();
@@ -52,13 +82,18 @@ pub fn load_in_background(dota_exe: String, ctx: egui::Context) {
                 }
             }
         }
-        let _ = STYLES.set(resolve(parse(&table), &tokens));
-        ctx.request_repaint();
+        let resolved = Arc::new(resolve(parse(&table), &tokens, is_en));
+        let mut styles = STYLES.write().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Ordering::SeqCst) == gen {
+            *styles = Some(resolved);
+            drop(styles);
+            ctx.request_repaint();
+        }
     });
 }
 
 /// Tokens -> texts (the token itself when it has no text).
-fn resolve(raw: HashMap<String, Vec<String>>, tokens: &HashMap<String, Vec<String>>) -> Styles {
+fn resolve(raw: HashMap<String, Vec<String>>, tokens: &HashMap<String, Vec<String>>, is_en: bool) -> Styles {
     raw.into_iter()
         .map(|(item, names)| {
             let texts = names
@@ -68,7 +103,11 @@ fn resolve(raw: HashMap<String, Vec<String>>, tokens: &HashMap<String, Vec<Strin
                     let key = n.trim_start_matches('#').to_lowercase();
                     // the last file read wins (parse_tokens appends)
                     tokens.get(&key).and_then(|t| t.last().cloned()).filter(|t| !t.is_empty()).unwrap_or_else(|| {
-                        if n.is_empty() { crate::trf!("Стиль {}", "Style {}", i + 1) } else { n }
+                        if n.is_empty() {
+                            if is_en { format!("Style {}", i + 1) } else { format!("Стиль {}", i + 1) }
+                        } else {
+                            n
+                        }
                     })
                 })
                 .collect();

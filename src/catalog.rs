@@ -28,6 +28,9 @@ pub struct HeroModel {
     pub defaults: std::collections::BTreeMap<String, String>,
 }
 
+/// Sentinel hero filter for items not bound to any hero.
+pub const NO_HERO: &str = "\u{0}general";
+
 /// Slots whose item model is the whole hero body, not a piece worn on it.
 pub const BODY_SLOTS: &[&str] = &["hero_base", "costume"];
 
@@ -256,6 +259,15 @@ impl Catalog {
                 skin.rarity = "common".into();
             }
             skin.rarity.make_ascii_lowercase();
+        }
+        catalog.rebuild_index();
+        catalog.rebuild_localized();
+        Ok(catalog)
+    }
+
+    /// Recomputes localized search text and sorted slot names after a UI language change.
+    pub fn rebuild_localized(&mut self) {
+        for skin in &mut self.skins {
             skin.search = format!(
                 "{} {} {} {} {}",
                 skin.name,
@@ -266,8 +278,7 @@ impl Catalog {
             )
             .to_lowercase();
         }
-        catalog.rebuild_index();
-        Ok(catalog)
+        self.slots_cache.sort_by(|a, b| slot_label(a).cmp(&slot_label(b)));
     }
 
     pub fn rebuild_index(&mut self) {
