@@ -77,6 +77,9 @@ fn normalize_path(path: &Path) -> Option<PathBuf> {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
+        if std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
         if parent.exists() {
             let mut base = parent
                 .canonicalize()
@@ -108,23 +111,35 @@ fn rel_folder(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
         )
     };
 
-    let clean_game = lexical_normalize(&strip_verbatim(&game)).ok_or_else(err_outside)?;
-    let clean_mod = lexical_normalize(&strip_verbatim(mod_dir)).ok_or_else(err_outside)?;
-
-    let rel = match clean_mod.strip_prefix(&clean_game) {
-        Ok(rel) => rel.to_path_buf(),
-        Err(_) => {
-            // Retry with normalized existing-ancestor paths (handles Windows casing and non-existent mod_dir).
-            let game_c = normalize_path(&game).ok_or_else(err_outside)?;
-            let mod_c = normalize_path(mod_dir).ok_or_else(err_outside)?;
-            mod_c.strip_prefix(&game_c).map_err(|_| err_outside())?.to_path_buf()
-        }
-    };
+    // Canonicalize (or resolve nearest existing ancestor) first so symlinks/junctions
+    // inside `game/` cannot bypass the containment check via a matching lexical prefix.
+    let game_c = normalize_path(&game).ok_or_else(err_outside)?;
+    let mod_c = normalize_path(mod_dir).ok_or_else(err_outside)?;
+    let rel = mod_c.strip_prefix(&game_c).map_err(|_| err_outside())?;
 
     let mut parts = Vec::new();
     for c in rel.components() {
         match c {
-            Component::Normal(seg) => parts.push(seg.to_string_lossy().replace('\\', "/")),
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(crate::tr!(
+                        "путь папки оверрайдов содержит недопустимые символы",
+                        "the overrides folder path contains invalid characters"
+                    )
+                    .into());
+                };
+                if s.is_empty()
+                    || s.chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | '"' | '{' | '}'))
+                {
+                    return Err(crate::tr!(
+                        "имя папки оверрайдов не должно содержать пробелы, кавычки, скобки или управляющие символы",
+                        "the overrides folder name must not contain whitespace, quotes, braces, or control characters"
+                    )
+                    .into());
+                }
+                parts.push(s.to_string());
+            }
             _ => return Err(err_outside()),
         }
     }
@@ -331,6 +346,21 @@ mod tests {
             rel_folder(&exe.to_string_lossy(), &game.join("sub").join("..").join("dota_skins")).as_deref(),
             Ok("dota_skins")
         );
+        // Whitespace and KV syntax characters must be rejected so gameinfo.gi cannot break.
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("my mods")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("bad{dir}")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("bad\"dir")).is_err());
+        assert!(rel_folder(&exe.to_string_lossy(), &game.join("bad\ndir")).is_err());
+
+        // If symlink creation is permitted, a link inside game/ pointing outside must be rejected.
+        let outside = root.join("outside_target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = game.join("escaped_link");
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_ok() {
+            assert!(rel_folder(&exe.to_string_lossy(), &link).is_err());
+            assert!(rel_folder(&exe.to_string_lossy(), &link.join("nested")).is_err());
+            let _ = std::fs::remove_dir(&link);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

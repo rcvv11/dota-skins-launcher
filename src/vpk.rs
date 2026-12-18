@@ -461,7 +461,7 @@ fn decode_vtex(blob: &[u8]) -> Option<IconImage> {
             let shown = display_height(blob, data_block).filter(|&h| h > 0 && h <= height);
             let shown = shown.unwrap_or_else(|| visible_height(&rgba, width, height));
             // Many UI icons are "YCoCg DXT5"; the texture compiler notes it in the header.
-            if format == FMT_DXT5 && find(&blob[..data_start.min(blob.len())], b"YCoCg").is_some() {
+            if format == FMT_DXT5 && crate::s2res::find_bytes(&blob[..data_start.min(blob.len())], b"YCoCg").is_some() {
                 ycocg_to_rgb(&mut rgba);
             }
             let height = shown;
@@ -477,18 +477,16 @@ fn decode_vtex(blob: &[u8]) -> Option<IconImage> {
 
 /// Visible height from the texture's extra data (type 3: u16 width at +2, height at +4).
 fn display_height(blob: &[u8], data_block: usize) -> Option<usize> {
-    let u16_at = |p: usize| blob.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |p: usize| blob.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let field = data_block + 32;
-    let table = field + u32_at(field)? as usize;
-    let count = u32_at(field + 4)? as usize;
+    let field = data_block.checked_add(32)?;
+    let table = field.checked_add(crate::s2res::rd_u32(blob, field)? as usize)?;
+    let count = crate::s2res::rd_u32(blob, field.checked_add(4)?)? as usize;
     (0..count.min(16)).find_map(|i| {
-        let e = table + i * 12;
-        if u32_at(e)? != 3 {
+        let e = table.checked_add(i * 12)?;
+        if crate::s2res::rd_u32(blob, e)? != 3 {
             return None;
         }
-        let start = e + 4 + u32_at(e + 4)? as usize;
-        u16_at(start + 4).map(|h| h as usize)
+        let start = e.checked_add(4)?.checked_add(crate::s2res::rd_u32(blob, e + 4)? as usize)?;
+        crate::s2res::rd_u16(blob, start.checked_add(4)?).map(|h| h as usize)
     })
 }
 
@@ -517,7 +515,7 @@ fn visible_height(rgba: &[u8], width: usize, height: usize) -> usize {
 }
 
 fn extract_jpeg(blob: &[u8]) -> Option<Vec<u8>> {
-    let start = find(blob, &[0xFF, 0xD8, 0xFF])?;
+    let start = crate::s2res::find_bytes(blob, &[0xFF, 0xD8, 0xFF])?;
     let tail = &blob[start..];
     let end = tail.windows(2).rposition(|w| w == [0xFF, 0xD9]).map(|i| i + 2).unwrap_or(tail.len());
     Some(tail[..end].to_vec())
@@ -608,7 +606,7 @@ pub(crate) fn decode_bc(data: &[u8], width: usize, height: usize, dxt5: bool) ->
 
 /// Cuts the embedded PNG (signature .. IEND chunk) out of a resource blob by walking PNG chunks.
 fn extract_png(blob: &[u8]) -> Option<Vec<u8>> {
-    let start = find(blob, PNG_MAGIC)?;
+    let start = crate::s2res::find_bytes(blob, PNG_MAGIC)?;
     let tail = &blob[start..];
     let mut pos = PNG_MAGIC.len();
     while pos + 12 <= tail.len() {
@@ -623,12 +621,8 @@ fn extract_png(blob: &[u8]) -> Option<Vec<u8>> {
             return Some(tail[..pos].to_vec());
         }
     }
-    let end = find(tail, b"IEND").map(|i| i + 8).unwrap_or(tail.len());
+    let end = crate::s2res::find_bytes(tail, b"IEND").map(|i| i + 8).unwrap_or(tail.len());
     Some(tail[..end.min(tail.len())].to_vec())
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `<Dota>/game/dota` derived from the configured `dota2.exe` path.

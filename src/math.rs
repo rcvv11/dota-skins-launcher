@@ -60,7 +60,7 @@ pub fn invert_mat4(m: &Mat4) -> Option<Mat4> {
 
 pub fn quat_to_mat4(q: [f32; 4]) -> Mat4 {
     let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if len < 1e-6 {
+    if !len.is_finite() || len < 1e-6 {
         return IDENTITY;
     }
     let (x, y, z, w) = (q[0] / len, q[1] / len, q[2] / len, q[3] / len);
@@ -70,6 +70,16 @@ pub fn quat_to_mat4(q: [f32; 4]) -> Mat4 {
         2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y), 0.0,
         0.0,                         0.0,                         0.0,                         1.0,
     ]
+}
+
+/// Column-major TRS matrix from translation and quaternion `[x, y, z, w]`.
+#[inline]
+pub fn trs_mat4(t: [f32; 3], q: [f32; 4]) -> Mat4 {
+    let mut m = quat_to_mat4(q);
+    m[12] = t[0];
+    m[13] = t[1];
+    m[14] = t[2];
+    m
 }
 
 #[inline]
@@ -121,6 +131,16 @@ pub fn normalize(v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+pub fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l = len3(v);
+    if l > 1e-8 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        fallback
+    }
+}
+
+#[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.04045 {
@@ -155,5 +175,12 @@ mod tests {
         assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-6);
         assert_eq!(srgb_to_linear(2.0), 1.0);
         assert!((srgb_to_linear(0.5) - 0.21404114).abs() < 1e-5);
+    }
+
+    #[test]
+    fn quat_to_mat4_handles_nan_inf_and_zero() {
+        assert_eq!(quat_to_mat4([0.0, 0.0, 0.0, 0.0]), IDENTITY);
+        assert_eq!(quat_to_mat4([f32::NAN, 0.0, 0.0, 1.0]), IDENTITY);
+        assert_eq!(quat_to_mat4([f32::INFINITY, 0.0, 0.0, 0.0]), IDENTITY);
     }
 }

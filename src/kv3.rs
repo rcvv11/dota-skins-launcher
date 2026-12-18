@@ -1,5 +1,7 @@
 //! Source 2 KeyValues3 (`Kv3`) value model and text parser.
 
+use crate::s2res::find_bytes;
+
 #[derive(Debug, Clone)]
 pub enum Kv3 {
     Obj(Vec<(String, Kv3)>),
@@ -324,10 +326,6 @@ impl<'a> Parser<'a> {
         }
         String::from_utf8_lossy(&self.b[start..self.i]).into_owned()
     }
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]

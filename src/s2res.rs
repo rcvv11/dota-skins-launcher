@@ -949,30 +949,18 @@ fn extract_kv3_blocks(
         } else {
             raw_after_main
         };
-        // Build the list of uncompressed chunk sizes: try per-block chunks first, then
-        // contiguous `frame_size` chunks as fallback.
-        let mut per_block_wants: Vec<usize> = Vec::with_capacity(block_count);
-        for &bl in &lengths {
-            let mut rem = bl;
-            while rem > 0 {
-                let take = rem.min(fsz);
-                per_block_wants.push(take);
-                rem -= take;
-            }
-        }
-        let mut flat_wants: Vec<usize> = Vec::new();
-        {
-            let mut rem = block_total_uncomp;
-            while rem > 0 {
-                let take = rem.min(fsz);
-                flat_wants.push(take);
-                rem -= take;
-            }
-        }
+        // Count chunks before allocating `wants` so tiny untrusted `frame_size` values
+        // cannot trigger multi-gigabyte allocations before the u16 chunk table is checked.
+        let max_chunks = tail.len().saturating_sub(len_end) / 2;
+        let per_block_count = lengths
+            .iter()
+            .try_fold(0usize, |acc, &bl| acc.checked_add(bl.div_ceil(fsz)))
+            .filter(|&n| n <= max_chunks);
+        let flat_count = Some(block_total_uncomp.div_ceil(fsz)).filter(|&n| n <= max_chunks);
 
         let mut chosen: Option<(Vec<usize>, Vec<usize>)> = None;
-        'find_chunks: for wants in [per_block_wants, flat_wants] {
-            let n = wants.len();
+        'find_chunks: for (is_per_block, count_opt) in [(true, per_block_count), (false, flat_count)] {
+            let Some(n) = count_opt else { continue };
             let Some(chunk_table_bytes) = n.checked_mul(2) else { continue };
             for extra in [4usize, 0usize] {
                 let foff = len_end + extra;
@@ -985,6 +973,24 @@ fn extract_kv3_blocks(
                         csizes.push(s);
                     }
                     if sum == src.len() {
+                        let mut wants = Vec::with_capacity(n);
+                        if is_per_block {
+                            for &bl in &lengths {
+                                let mut rem = bl;
+                                while rem > 0 {
+                                    let take = rem.min(fsz);
+                                    wants.push(take);
+                                    rem -= take;
+                                }
+                            }
+                        } else {
+                            let mut rem = block_total_uncomp;
+                            while rem > 0 {
+                                let take = rem.min(fsz);
+                                wants.push(take);
+                                rem -= take;
+                            }
+                        }
                         chosen = Some((wants, csizes));
                         break 'find_chunks;
                     }
@@ -1534,6 +1540,7 @@ pub struct SpriteFrame {
 pub struct SpriteSheet {
     pub frames: Vec<SpriteFrame>,
     pub clamp: bool,
+    pub total_duration: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1548,23 +1555,33 @@ impl Default for SpriteSample {
 }
 
 impl SpriteSheet {
+    pub fn new(frames: Vec<SpriteFrame>, clamp: bool) -> Self {
+        let sum: f32 = frames
+            .iter()
+            .map(|f| if f.duration.is_finite() && f.duration > 0.0 { f.duration } else { 0.0 })
+            .sum();
+        let total_duration = if sum.is_finite() { sum } else { 0.0 };
+        Self { frames, clamp, total_duration }
+    }
+
     /// Sample authored frame durations; keep UVs in the original full-resolution texture.
     pub fn sample(&self, phase: f32, interpolate: bool) -> SpriteSample {
         if self.frames.is_empty() { return SpriteSample::default(); }
-        let total: f32 = self.frames.iter().map(|f| f.duration).sum();
-        if total <= 0.0 {
-            let uv=self.frames[0].uv;
-            return SpriteSample {uv,next_uv:uv,blend:0.0};
+        let total = self.total_duration;
+        if !total.is_finite() || total <= 0.0 || !phase.is_finite() {
+            let uv = self.frames[0].uv;
+            return SpriteSample { uv, next_uv: uv, blend: 0.0 };
         }
         let phase = if self.clamp { phase.clamp(0.0, 1.0) } else { phase.rem_euclid(1.0) };
         let mut time = phase * total;
         for (i, frame) in self.frames.iter().enumerate() {
-            if time < frame.duration || i + 1 == self.frames.len() {
+            let dur = if frame.duration.is_finite() && frame.duration > 0.0 { frame.duration } else { 0.0 };
+            if time < dur || i + 1 == self.frames.len() {
                 let next = if i + 1 < self.frames.len() { i + 1 } else if self.clamp { i } else { 0 };
                 return SpriteSample { uv: frame.uv, next_uv: self.frames[next].uv,
-                    blend: if interpolate && frame.duration>0.0 { (time / frame.duration).clamp(0.0, 1.0) } else { 0.0 } };
+                    blend: if interpolate && dur > 0.0 { (time / dur).clamp(0.0, 1.0) } else { 0.0 } };
             }
-            time -= frame.duration;
+            time -= dur;
         }
         SpriteSample::default()
     }
@@ -1885,7 +1902,7 @@ fn parse_sheet_sequences(sh: &[u8]) -> Option<Vec<(i32, SpriteSheet)>> {
             frames.push(SpriteFrame { uv, duration });
         }
         if !frames.is_empty() {
-            sequences.push((sid, SpriteSheet { frames, clamp }));
+            sequences.push((sid, SpriteSheet::new(frames, clamp)));
         }
     }
 
@@ -1901,7 +1918,16 @@ fn select_sheet_sequence(sequences: &[(i32, SpriteSheet)], want_seq: i32) -> Opt
         .map(|(_, sheet)| sheet)
 }
 
-// ---------------------------------------------------------------- Binary helpers
+// ---------------------------------------------------------------- Binary & path helpers
+
+/// Normalizes a Source 2 resource path to lowercase forward slashes without `_c`.
+pub(crate) fn norm_res(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .trim_end_matches("_c")
+        .to_ascii_lowercase()
+}
 
 #[inline]
 fn align_up(v: usize, a: usize) -> Option<usize> {
@@ -1909,7 +1935,7 @@ fn align_up(v: usize, a: usize) -> Option<usize> {
 }
 
 #[inline]
-fn rd_u16(b: &[u8], p: usize) -> Option<u16> {
+pub(crate) fn rd_u16(b: &[u8], p: usize) -> Option<u16> {
     let s = b.get(p..p.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
@@ -1921,25 +1947,25 @@ fn rd_i16(b: &[u8], p: usize) -> Option<i16> {
 }
 
 #[inline]
-fn rd_u32(b: &[u8], p: usize) -> Option<u32> {
+pub(crate) fn rd_u32(b: &[u8], p: usize) -> Option<u32> {
     let s = b.get(p..p.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
-fn rd_i32(b: &[u8], p: usize) -> Option<i32> {
+pub(crate) fn rd_i32(b: &[u8], p: usize) -> Option<i32> {
     let s = b.get(p..p.checked_add(4)?)?;
     Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
-fn rd_f32(b: &[u8], p: usize) -> Option<f32> {
+pub(crate) fn rd_f32(b: &[u8], p: usize) -> Option<f32> {
     let s = b.get(p..p.checked_add(4)?)?;
     Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[inline]
-fn rd_u64(b: &[u8], p: usize) -> Option<u64> {
+pub(crate) fn rd_u64(b: &[u8], p: usize) -> Option<u64> {
     let s = b.get(p..p.checked_add(8)?)?;
     Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
@@ -1956,7 +1982,7 @@ fn rd_f64(b: &[u8], p: usize) -> Option<f64> {
     Some(f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
-fn read_cstr(buf: &[u8], pos: &mut usize) -> Option<String> {
+pub(crate) fn read_cstr(buf: &[u8], pos: &mut usize) -> Option<String> {
     let rest = buf.get(*pos..)?;
     let len = rest.iter().position(|&b| b == 0)?;
     let s = String::from_utf8_lossy(&rest[..len]).into_owned();
@@ -1964,7 +1990,14 @@ fn read_cstr(buf: &[u8], pos: &mut usize) -> Option<String> {
     Some(s)
 }
 
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn read_cstr_at(buf: &[u8], mut pos: usize) -> Option<String> {
+    read_cstr(buf, &mut pos)
+}
+
+pub(crate) fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -2037,5 +2070,50 @@ mod tests {
         let mut pos = 0;
         let mut budget = 50;
         assert!(super::read_v0_value(&buf, &mut pos, &[], 0, &mut budget).is_none());
+    }
+
+    #[test]
+    fn sprite_sheet_precomputes_total_duration() {
+        let sheet = super::SpriteSheet::new(
+            vec![
+                super::SpriteFrame { uv: [0.0, 0.0, 0.5, 1.0], duration: 0.25 },
+                super::SpriteFrame { uv: [0.5, 0.0, 1.0, 1.0], duration: 0.75 },
+            ],
+            true,
+        );
+        assert!((sheet.total_duration - 1.0).abs() < 1e-6);
+        let s = sheet.sample(0.5, true);
+        assert_eq!(s.uv, [0.5, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn sprite_sheet_handles_nan_and_inf() {
+        let overflow = super::SpriteSheet::new(
+            vec![
+                super::SpriteFrame { uv: [0.0, 0.0, 0.5, 1.0], duration: f32::MAX },
+                super::SpriteFrame { uv: [0.5, 0.0, 1.0, 1.0], duration: f32::MAX },
+            ],
+            false,
+        );
+        assert_eq!(overflow.total_duration, 0.0);
+        let s1 = overflow.sample(0.5, true);
+        assert_eq!(s1.uv, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(s1.blend, 0.0);
+
+        let direct_nan = super::SpriteSheet {
+            frames: vec![super::SpriteFrame { uv: [0.1, 0.2, 0.3, 0.4], duration: f32::NAN }],
+            clamp: false,
+            total_duration: f32::NAN,
+        };
+        let s2 = direct_nan.sample(0.5, true);
+        assert_eq!(s2.uv, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(s2.blend, 0.0);
+
+        let normal = super::SpriteSheet::new(
+            vec![super::SpriteFrame { uv: [0.2, 0.2, 0.8, 0.8], duration: 1.0 }],
+            false,
+        );
+        assert_eq!(normal.sample(f32::NAN, true).blend, 0.0);
+        assert_eq!(normal.sample(f32::INFINITY, true).blend, 0.0);
     }
 }
