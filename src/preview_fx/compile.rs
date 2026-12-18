@@ -343,7 +343,6 @@ pub(super) struct EmitterState {
     pub(super) osc_radii: Vec<(f32, f32)>, // amp, freq
     pub(super) osc_alpha: Option<OscScalarOp>,
     pub(super) osc_vecs: Vec<([f32; 3], f32)>, // amp gltf, freq
-    pub(super) preserve_order: bool,
     pub(super) rotate_arounds: Vec<(usize, [f32; 3], f32)>, // cp, axis, rate rad/s
     pub(super) attract_cps: Vec<(usize, f32, f32)>, // cp, force_gltf, falloff_power
     pub(super) rigid_attach_cp: Option<usize>,
@@ -896,7 +895,6 @@ pub(super) fn build_emitter(
         .unwrap_or_else(|| rig.hero_points.clone());
 
     let clamped_max = (max_p as usize).clamp(1, MAX_EMITTER_PARTICLES);
-    let preserve_order = renderers.iter().any(|r| matches!(r.kind, RendererKind::Rope(_)));
 
     let emit_norm_count = emit_modes
         .iter()
@@ -986,7 +984,6 @@ pub(super) fn build_emitter(
         osc_radii: Vec::new(),
         osc_alpha: None,
         osc_vecs: Vec::new(),
-        preserve_order,
         rotate_arounds: Vec::new(),
         attract_cps: Vec::new(),
         rigid_attach_cp: None,
@@ -1052,16 +1049,40 @@ pub(super) fn build_emitter(
 }
 
 
-pub(super) fn skin_snapshot<'a>(snap: &'a SnapshotData, rig: &ModelRig, item_key: Option<&str>, skinned: bool) -> (Vec<[f32;3]>,Vec<[f32;3]>) {
+pub(super) fn skin_snapshot<'a>(
+    snap: &'a SnapshotData,
+    rig: &ModelRig,
+    item_key: Option<&str>,
+    skinned: bool,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let mut item_skin_keys: Vec<String> = rig.item_skin_mats.keys().cloned().collect();
+    item_skin_keys.sort();
     let mut pts = Vec::with_capacity(snap.positions.len());
+    let mut norms = Vec::new();
+    skin_snapshot_into(snap, rig, item_key, skinned, &item_skin_keys, &mut pts, &mut norms);
+    (pts, norms)
+}
+
+pub(super) fn skin_snapshot_into<'a>(
+    snap: &'a SnapshotData,
+    rig: &ModelRig,
+    item_key: Option<&str>,
+    skinned: bool,
+    item_skin_keys: &[String],
+    pts: &mut Vec<[f32; 3]>,
+    norms: &mut Vec<[f32; 3]>,
+) {
+    pts.clear();
+    pts.reserve(snap.positions.len());
     let has_normals = snap.normals.len() == snap.positions.len();
-    let mut norms = if has_normals { Vec::with_capacity(snap.normals.len()) } else { Vec::new() };
+    norms.clear();
+    if has_normals {
+        norms.reserve(snap.normals.len());
+    }
     let bones = item_key
         .and_then(|k| rig.item_bones.get(k))
         .unwrap_or(&rig.hero_bones);
     let primary_skin = item_key.and_then(|k| rig.item_skin_mats.get(k));
-    let mut item_skin_keys: Vec<&String> = rig.item_skin_mats.keys().collect();
-    item_skin_keys.sort();
     let mut skin_cache: HashMap<&'a str, Option<Mat4>> = HashMap::new();
     let mut bone_cache: HashMap<&'a str, Option<Mat4>> = HashMap::new();
     let mut lookup_skin_mat = |bname: &'a str| -> Option<Mat4> {
@@ -1072,8 +1093,8 @@ pub(super) fn skin_snapshot<'a>(snap: &'a SnapshotData, rig: &ModelRig, item_key
             .and_then(|sm| lookup_bone(sm, bname))
             .or_else(|| lookup_bone(&rig.hero_skin_mats, bname))
             .or_else(|| {
-                for k in &item_skin_keys {
-                    if let Some(m) = rig.item_skin_mats.get(*k).and_then(|sm| lookup_bone(sm, bname)) {
+                for k in item_skin_keys {
+                    if let Some(m) = rig.item_skin_mats.get(k).and_then(|sm| lookup_bone(sm, bname)) {
                         return Some(m);
                     }
                 }
@@ -1159,7 +1180,6 @@ pub(super) fn skin_snapshot<'a>(snap: &'a SnapshotData, rig: &ModelRig, item_key
             }
         }
     }
-    (pts,norms)
 }
 
 pub(super) fn parse_initializer(
@@ -1775,8 +1795,7 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
             st.fade_out_start = st.fade_out_start.min(fo);
         }
         "C_OP_InterpolateRadius" => {
-            let start_t = op.get("m_flStartTime").and_then(Kv3::as_f32).unwrap_or(0.0).clamp(0.0, 1.0);
-            let end_t = op.get("m_flEndTime").and_then(Kv3::as_f32).unwrap_or(1.0).clamp(start_t + 1e-4, 1.0);
+            let (start_t, end_t) = clamp_time_range(op);
             let start_s = op.get("m_flStartScale").and_then(Kv3::as_f32).unwrap_or(1.0).clamp(0.0, 32.0);
             let end_s = op.get("m_flEndScale").and_then(Kv3::as_f32).unwrap_or(1.0).clamp(0.0, 32.0);
             let bias = op.get("m_flBias").and_then(Kv3::as_f32).unwrap_or(0.5).clamp(0.005, 0.995);
@@ -1795,6 +1814,9 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
             let mut rng = 7u64;
             let lo = op.get("m_flOutputMin").map(|v| eval_float(v, cps, &mut rng, 0.0)).unwrap_or(0.0);
             let hi = op.get("m_flOutputMax").map(|v| eval_float(v, cps, &mut rng, 1.0)).unwrap_or(1.0);
+            if !lo.is_finite() || !hi.is_finite() {
+                return;
+            }
             if field == 3 {
                 st.clamp_radius = Some((lo.min(hi) * S2_SCALE, lo.max(hi) * S2_SCALE));
             } else if field == 7 {
@@ -1953,8 +1975,7 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
                     4 => raw_out.to_radians(),
                     _ => raw_out,
                 };
-                let start_t = op.get("m_flStartTime").and_then(Kv3::as_f32).unwrap_or(0.0).clamp(0.0, 1.0);
-                let end_t = op.get("m_flEndTime").and_then(Kv3::as_f32).unwrap_or(1.0).clamp(start_t + 1e-4, 1.0);
+                let (start_t, end_t) = clamp_time_range(op);
                 st.lerp_scalars.push(LerpScalarOp {
                     field,
                     output,
@@ -2190,6 +2211,43 @@ pub(super) fn parse_operator(op: &Kv3, cps: &CpBank, st: &mut EmitterState) {
             }
         }
         _ => {}
+    }
+}
+
+fn clamp_time_range(op: &Kv3) -> (f32, f32) {
+    let start_t = op
+        .get("m_flStartTime")
+        .and_then(Kv3::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let min_end = (start_t + 1e-4).min(1.0);
+    let end_t = op
+        .get("m_flEndTime")
+        .and_then(Kv3::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(min_end, 1.0);
+    (start_t, end_t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_time_range_handles_boundary_and_nan() {
+        let kv = Kv3::parse(r#"{ m_flStartTime = 1.0 m_flEndTime = 1.0 }"#).unwrap();
+        let (s, e) = clamp_time_range(&kv);
+        assert_eq!((s, e), (1.0, 1.0));
+
+        let kv_hi = Kv3::parse(r#"{ m_flStartTime = 0.99999 m_flEndTime = 0.5 }"#).unwrap();
+        let (s, e) = clamp_time_range(&kv_hi);
+        assert!(s <= e && e == 1.0);
+
+        let kv_nan = Kv3::parse(r#"{ m_flStartTime = nan m_flEndTime = inf }"#).unwrap();
+        let (s, e) = clamp_time_range(&kv_nan);
+        assert_eq!((s, e), (0.0, 1.0));
     }
 }
 

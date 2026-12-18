@@ -24,7 +24,6 @@ struct GpuPart {
     skin: Option<(s2model::SkinPalette, glow::Texture, glow::Buffer)>,
     count: i32,
     texture: glow::Texture,
-    owns_texture: bool,
     normal_tex: Option<glow::Texture>,
     masks1_tex: Option<glow::Texture>,
     masks2_tex: Option<glow::Texture>,
@@ -126,12 +125,19 @@ pub(super) struct Gpu {
     shadow: Option<ShadowMap>,
     white: glow::Texture,
     black: glow::Texture,
+    pooled_textures: Vec<glow::Texture>,
+    pooled_cubemaps: Vec<glow::Texture>,
     parts: Vec<GpuPart>,
+    uploaded_worlds_rev: u64,
+    bone_scratch: Vec<Mat4>,
     fx_program: glow::Program,
     fx_vao: glow::VertexArray,
     fx_repeat_sampler: glow::Sampler,
     fx_vbo: glow::Buffer,
     fx_ebo: glow::Buffer,
+    fx_vert_scratch: Vec<f32>,
+    fx_idx_scratch: Vec<u32>,
+    fx_ranges: Vec<(i32, i32)>,
     fx_textures: Vec<glow::Texture>,
     bg_program: glow::Program,
     ssao_program: glow::Program,
@@ -161,7 +167,24 @@ impl Gpu {
 
         let white = guard.texture(upload_texture(gl, [1, 1], &[255, 255, 255, 255])?);
         let black = guard.texture(upload_texture(gl, [1, 1], &[0, 0, 0, 255])?);
-        let mut parts = Vec::new();
+
+        // Upload each unique scene texture and cubemap once into VRAM and share handles across draw calls.
+        let mut pooled_textures = Vec::with_capacity(model.textures.textures.len());
+        for entry in &model.textures.textures {
+            let (size, px) = &entry.image;
+            let tex = match entry.kind {
+                s2model::TextureKind::Srgb => upload_srgb_texture(gl, *size, px)?,
+                s2model::TextureKind::Linear => upload_texture(gl, *size, px)?,
+                s2model::TextureKind::Lookup => upload_lookup_texture(gl, *size, px)?,
+            };
+            pooled_textures.push(guard.texture(tex));
+        }
+        let mut pooled_cubemaps = Vec::with_capacity(model.textures.cubemaps.len());
+        for cube in &model.textures.cubemaps {
+            pooled_cubemaps.push(guard.texture(upload_cubemap(gl, cube)?));
+        }
+
+        let mut parts = Vec::with_capacity(model.parts.len());
         for p in &model.parts {
             let vao = guard.vao(gl.create_vertex_array()?);
             gl.bind_vertex_array(Some(vao));
@@ -205,35 +228,8 @@ impl Gpu {
             } else { None };
             gl.bind_vertex_array(None);
 
-            let (texture, owns_texture) = match &p.color_tex {
-                Some((size, px)) => (guard.texture(upload_srgb_texture(gl, *size, px)?), true),
-                None => (white, false),
-            };
-            let normal_tex = match &p.normal_tex {
-                Some((size, px)) => Some(guard.texture(upload_texture(gl, *size, px)?)),
-                None => None,
-            };
-            let masks1_tex = match &p.masks1_tex {
-                Some((size, px)) => Some(guard.texture(upload_texture(gl, *size, px)?)),
-                None => None,
-            };
-            let masks2_tex = match &p.masks2_tex {
-                Some((size, px)) => Some(guard.texture(upload_texture(gl, *size, px)?)),
-                None => None,
-            };
-            let detail_tex = match &p.detail_tex {
-                Some((size, px)) => Some(guard.texture(upload_srgb_texture(gl, *size, px)?)),
-                None => None,
-            };
-            let detail2_tex = match &p.detail2_tex { Some((size,px)) => Some(guard.texture(upload_srgb_texture(gl,*size,px)?)), None => None };
-            let specular_warp_tex = match &p.specular_warp_tex { Some((size,px)) => Some(guard.texture(upload_lookup_texture(gl,*size,px)?)), None => None };
-            let diffuse_warp_tex = match &p.diffuse_warp_tex {
-                Some((size, px)) => Some(guard.texture(upload_lookup_texture(gl, *size, px)?)), None => None,
-            };
-            let fresnel_warp_tex = match &p.fresnel_warp_tex {
-                Some((size, px)) => Some(guard.texture(upload_lookup_texture(gl, *size, px)?)), None => None,
-            };
-            let env_map = match &p.env_map { Some(cube) => Some(guard.texture(upload_cubemap(gl,cube)?)), None => None };
+            let tex_of = |idx: Option<usize>| idx.and_then(|i| pooled_textures.get(i).copied());
+            let texture = tex_of(p.color_tex).unwrap_or(white);
             parts.push(GpuPart {
                 vao,
                 vbo,
@@ -241,16 +237,15 @@ impl Gpu {
                 skin,
                 count: p.indices.len() as i32,
                 texture,
-                owns_texture,
-                normal_tex,
-                masks1_tex,
-                masks2_tex,
-                detail_tex,
-                detail2_tex,
-                specular_warp_tex,
-                diffuse_warp_tex,
-                fresnel_warp_tex,
-                env_map,
+                normal_tex: tex_of(p.normal_tex),
+                masks1_tex: tex_of(p.masks1_tex),
+                masks2_tex: tex_of(p.masks2_tex),
+                detail_tex: tex_of(p.detail_tex),
+                detail2_tex: tex_of(p.detail2_tex),
+                specular_warp_tex: tex_of(p.specular_warp_tex),
+                diffuse_warp_tex: tex_of(p.diffuse_warp_tex),
+                fresnel_warp_tex: tex_of(p.fresnel_warp_tex),
+                env_map: p.env_map.and_then(|i| pooled_cubemaps.get(i).copied()),
                 mat: p.mat.clone(),
             });
         }
@@ -343,12 +338,19 @@ impl Gpu {
             light_frame: IDENTITY,
             white,
             black,
+            pooled_textures,
+            pooled_cubemaps,
             parts,
+            uploaded_worlds_rev: 0,
+            bone_scratch: Vec::new(),
             fx_program,
             fx_vao,
             fx_repeat_sampler,
             fx_vbo,
             fx_ebo,
+            fx_vert_scratch: Vec::new(),
+            fx_idx_scratch: Vec::new(),
+            fx_ranges: Vec::new(),
             fx_textures,
             bg_program,
             ssao_program,
@@ -624,6 +626,51 @@ impl Gpu {
         gl.active_texture(glow::TEXTURE0);
     }
 
+    /// Packs all FX batch geometry into the shared FX VBO/EBO once per frame so bloom and
+    /// main composite passes reuse the same GPU upload without duplicating additive buffers.
+    unsafe fn upload_fx_batches(&mut self, gl: &glow::Context, fx_batches: &[FxBatch]) {
+        self.fx_vert_scratch.clear();
+        self.fx_idx_scratch.clear();
+        self.fx_ranges.clear();
+        if fx_batches.is_empty() || self.fx_textures.is_empty() {
+            return;
+        }
+        self.fx_ranges.reserve(fx_batches.len());
+        let stride = preview_fx::FX_VERTEX_FLOATS;
+        for b in fx_batches {
+            let v_count = b.vertices.len() / stride;
+            if b.indices.is_empty() || v_count == 0 {
+                self.fx_ranges.push((0, 0));
+                continue;
+            }
+            let base_vert = self.fx_vert_scratch.len() / stride;
+            let (Ok(base_u32), Ok(v_u32), Ok(byte_offset), Ok(count)) = (
+                u32::try_from(base_vert),
+                u32::try_from(v_count),
+                i32::try_from(self.fx_idx_scratch.len().saturating_mul(4)),
+                i32::try_from(b.indices.len()),
+            ) else {
+                self.fx_ranges.push((0, 0));
+                continue;
+            };
+            if base_u32.checked_add(v_u32).is_none() || b.indices.iter().any(|&i| i >= v_u32) {
+                self.fx_ranges.push((0, 0));
+                continue;
+            }
+            self.fx_vert_scratch.extend_from_slice(&b.vertices[..v_count * stride]);
+            self.fx_idx_scratch.extend(b.indices.iter().map(|&i| base_u32 + i));
+            self.fx_ranges.push((byte_offset, count));
+        }
+        if !self.fx_idx_scratch.is_empty() {
+            gl.bind_vertex_array(Some(self.fx_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.fx_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&self.fx_vert_scratch), glow::STREAM_DRAW);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.fx_ebo));
+            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&self.fx_idx_scratch), glow::STREAM_DRAW);
+            gl.bind_vertex_array(None);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_fx(
         &self,
@@ -675,7 +722,10 @@ impl Gpu {
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.fx_vbo));
         gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.fx_ebo));
         let scale = (model[0] * model[0] + model[1] * model[1] + model[2] * model[2]).sqrt();
-        for b in fx_batches {
+        for (b, &(byte_offset, count)) in fx_batches.iter().zip(&self.fx_ranges) {
+            if count <= 0 {
+                continue;
+            }
             if additive_bloom_gain > 0.0 {
                 if b.bloom_only || b.blend != BlendMode::Add {
                     continue;
@@ -734,9 +784,7 @@ impl Gpu {
             }
             let tex = self.fx_textures.get(b.texture_idx).copied().unwrap_or(self.fx_textures[0]);
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&b.vertices), glow::STREAM_DRAW);
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&b.indices), glow::STREAM_DRAW);
-            gl.draw_elements(glow::TRIANGLES, b.indices.len() as i32, glow::UNSIGNED_INT, 0);
+            gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, byte_offset);
         }
         gl.depth_mask(true);
         for unit in 1..=3 { gl.bind_sampler(unit,None); }
@@ -799,6 +847,7 @@ impl Gpu {
         fx_lights: &[FxLight],
         time: f32,
         worlds: &[Vec<Mat4>],
+        worlds_rev: u64,
         camera_direction: [f32;3],
         depth_projection: [f32;2],
     ) {
@@ -812,16 +861,30 @@ impl Gpu {
         gl.enable(glow::TEXTURE_CUBE_MAP_SEAMLESS);
         gl.use_program(Some(self.program));
         gl.uniform_3_f32(self.locs.hero.camera_direction.as_ref(), camera_direction[0], camera_direction[1], camera_direction[2]);
-        gl.active_texture(glow::TEXTURE7);
-        for part in &self.parts {
-            if let Some((palette,texture,_)) = &part.skin {
-                let matrices = palette.matrices(worlds);
-                if !matrices.is_empty() {
-                    gl.bind_texture(glow::TEXTURE_2D,Some(*texture));
-                    gl.tex_sub_image_2d(glow::TEXTURE_2D,0,0,0,4,matrices.len() as i32,glow::RGBA,glow::FLOAT,glow::PixelUnpackData::Slice(as_bytes(&matrices)));
+        if self.uploaded_worlds_rev != worlds_rev {
+            self.uploaded_worlds_rev = worlds_rev;
+            gl.active_texture(glow::TEXTURE7);
+            for part in &self.parts {
+                if let Some((palette, texture, _)) = &part.skin {
+                    palette.fill_matrices(worlds, &mut self.bone_scratch);
+                    if !self.bone_scratch.is_empty() {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            4,
+                            self.bone_scratch.len() as i32,
+                            glow::RGBA,
+                            glow::FLOAT,
+                            glow::PixelUnpackData::Slice(as_bytes(&self.bone_scratch)),
+                        );
+                    }
                 }
             }
         }
+        self.upload_fx_batches(gl, fx_batches);
 
         // Bone palettes are uploaded once and shared by shadow/visible passes.
         self.draw_shadow(gl,model);
@@ -1007,27 +1070,16 @@ impl Gpu {
             gl.delete_vertex_array(p.vao);
             gl.delete_buffer(p.vbo);
             gl.delete_buffer(p.ebo);
-            if let Some((_,texture,weights)) = &p.skin { gl.delete_texture(*texture); gl.delete_buffer(*weights); }
-            if p.owns_texture {
-                gl.delete_texture(p.texture);
+            if let Some((_, texture, weights)) = &p.skin {
+                gl.delete_texture(*texture);
+                gl.delete_buffer(*weights);
             }
-            if let Some(t) = p.normal_tex {
-                gl.delete_texture(t);
-            }
-            if let Some(t) = p.masks1_tex {
-                gl.delete_texture(t);
-            }
-            if let Some(t) = p.masks2_tex {
-                gl.delete_texture(t);
-            }
-            if let Some(t) = p.detail_tex {
-                gl.delete_texture(t);
-            }
-            if let Some(t) = p.detail2_tex { gl.delete_texture(t); }
-            if let Some(t) = p.specular_warp_tex { gl.delete_texture(t); }
-            if let Some(t) = p.diffuse_warp_tex { gl.delete_texture(t); }
-            if let Some(t) = p.fresnel_warp_tex { gl.delete_texture(t); }
-            if let Some(t) = p.env_map { gl.delete_texture(t); }
+        }
+        for &t in &self.pooled_textures {
+            gl.delete_texture(t);
+        }
+        for &c in &self.pooled_cubemaps {
+            gl.delete_texture(c);
         }
         for &t in &self.fx_textures {
             gl.delete_texture(t);

@@ -60,17 +60,11 @@ impl EmitterState {
         // Exact Source 2 `C_OP_BasicMovement` 30 Hz Verlet drag (`decompile_2701.c` L133-147):
         //   drag_factor = exp((ln(1 - drag) / (1/30)) * dt) = (1 - drag)^(30 * dt)
         let drag_factor = (1.0 - self.drag.clamp(0.0, 0.999_999)).powf(30.0 * dt);
-        let mut i = 0;
-        while i < self.particles.len() {
-            let p = &mut self.particles[i];
+        let mut particles = std::mem::take(&mut self.particles);
+        particles.retain_mut(|p| {
             p.age += dt;
             if self.decay && p.age >= p.lifetime {
-                if self.preserve_order {
-                    self.particles.remove(i);
-                } else {
-                    self.particles.swap_remove(i);
-                }
-                continue;
+                return false;
             }
             let frac = (p.age / p.lifetime).clamp(0.0, 1.0);
             p.prev_pos = p.pos;
@@ -219,12 +213,7 @@ impl EmitterState {
                 }
             }
             if culled {
-                if self.preserve_order {
-                    self.particles.remove(i);
-                } else {
-                    self.particles.swap_remove(i);
-                }
-                continue;
+                return false;
             }
 
             p.roll += (p.roll_speed + self.spin_rate) * dt;
@@ -423,12 +412,7 @@ impl EmitterState {
             p.alpha = (a * alpha_alt).clamp(0.0, 1.0);
             if let Some(min_a) = self.alpha_decay_min {
                 if p.age > 0.08 && p.alpha < min_a {
-                    if self.preserve_order {
-                        self.particles.remove(i);
-                    } else {
-                        self.particles.swap_remove(i);
-                    }
-                    continue;
+                    return false;
                 }
             }
 
@@ -468,8 +452,9 @@ impl EmitterState {
                 }
                 p.color = cur;
             }
-            i += 1;
-        }
+            true
+        });
+        self.particles = particles;
     }
 
     pub(super) fn spawn_one(&mut self, parent_pts: &[([f32; 3], f32)], rng: &mut u64) -> Option<Particle> {
@@ -571,7 +556,7 @@ impl EmitterState {
                     pt
                 } else {
                     local_offset = pt;
-                    let mat_cp = self.rigid_attach_cp.unwrap_or(if self.cps.cps.get(local_cp).is_some_and(|c| c.spatial) {
+                    let mat_cp = self.rigid_attach_cp.unwrap_or(if self.cps.get(*local_cp).is_some_and(|c| c.spatial) {
                         *local_cp
                     } else {
                         0

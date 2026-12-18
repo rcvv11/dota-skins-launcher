@@ -61,7 +61,11 @@ pub struct Preview {
     model: Option<(Mat4, f32, usize)>, // normalising transform, radius, triangles
     half: [f32; 3],
     fx: Option<FxScene>,
+    fx_batches: Arc<Vec<preview_fx::FxBatch>>,
+    fx_lights: Arc<Vec<preview_fx::FxLight>>,
     animator: s2model::NativeAnimator,
+    cached_worlds: Arc<Vec<Vec<Mat4>>>,
+    worlds_rev: u64,
     rig: preview_fx::ModelRig,
     wardrobe: Option<crate::s2wardrobe::WardrobePreset>,
     show_effects: bool,
@@ -97,7 +101,11 @@ impl Preview {
             model: None,
             half: [1.0; 3],
             fx: None,
+            fx_batches: Arc::new(Vec::new()),
+            fx_lights: Arc::new(Vec::new()),
             animator: s2model::NativeAnimator::default(),
+            cached_worlds: Arc::new(Vec::new()),
+            worlds_rev: 0,
             rig: preview_fx::ModelRig::default(),
             wardrobe: None,
             show_effects: true,
@@ -185,6 +193,9 @@ impl Preview {
                         self.rig = m.rig;
                         self.wardrobe = m.wardrobe;
                         self.elapsed = 0.0;
+                        // Sample initial pose once so static models never re-sample or re-upload bones per frame.
+                        self.cached_worlds = Arc::new(self.animator.sample(0.0, &mut self.rig));
+                        self.worlds_rev = self.worlds_rev.wrapping_add(1).max(1);
                         self.gpu = Some(Arc::new(Mutex::new(gpu)));
                         self.loading = false;
                     }
@@ -407,8 +418,13 @@ impl Preview {
                 }
                 for i in 0..3 {eye[i]+=self.pan[i];target[i]+=self.pan[i];}
 
-                let worlds = self.animator.sample(self.elapsed,&mut self.rig);
-                if self.animator.is_animated() { request_animation_frame(ui.ctx()); }
+                if self.animator.is_animated() {
+                    self.cached_worlds = Arc::new(self.animator.sample(self.elapsed, &mut self.rig));
+                    self.worlds_rev = self.worlds_rev.wrapping_add(1).max(1);
+                    request_animation_frame(ui.ctx());
+                }
+                let worlds = Arc::clone(&self.cached_worlds);
+                let worlds_rev = self.worlds_rev;
 
                 let (fx_batches, fx_lights) = if self.show_effects {
                     if let Some(fx) = &mut self.fx {
@@ -422,12 +438,22 @@ impl Preview {
                             (eye[2] - normalise[14]) * inv_s,
                         ];
                         let tan_half_fov = (fov * 0.5).tan().max(0.05);
-                        (fx.build_batches(cam_pos, cam_right, cam_up, cam_fwd, tan_half_fov), fx.build_lights())
+                        if Arc::get_mut(&mut self.fx_batches).is_none() {
+                            self.fx_batches = Arc::new(Vec::new());
+                        }
+                        if Arc::get_mut(&mut self.fx_lights).is_none() {
+                            self.fx_lights = Arc::new(Vec::new());
+                        }
+                        let batches_mut = Arc::get_mut(&mut self.fx_batches).unwrap();
+                        let lights_mut = Arc::get_mut(&mut self.fx_lights).unwrap();
+                        fx.build_batches_into(cam_pos, cam_right, cam_up, cam_fwd, tan_half_fov, batches_mut);
+                        fx.build_lights_into(lights_mut);
+                        (Arc::clone(&self.fx_batches), Arc::clone(&self.fx_lights))
                     } else {
-                        (Vec::new(), Vec::new())
+                        (Arc::new(Vec::new()), Arc::new(Vec::new()))
                     }
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Arc::new(Vec::new()), Arc::new(Vec::new()))
                 };
 
                 let view = look_at(eye, target, cam_up);
@@ -444,7 +470,7 @@ impl Preview {
                     callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                         if let Ok(mut g) = gpu.lock() {
                             g.light_frame=light_frame;
-                            unsafe { g.paint(painter.gl(), &info, &mvp, &vp_mat, &inv_vp, &model, light, eye, &fx_batches, &fx_lights, elapsed, &worlds, cam_fwd, [proj[10], proj[14]]) };
+                            unsafe { g.paint(painter.gl(), &info, &mvp, &vp_mat, &inv_vp, &model, light, eye, &fx_batches, &fx_lights, elapsed, &worlds, worlds_rev, cam_fwd, [proj[10], proj[14]]) };
                         }
                     })),
                 };

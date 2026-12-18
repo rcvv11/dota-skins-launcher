@@ -431,6 +431,9 @@ impl FxTextureData {
     }
 }
 
+type RopeRawPoint = ([f32; 3], f32, [f32; 3], f32, f32, f32, Option<[f32; 3]>);
+type RopeSamplePoint = ([f32; 3], f32, [f32; 3], f32, bool, f32, f32, Option<[f32; 3]>);
+
 /// Ready-to-simulate particle scene produced on the preview worker thread.
 pub struct FxScene {
     pub textures: Vec<FxTextureData>,
@@ -438,6 +441,12 @@ pub struct FxScene {
     rng: u64,
     time: f32,
     attachments: HashMap<String, HashMap<String, AttachmentDef>>,
+    ordered_attachment_models: Vec<String>,
+    ordered_item_skin_keys: Vec<String>,
+    parent_samples_scratch: Vec<Vec<([f32; 3], f32)>>,
+    rope_raw_scratch: Vec<RopeRawPoint>,
+    rope_samples_scratch: Vec<RopeSamplePoint>,
+    quad_sort_scratch: Vec<(f32, [u32; 6])>,
 }
 
 impl Default for FxScene {
@@ -448,6 +457,12 @@ impl Default for FxScene {
             rng: 0x9e37_79b9_7f4a_7c15,
             time: 0.0,
             attachments: HashMap::new(),
+            ordered_attachment_models: Vec::new(),
+            ordered_item_skin_keys: Vec::new(),
+            parent_samples_scratch: Vec::new(),
+            rope_raw_scratch: Vec::new(),
+            rope_samples_scratch: Vec::new(),
+            quad_sort_scratch: Vec::new(),
         }
     }
 }
@@ -548,28 +563,31 @@ impl FxScene {
     /// Refresh entity-follow control points before emission. Existing world
     /// particles keep their history; position-locked particles follow the bone.
     pub fn update_rig(&mut self, rig: &ModelRig) {
+        let attachments = &self.attachments;
+        let ordered_models = &self.ordered_attachment_models;
+        let ordered_skin_keys = &self.ordered_item_skin_keys;
         for emitter in &mut self.emitters {
             if let SpawnShape::Snapshot { points, normals, binding: Some(binding), .. } = &mut emitter.spawn_shape {
-                (*points,*normals) = skin_snapshot(&binding.source,rig,binding.item_key.as_deref(),true);
+                skin_snapshot_into(&binding.source, rig, binding.item_key.as_deref(), true, ordered_skin_keys, points, normals);
                 if emitter.snapshot_follow {
                     for p in &mut emitter.particles {
                         if let Some(index) = p.snapshot_index {
-                            if let Some(&point) = points.get(index) { p.pos=point; }
-                            if emitter.snapshot_follow_normals { p.normal=normals.get(index).copied(); }
+                            if let Some(&point) = points.get(index) { p.pos = point; }
+                            if emitter.snapshot_follow_normals { p.normal = normals.get(index).copied(); }
                         }
                     }
                 }
             }
             for (&cp, driver) in &mut emitter.cps.drivers {
-                let Some(value) = emitter.cps.cps.get_mut(&cp) else { continue };
+                let Some(value) = emitter.cps.cps.get_mut(cp).and_then(Option::as_mut) else { continue };
                 let current = if driver.root {
-                    lookup_bone(&rig.hero_bones,"root").or_else(|| lookup_bone(&rig.hero_bones,"root_0"))
+                    lookup_bone(&rig.hero_bones, "root").or_else(|| lookup_bone(&rig.hero_bones, "root_0"))
                 } else {
-                    resolve_attachment(&driver.name,driver.item.as_deref(),driver.prefer_hero,rig,&self.attachments)
+                    resolve_attachment_ordered(&driver.name, driver.item.as_deref(), driver.prefer_hero, rig, attachments, ordered_models)
                 };
                 if let Some(current) = current {
-                    let offset = *driver.offset.get_or_insert_with(|| mul(&inverse_attachment(driver.initial),&value.mat));
-                    value.mat = mul(&current,&offset);
+                    let offset = *driver.offset.get_or_insert_with(|| mul(&inverse_attachment(driver.initial), &value.mat));
+                    value.mat = mul(&current, &offset);
                 }
             }
         }
@@ -593,27 +611,26 @@ impl FxScene {
         let mut total: usize = self.emitters.iter().map(|e| e.particles.len()).sum();
 
         // Snapshot visible parent live `(pos, alpha)` for `C_INIT_CreateFromParentParticles`
-        // and `C_INIT_InheritFromParentParticles`.
-        let parent_samples: Vec<Vec<([f32; 3], f32)>> = self
-            .emitters
-            .iter()
-            .map(|e| {
-                if e.has_child_from_parent {
+        // and `C_INIT_InheritFromParentParticles` into reusable per-emitter buffers.
+        if self.parent_samples_scratch.len() < self.emitters.len() {
+            self.parent_samples_scratch.resize_with(self.emitters.len(), Vec::new);
+        }
+        for (e, buf) in self.emitters.iter().zip(self.parent_samples_scratch.iter_mut()) {
+            buf.clear();
+            if e.has_child_from_parent {
+                buf.extend(
                     e.particles
                         .iter()
                         .filter(|p| p.alpha > 0.01)
-                        .map(|p| (p.pos, p.alpha))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect();
+                        .map(|p| (p.pos, p.alpha)),
+                );
+            }
+        }
 
         for idx in 0..self.emitters.len() {
             let parent_idx = self.emitters[idx].parent_idx;
             let parent_pts: &[([f32; 3], f32)] = parent_idx
-                .and_then(|pi| parent_samples.get(pi))
+                .and_then(|pi| self.parent_samples_scratch.get(pi))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let emitter = &mut self.emitters[idx];
@@ -624,19 +641,31 @@ impl FxScene {
         }
     }
 
-    /// Builds camera-aligned billboard, trail, and rope geometry grouped by `(texture, blend)`.
-    /// `cam_pos`, `cam_right`, `cam_up`, `cam_fwd` are in glTF model space.
-    pub fn build_batches(
-        &self,
+    /// Builds camera-aligned billboard, trail, and rope geometry grouped by `(texture, blend)`,
+    /// reusing existing batch and scratch `Vec` capacities in `out`.
+    pub fn build_batches_into(
+        &mut self,
         cam_pos: [f32; 3],
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         cam_fwd: [f32; 3],
         tan_half_fov: f32,
-    ) -> Vec<FxBatch> {
-        // Keep authored renderer passes separate. Merging unrelated alpha systems by
-        // texture loses their draw order and made the same outfit change between runs.
-        let mut groups = Vec::new();
+        out: &mut Vec<FxBatch>,
+    ) {
+        // Recycle previous frame's vertex/index buffers so steady-state frames avoid reallocating.
+        let mut recycled: Vec<(Vec<f32>, Vec<u32>, Vec<FxTextureLayer>)> = out
+            .drain(..)
+            .map(|mut b| {
+                b.vertices.clear();
+                b.indices.clear();
+                b.texture_layers.clear();
+                (b.vertices, b.indices, b.texture_layers)
+            })
+            .collect();
+        let textures = &self.textures;
+        let scene_time = self.time;
+        let rope_raw = &mut self.rope_raw_scratch;
+        let rope_samples = &mut self.rope_samples_scratch;
 
         for emitter in &self.emitters {
             if emitter.particles.is_empty() || emitter.renderers.is_empty() {
@@ -647,21 +676,35 @@ impl FxScene {
                 if matches!(r.kind, RendererKind::DeferredLight { .. }) {
                     continue;
                 }
-                let tex_meta = self.textures.get(r.texture_idx);
+                let tex_meta = textures.get(r.texture_idx);
                 let rope_rect = if matches!(r.kind, RendererKind::Rope(_)) {
                     tex_meta.and_then(|t| t.sheet.as_ref()).and_then(|s| s.frames.first()).map(|f| f.uv)
                 } else { None };
                 let collection_age=(emitter.elapsed-emitter.start_delay).max(0.0);
-                let layers = r.texture_layers.iter().map(|l| l.at_time(&emitter.cps,collection_age)).collect();
                 let est_verts = emitter.particles.len().saturating_mul(4 * FX_VERTEX_FLOATS);
                 let est_idxs = emitter.particles.len().saturating_mul(6);
-                groups.push(FxBatch {texture_idx:r.texture_idx,blend:r.blend,rope_rect,gradient:r.gradient.clone(),
-                    base_mix:r.base_mix,base_enabled:r.base_enabled,texture_layers:layers,depth_feather:r.depth_feather,
-                    depth_offset:cam_fwd.map(|v| -r.depth_bias*v),
-                    bloom_only:r.bloom_only,
-                    vertices:Vec::with_capacity(est_verts),indices:Vec::with_capacity(est_idxs)});
-                let group=groups.last_mut().unwrap();
-                let entry = &mut (&mut group.vertices,&mut group.indices);
+                let (mut vertices, mut indices, mut layers) = recycled
+                    .pop()
+                    .unwrap_or_else(|| (Vec::with_capacity(est_verts), Vec::with_capacity(est_idxs), Vec::with_capacity(r.texture_layers.len())));
+                vertices.reserve(est_verts);
+                indices.reserve(est_idxs);
+                layers.extend(r.texture_layers.iter().map(|l| l.at_time(&emitter.cps, collection_age)));
+                out.push(FxBatch {
+                    texture_idx: r.texture_idx,
+                    blend: r.blend,
+                    rope_rect,
+                    gradient: r.gradient.clone(),
+                    base_mix: r.base_mix,
+                    base_enabled: r.base_enabled,
+                    texture_layers: layers,
+                    depth_feather: r.depth_feather,
+                    depth_offset: cam_fwd.map(|v| -r.depth_bias * v),
+                    bloom_only: r.bloom_only,
+                    vertices,
+                    indices,
+                });
+                let group = out.last_mut().unwrap();
+                let entry = &mut (&mut group.vertices, &mut group.indices);
                 let uv_for = |p: &Particle| -> SpriteSample {
                     let mut sample = tex_meta.and_then(|t| t.sequences.iter().find(|(id,_)| *id == p.sequence)
                         .map(|(_,sheet)| sheet).or(t.sheet.as_ref())).map(|sheet| {
@@ -844,24 +887,25 @@ impl FxScene {
                         }
                         // Exact Source 2 `C_OP_RenderRopes` (`decompile_2653.c`):
                         // 4-CP Catmull-Rom spline tessellation + cumulative world-space V tiling.
-                        let mut raw_pts: Vec<([f32; 3], f32, [f32; 3], f32, f32, f32, Option<[f32; 3]>)> = Vec::with_capacity(n);
+                        rope_raw.clear();
+                        rope_raw.reserve(n);
                         for p in &emitter.particles {
                             let pos = apply_camera_bias(p.pos, cam_fwd, r.camera_bias);
                             let rad = (p.radius * r.radius_scale).clamp(0.001, emitter.max_radius);
                             let alpha = (p.alpha * r.alpha_scale).clamp(0.0, 1.0);
                             let age_norm = (p.age / p.lifetime.max(1e-6)).clamp(0.0, 1.0);
-                            raw_pts.push((pos, rad, p.color, alpha, age_norm, p.age, p.normal));
+                            rope_raw.push((pos, rad, p.color, alpha, age_norm, p.age, p.normal));
                         }
                         let tess = rp.tesselation.clamp(1, 6);
                         let max_seg_jump = emitter.max_radius * 4.5;
-                        let mut samples: Vec<([f32; 3], f32, [f32; 3], f32, bool, f32, f32, Option<[f32; 3]>)> =
-                            Vec::with_capacity((n - 1) * tess + 1);
+                        rope_samples.clear();
+                        rope_samples.reserve((n - 1) * tess + 1);
                         for k in 0..(n - 1) {
-                            let jump = len3(sub(raw_pts[k + 1].0, raw_pts[k].0)) > max_seg_jump;
-                            let p0 = raw_pts[k.saturating_sub(1)];
-                            let p1 = raw_pts[k];
-                            let p2 = raw_pts[k + 1];
-                            let p3 = raw_pts[(k + 2).min(n - 1)];
+                            let jump = len3(sub(rope_raw[k + 1].0, rope_raw[k].0)) > max_seg_jump;
+                            let p0 = rope_raw[k.saturating_sub(1)];
+                            let p1 = rope_raw[k];
+                            let p2 = rope_raw[k + 1];
+                            let p3 = rope_raw[(k + 2).min(n - 1)];
                             let steps = if jump { 1 } else { tess };
                             for s in 0..steps {
                                 let t = s as f32 / steps as f32;
@@ -885,13 +929,13 @@ impl FxScene {
                                     (None, Some(b)) => Some(b),
                                     (None, None) => None,
                                 };
-                                samples.push((pos, rad, rgb, alpha, jump && s == 0, age_norm, age, nrm));
+                                rope_samples.push((pos, rad, rgb, alpha, jump && s == 0, age_norm, age, nrm));
                             }
                         }
-                        let last = raw_pts[n - 1];
-                        samples.push((last.0, last.1, last.2, last.3, false, last.4, last.5, last.6));
+                        let last = rope_raw[n - 1];
+                        rope_samples.push((last.0, last.1, last.2, last.3, false, last.4, last.5, last.6));
 
-                        let m = samples.len();
+                        let m = rope_samples.len();
                         let inv_m = 1.0 / (m - 1).max(1) as f32;
                         let inv_v_world = 1.0 / rp.tex_v_world_size.max(1.0);
                         let (u_l, u_r) = if r.flip_u { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) };
@@ -900,9 +944,9 @@ impl FxScene {
                         let mut prev_side: Option<[f32; 3]> = None;
                         let span = tess.max(2);
                         for k in 0..m {
-                            let (pos, mut rad, rgb, mut alpha, _, age_norm, age, nrm) = samples[k];
+                            let (pos, mut rad, rgb, mut alpha, _, age_norm, age, nrm) = rope_samples[k];
                             if k > 0 {
-                                let step_d = len3(sub(pos, samples[k - 1].0));
+                                let step_d = len3(sub(pos, rope_samples[k - 1].0));
                                 if step_d <= max_seg_jump {
                                     cum_dist_s2 += step_d / S2_SCALE;
                                 } else {
@@ -928,14 +972,14 @@ impl FxScene {
                             // Smooth tangent across the local control-point neighborhood without
                             // crossing jump breaks so spawn jitter doesn't twist wide ribbons.
                             let mut k0 = k;
-                            while k0 > 0 && k - k0 < span && !samples[k0 - 1].4 {
+                            while k0 > 0 && k - k0 < span && !rope_samples[k0 - 1].4 {
                                 k0 -= 1;
                             }
                             let mut k1 = k;
-                            while k1 + 1 < m && k1 - k < span && !samples[k1].4 {
+                            while k1 + 1 < m && k1 - k < span && !rope_samples[k1].4 {
                                 k1 += 1;
                             }
-                            let tang = sub(samples[k1].0, samples[k0].0);
+                            let tang = sub(rope_samples[k1].0, rope_samples[k0].0);
                             let tlen = len3(tang);
                             let axis = if tlen > 1e-5 {
                                 [tang[0] / tlen, tang[1] / tlen, tang[2] / tlen]
@@ -960,7 +1004,7 @@ impl FxScene {
                                 }
                             }
                             prev_side = Some(side);
-                            let mut v = (rp.tex_v_scroll_rate * self.time + rp.tex_v_offset + cum_dist_s2) * inv_v_world;
+                            let mut v = (rp.tex_v_scroll_rate * scene_time + rp.tex_v_offset + cum_dist_s2) * inv_v_world;
                             if r.flip_v {
                                 v = 1.0 - v;
                             }
@@ -968,7 +1012,7 @@ impl FxScene {
                             let mut rp_pt = [pos[0] + side[0] * rad, pos[1] + side[1] * rad, pos[2] + side[2] * rad];
                             // Prevent inner-edge foldover (bowtie caustics) when a wide ribbon bends
                             // tighter than its half-width.
-                            if k > 0 && !samples[k - 1].4 {
+                            if k > 0 && !rope_samples[k - 1].4 {
                                 let pbase = entry.0.len() - 2 * FX_VERTEX_FLOATS;
                                 let pl = [entry.0[pbase], entry.0[pbase + 1], entry.0[pbase + 2]];
                                 let pr = [
@@ -976,7 +1020,7 @@ impl FxScene {
                                     entry.0[pbase + FX_VERTEX_FLOATS + 1],
                                     entry.0[pbase + FX_VERTEX_FLOATS + 2],
                                 ];
-                                let step_dir = sub(pos, samples[k - 1].0);
+                                let step_dir = sub(pos, rope_samples[k - 1].0);
                                 let step_len = len3(step_dir);
                                 if step_len > 1e-5 && step_len <= max_seg_jump {
                                     let sd = [step_dir[0] / step_len, step_dir[1] / step_len, step_dir[2] / step_len];
@@ -1000,10 +1044,10 @@ impl FxScene {
                             entry.0.extend_from_slice(&[rx, ry, rz, u_r, v, col[0], col[1], col[2], col[3], u_r, v, 0.0, 1.0, v]);
                         }
                         for k in 0..(m - 1) {
-                            if samples[k].4 {
+                            if rope_samples[k].4 {
                                 continue;
                             }
-                            let d = len3(sub(samples[k + 1].0, samples[k].0));
+                            let d = len3(sub(rope_samples[k + 1].0, rope_samples[k].0));
                             if d > max_seg_jump {
                                 continue;
                             }
@@ -1017,16 +1061,12 @@ impl FxScene {
         }
 
         // Draw MOD2X modulation passes first, then alpha/blend-add layers, then pure additive glows on top.
-        let mut out: Vec<FxBatch> = groups
-            .into_iter()
-            .filter(|b| !b.vertices.is_empty())
-            .map(|mut batch| {
-                if batch.blend != BlendMode::Add && batch.blend != BlendMode::Mod2X {
-                    sort_transparent_quads(&batch.vertices, &mut batch.indices, cam_fwd);
-                }
-                batch
-            })
-            .collect();
+        out.retain(|b| !b.vertices.is_empty());
+        for batch in out.iter_mut() {
+            if batch.blend != BlendMode::Add && batch.blend != BlendMode::Mod2X {
+                sort_transparent_quads(&batch.vertices, &mut batch.indices, cam_fwd, &mut self.quad_sort_scratch);
+            }
+        }
         out.sort_by_key(|b| match b.blend {
             BlendMode::Mod2X => 0,
             BlendMode::Alpha => 1,
@@ -1035,13 +1075,11 @@ impl FxScene {
             BlendMode::BlendAdd => 4,
             BlendMode::Add => 5,
         });
-        out
     }
 
-    /// Collect active `C_OP_RenderDeferredLight` point lights in glTF model space
-    /// (`deferred_local_light_pc_50_ps` / `dota_local_light-0.asm`).
-    pub fn build_lights(&self) -> Vec<FxLight> {
-        let mut lights = Vec::new();
+    /// Collect active `C_OP_RenderDeferredLight` point lights in glTF model space into `lights`.
+    pub fn build_lights_into(&self, lights: &mut Vec<FxLight>) {
+        lights.clear();
         for emitter in &self.emitters {
             if emitter.particles.is_empty() || emitter.renderers.is_empty() {
                 continue;
@@ -1073,23 +1111,26 @@ impl FxScene {
             });
             lights.truncate(MAX_FX_LIGHTS);
         }
-        lights
     }
 }
 
-fn sort_transparent_quads(vertices: &[f32], indices: &mut [u32], forward: [f32; 3]) {
-    let mut quads: Vec<(f32, [u32; 6])> = indices.chunks_exact(6).map(|q| {
+fn sort_transparent_quads(vertices: &[f32], indices: &mut [u32], forward: [f32; 3], quads: &mut Vec<(f32, [u32; 6])>) {
+    quads.clear();
+    quads.reserve(indices.len() / 6);
+    for q in indices.chunks_exact(6) {
         let mut depth = 0.0;
         for &index in q {
             let offset = index as usize * FX_VERTEX_FLOATS;
-            if let Some(p) = vertices.get(offset..offset+3) {
-                depth += p[0]*forward[0]+p[1]*forward[1]+p[2]*forward[2];
+            if let Some(p) = vertices.get(offset..offset + 3) {
+                depth += p[0] * forward[0] + p[1] * forward[1] + p[2] * forward[2];
             }
         }
-        (depth, [q[0],q[1],q[2],q[3],q[4],q[5]])
-    }).collect();
-    quads.sort_by(|a,b| b.0.total_cmp(&a.0));
-    for (out, (_, q)) in indices.chunks_exact_mut(6).zip(quads) { out.copy_from_slice(&q); }
+        quads.push((depth, [q[0], q[1], q[2], q[3], q[4], q[5]]));
+    }
+    quads.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (out, &(_, q)) in indices.chunks_exact_mut(6).zip(quads.iter()) {
+        out.copy_from_slice(&q);
+    }
 }
 
 fn apply_camera_bias(pos: [f32; 3], cam_fwd: [f32; 3], bias: f32) -> [f32; 3] {
@@ -1298,7 +1339,7 @@ mod tests {
         .unwrap();
         let mut bank = CpBank::default();
         apply_pre_emission(&kv, &mut bank, 1.35);
-        let cp = bank.cps.get(&5).unwrap();
+        let cp = bank.get(5).unwrap();
         assert!((cp.raw[0] - 1.35).abs() < 1e-5);
     }
 

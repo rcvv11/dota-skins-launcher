@@ -248,12 +248,21 @@ pub fn load_scene(
         }
     }
 
+    let ordered_attachment_models = ordered_attachment_models(&attachments, rig);
+    let mut ordered_item_skin_keys: Vec<String> = rig.item_skin_mats.keys().cloned().collect();
+    ordered_item_skin_keys.sort();
     let mut scene = FxScene {
         textures,
         emitters,
         rng: 0x243f_6a88_85a3_08d3,
         time: 0.0,
         attachments,
+        ordered_attachment_models,
+        ordered_item_skin_keys,
+        parent_samples_scratch: Vec::new(),
+        rope_raw_scratch: Vec::new(),
+        rope_samples_scratch: Vec::new(),
+        quad_sort_scratch: Vec::new(),
     };
 
     let secondary: HashSet<_> = scene.emitters.iter().flat_map(|e|&e.renderers)
@@ -270,13 +279,7 @@ pub fn load_scene(
     scene
 }
 
-pub(super) fn norm_res(path: &str) -> String {
-    path.trim()
-        .trim_start_matches('/')
-        .replace('\\', "/")
-        .trim_end_matches("_c")
-        .to_ascii_lowercase()
-}
+pub(super) use crate::s2res::norm_res;
 
 pub(super) fn collect_refs(kv: &Kv3, snaps: &mut HashSet<String>, texs: &mut HashSet<String>) {
     if let Some(s) = kv.get("m_hSnapshot").and_then(Kv3::as_str) {

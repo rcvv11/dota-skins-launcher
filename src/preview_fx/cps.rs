@@ -2,7 +2,9 @@ use super::*;
 
 // ---------------------------------------------------------------- control points
 
-#[derive(Clone)]
+pub(super) const MAX_CPS: usize = 64;
+
+#[derive(Clone, Copy)]
 pub(super) struct CpValue {
     /// Orthonormal rotation + glTF world position (for attached/spatial CPs).
     pub(super) mat: Mat4,
@@ -22,11 +24,21 @@ impl Default for CpValue {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct CpBank {
-    pub(super) cps: HashMap<usize, CpValue>,
+    pub(super) cps: [Option<CpValue>; MAX_CPS],
     pub(super) snapshots: HashMap<usize, SnapshotData>,
     pub(super) drivers: HashMap<usize, AttachmentDriver>,
+}
+
+impl Default for CpBank {
+    fn default() -> Self {
+        Self {
+            cps: [None; MAX_CPS],
+            snapshots: HashMap::new(),
+            drivers: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -52,19 +64,38 @@ pub(super) fn inverse_attachment(m: Mat4) -> Mat4 {
 }
 
 impl CpBank {
+    #[inline]
+    pub(super) fn get(&self, cp: usize) -> Option<&CpValue> {
+        self.cps.get(cp).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, cp: usize, value: CpValue) {
+        if let Some(slot) = self.cps.get_mut(cp) {
+            *slot = Some(value);
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_default(&mut self, cp: usize) -> Option<&mut CpValue> {
+        self.cps.get_mut(cp).map(|slot| slot.get_or_insert_with(CpValue::default))
+    }
+
+    #[inline]
     pub(super) fn pos(&self, cp: usize) -> [f32; 3] {
-        self.cps
-            .get(&cp)
+        self.get(cp)
             .map(|c| [c.mat[12], c.mat[13], c.mat[14]])
             .unwrap_or([0.0; 3])
     }
 
+    #[inline]
     pub(super) fn mat(&self, cp: usize) -> Mat4 {
-        self.cps.get(&cp).map(|c| c.mat).unwrap_or(S2_TO_GLTF_ROT)
+        self.get(cp).map(|c| c.mat).unwrap_or(S2_TO_GLTF_ROT)
     }
 
+    #[inline]
     pub(super) fn raw(&self, cp: usize) -> [f32; 3] {
-        self.cps.get(&cp).map(|c| c.raw).unwrap_or([0.0; 3])
+        self.get(cp).map(|c| c.raw).unwrap_or([0.0; 3])
     }
 }
 
@@ -129,7 +160,7 @@ pub(super) fn build_root_cps(
             }
         }
     }
-    bank.cps.insert(
+    bank.set(
         0,
         CpValue {
             mat: origin_mat,
@@ -172,7 +203,7 @@ pub(super) fn build_root_cps(
                     let off = d.get("m_vecOffset").and_then(Kv3::as_vec3).unwrap_or([0.0; 3]);
                     // CP 0 at world origin in preview configs is still placed on the hero/item.
                     if cp == 0 {
-                        bank.cps.insert(
+                        bank.set(
                             0,
                             CpValue {
                                 mat: origin_mat,
@@ -186,7 +217,7 @@ pub(super) fn build_root_cps(
                         m[12] = p[0];
                         m[13] = p[1];
                         m[14] = p[2];
-                        bank.cps.insert(
+                        bank.set(
                             cp,
                             CpValue {
                                 mat: m,
@@ -229,7 +260,7 @@ pub(super) fn build_root_cps(
                 } else if cp == 0 && item_cp0_att.is_some() {
                     // Keep the animated wearable attachment driver on CP 0.
                 }
-                bank.cps.insert(
+                bank.set(
                     cp,
                     CpValue {
                         mat,
@@ -256,7 +287,7 @@ pub(super) fn build_root_cps(
         m[12] = p[0];
         m[13] = p[1];
         m[14] = p[2];
-        bank.cps.insert(
+        bank.set(
             cp as usize,
             CpValue {
                 mat: m,
@@ -268,7 +299,7 @@ pub(super) fn build_root_cps(
 
     // Apply prismatic gem color on CP 15 (RGB 0..255) & CP 16 (enable = 1).
     if let Some(rgb) = eff.gem_rgb {
-        bank.cps.insert(
+        bank.set(
             15,
             CpValue {
                 mat: S2_TO_GLTF_ROT,
@@ -276,7 +307,7 @@ pub(super) fn build_root_cps(
                 spatial: false,
             },
         );
-        bank.cps.insert(
+        bank.set(
             16,
             CpValue {
                 mat: S2_TO_GLTF_ROT,
@@ -289,12 +320,38 @@ pub(super) fn build_root_cps(
     Some(bank)
 }
 
+/// Deterministic lookup order for model attachments: hero body first, then item models alphabetically.
+pub(super) fn ordered_attachment_models(
+    attachments: &HashMap<String, HashMap<String, AttachmentDef>>,
+    rig: &ModelRig,
+) -> Vec<String> {
+    let mut keys: Vec<String> = attachments.keys().cloned().collect();
+    keys.sort_by(|a, b| {
+        let a_is_item = rig.item_bones.contains_key(a);
+        let b_is_item = rig.item_bones.contains_key(b);
+        a_is_item.cmp(&b_is_item).then_with(|| a.cmp(b))
+    });
+    keys
+}
+
 pub(super) fn resolve_attachment(
     att_name: &str,
     item_model: Option<&str>,
     prefer_hero: bool,
     rig: &ModelRig,
     attachments: &HashMap<String, HashMap<String, AttachmentDef>>,
+) -> Option<Mat4> {
+    let keys = ordered_attachment_models(attachments, rig);
+    resolve_attachment_ordered(att_name, item_model, prefer_hero, rig, attachments, &keys)
+}
+
+pub(super) fn resolve_attachment_ordered(
+    att_name: &str,
+    item_model: Option<&str>,
+    prefer_hero: bool,
+    rig: &ModelRig,
+    attachments: &HashMap<String, HashMap<String, AttachmentDef>>,
+    ordered_models: &[String],
 ) -> Option<Mat4> {
     let try_model = |model_key: &str, bones: &HashMap<String, Mat4>| -> Option<Mat4> {
         let a = attachments.get(model_key)?.get(att_name)?;
@@ -309,14 +366,7 @@ pub(super) fn resolve_attachment(
             }
         }
     }
-    // Search all loaded models' attachments deterministically: hero body first, then items sorted by key.
-    let mut keys: Vec<&String> = attachments.keys().collect();
-    keys.sort_by(|a, b| {
-        let a_is_item = rig.item_bones.contains_key(*a);
-        let b_is_item = rig.item_bones.contains_key(*b);
-        a_is_item.cmp(&b_is_item).then_with(|| a.cmp(b))
-    });
-    for mkey in keys {
+    for mkey in ordered_models {
         if let Some(a) = attachments.get(mkey).and_then(|amap| amap.get(att_name)) {
             let bones = rig.item_bones.get(mkey).unwrap_or(&rig.hero_bones);
             return Some(attachment_matrix(a, bones, &rig.hero_bones));
@@ -403,7 +453,7 @@ pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank, entity_scale: f32)
         match class {
             "C_OP_SetControlPointFromObjectScale" => {
                 let cp = op.get("m_nCPOutput").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
-                bank.cps.insert(
+                bank.set(
                     cp,
                     CpValue {
                         mat: S2_TO_GLTF_ROT,
@@ -452,8 +502,9 @@ pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank, entity_scale: f32)
                     ((val - in_min) / (in_max - in_min)).clamp(0.0, 1.0)
                 };
                 let mapped = out_min + (out_max - out_min) * t;
-                let entry = bank.cps.entry(out_cp).or_default();
-                entry.raw[out_field] = mapped;
+                if let Some(entry) = bank.get_or_insert_default(out_cp) {
+                    entry.raw[out_field] = mapped;
+                }
             }
             "C_OP_RemapSpeedtoCP" => {
                 let out_cp = op
@@ -478,8 +529,9 @@ pub(super) fn apply_pre_emission(kv: &Kv3, bank: &mut CpBank, entity_scale: f32)
                     ((0.0 - in_min) / (in_max - in_min)).clamp(0.0, 1.0)
                 };
                 let mapped = out_min + (out_max - out_min) * t;
-                let entry = bank.cps.entry(out_cp).or_default();
-                entry.raw[out_field] = mapped;
+                if let Some(entry) = bank.get_or_insert_default(out_cp) {
+                    entry.raw[out_field] = mapped;
+                }
             }
             _ => {}
         }
@@ -503,7 +555,7 @@ pub(super) fn set_cp_offset(bank: &mut CpBank, cp: usize, pos: [f32; 3], world: 
     mat[12] = world_p[0];
     mat[13] = world_p[1];
     mat[14] = world_p[2];
-    bank.cps.insert(
+    bank.set(
         cp,
         CpValue {
             mat,
@@ -536,8 +588,8 @@ pub(super) fn remap_child_cps(kv: &Kv3, parent_bank: &CpBank, child_index: usize
                     let child_cp = op.get("m_nChildControlPoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
                     let first_src = op.get("m_nFirstSourcePoint").and_then(Kv3::as_i32).unwrap_or(0).clamp(0, 63) as usize;
                     let src_cp = (first_src + child_index).min(63);
-                    if let Some(v) = parent_bank.cps.get(&src_cp) {
-                        child.cps.insert(child_cp, v.clone());
+                    if let Some(&v) = parent_bank.get(src_cp) {
+                        child.set(child_cp, v);
                         if let Some(driver) = parent_bank.drivers.get(&src_cp) {
                             child.drivers.insert(child_cp, driver.clone());
                         } else {
@@ -562,8 +614,8 @@ pub(super) fn remap_child_cps(kv: &Kv3, parent_bank: &CpBank, child_index: usize
                     .unwrap_or(0)
                     .clamp(0, 63) as usize;
                 let src_cp = parent_anchor_cp(kv);
-                if let Some(v) = parent_bank.cps.get(&src_cp) {
-                    child.cps.insert(dst_cp, v.clone());
+                if let Some(&v) = parent_bank.get(src_cp) {
+                    child.set(dst_cp, v);
                     if let Some(driver) = parent_bank.drivers.get(&src_cp) {
                         child.drivers.insert(dst_cp, driver.clone());
                     } else {
@@ -615,8 +667,8 @@ mod tests {
     #[test]
     fn remap_child_cps_removes_stale_driver_when_source_is_undriven() {
         let mut parent = CpBank::default();
-        parent.cps.insert(1, CpValue { raw: [10.0, 20.0, 30.0], ..Default::default() });
-        parent.cps.insert(4, CpValue { raw: [1.0, 2.0, 3.0], ..Default::default() });
+        parent.set(1, CpValue { raw: [10.0, 20.0, 30.0], ..Default::default() });
+        parent.set(4, CpValue { raw: [1.0, 2.0, 3.0], ..Default::default() });
         parent.drivers.insert(
             4,
             AttachmentDriver {
@@ -639,6 +691,18 @@ mod tests {
         let mut offset_bank = parent.clone();
         set_cp_offset(&mut offset_bank, 4, [5.0, 0.0, 0.0], false, 1);
         assert!(!offset_bank.drivers.contains_key(&4));
+    }
+
+    #[test]
+    fn flat_cp_bank_handles_bounds_safely() {
+        let mut bank = CpBank::default();
+        bank.set(0, CpValue { raw: [1.0, 2.0, 3.0], ..Default::default() });
+        bank.set(63, CpValue { raw: [4.0, 5.0, 6.0], ..Default::default() });
+        bank.set(64, CpValue { raw: [9.0, 9.0, 9.0], ..Default::default() });
+        assert_eq!(bank.raw(0), [1.0, 2.0, 3.0]);
+        assert_eq!(bank.raw(63), [4.0, 5.0, 6.0]);
+        assert!(bank.get(64).is_none());
+        assert_eq!(bank.raw(64), [0.0, 0.0, 0.0]);
     }
 }
 

@@ -15,9 +15,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::kv3::Kv3;
-use crate::math::{Mat4, IDENTITY, S2_TO_GLTF_ROT};
+use crate::math::{
+    mul as mul_mat4, normalize_or, transform_dir as mul_dir, transform_point as mul_point, trs_mat4, Mat4, IDENTITY,
+    S2_TO_GLTF_ROT,
+};
 use crate::preview_fx::ModelRig;
-use crate::s2res::{self, PakIndex, ResourceBlocks};
+use crate::s2res::{self, norm_res, rd_f32, rd_i32, rd_u16, rd_u32, rd_u64, read_cstr_at, PakIndex, ResourceBlocks};
 
 /// Source 2 inches -> glTF meters.
 const S2_SCALE: f32 = 0.0254;
@@ -34,6 +37,226 @@ const GLTF_TO_S2_ROT: Mat4 = [
 
 /// Decoded RGBA8 image (`[width, height]`, row-major RGBA).
 pub type TexImage = ([usize; 2], Vec<u8>);
+
+/// OpenGL upload format for a pooled 2D texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureKind {
+    Srgb,
+    Linear,
+    Lookup,
+}
+
+/// One unique decoded 2D texture in a scene's [`TexturePool`].
+pub struct PooledTexture {
+    pub kind: TextureKind,
+    pub image: TexImage,
+}
+
+/// Deduplicated pool of decoded 2D textures and cubemaps shared across all draw calls in a scene.
+#[derive(Default)]
+pub struct TexturePool {
+    pub textures: Vec<PooledTexture>,
+    pub cubemaps: Vec<Arc<s2res::NativeCubemap>>,
+    tex_keys: Vec<Option<(String, TextureKind)>>,
+    cube_keys: Vec<Option<String>>,
+    tex_index: HashMap<(String, TextureKind), Option<usize>>,
+    cube_index: HashMap<String, Option<usize>>,
+}
+
+impl TexturePool {
+    /// Decodes a VPK `.vtex_c` texture once per `(normalized_path, is_normal, kind)` and returns its pool index.
+    pub fn intern_texture(
+        &mut self,
+        pak: &mut PakIndex,
+        tex_key: &str,
+        kind: TextureKind,
+        is_normal: bool,
+    ) -> Option<usize> {
+        let norm = norm_res(tex_key);
+        if norm.is_empty() {
+            return None;
+        }
+        let cache_name = if is_normal { format!("n:{norm}") } else { norm.clone() };
+        let key = (cache_name, kind);
+        if let Some(&cached) = self.tex_index.get(&key) {
+            return cached;
+        }
+        let vtex_c = format!("{norm}_c");
+        let mut decoded = pak.read(&vtex_c).and_then(|b| s2res::decode_vtex_rgba(&b));
+        if is_normal {
+            if let Some((_, ref mut rgba)) = decoded {
+                unpack_dxt5nm_if_needed(rgba);
+            }
+        }
+        let idx = decoded.map(|image| {
+            let idx = self.textures.len();
+            self.textures.push(PooledTexture { kind, image });
+            self.tex_keys.push(Some(key.clone()));
+            idx
+        });
+        self.tex_index.insert(key, idx);
+        idx
+    }
+
+    /// Decodes a VPK `.vtex_c` cubemap once per normalized path and returns its pool index.
+    pub fn intern_cubemap(&mut self, pak: &mut PakIndex, path: &str) -> Option<usize> {
+        let norm = norm_res(path);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(&cached) = self.cube_index.get(&norm) {
+            return cached;
+        }
+        let vtex_c = format!("{norm}_c");
+        let decoded = pak.read(&vtex_c).and_then(|blob| s2res::decode_vtex_cubemap(&blob)).map(Arc::new);
+        let idx = decoded.map(|cube| {
+            let idx = self.cubemaps.len();
+            self.cubemaps.push(cube);
+            self.cube_keys.push(Some(norm.clone()));
+            idx
+        });
+        self.cube_index.insert(norm, idx);
+        idx
+    }
+
+    /// Inserts a derived/mutated texture (e.g. prismatic tint or brightened particle mesh) as a new pool entry.
+    pub fn push_unique_texture(&mut self, kind: TextureKind, image: TexImage) -> usize {
+        let idx = self.textures.len();
+        self.textures.push(PooledTexture { kind, image });
+        self.tex_keys.push(None);
+        idx
+    }
+
+    /// Merges `other` into `self`, deduplicating keyed textures/cubemaps and remapping indices on `parts`.
+    pub fn merge_from(&mut self, other: TexturePool, parts: &mut [NativePart]) {
+        let mut tex_remap = Vec::with_capacity(other.textures.len());
+        for (tex, key_opt) in other.textures.into_iter().zip(other.tex_keys) {
+            let dst = if let Some(key) = key_opt {
+                if let Some(Some(existing)) = self.tex_index.get(&key).copied() {
+                    existing
+                } else {
+                    let idx = self.textures.len();
+                    self.textures.push(tex);
+                    self.tex_keys.push(Some(key.clone()));
+                    self.tex_index.insert(key, Some(idx));
+                    idx
+                }
+            } else {
+                let idx = self.textures.len();
+                self.textures.push(tex);
+                self.tex_keys.push(None);
+                idx
+            };
+            tex_remap.push(dst);
+        }
+
+        let mut cube_remap = Vec::with_capacity(other.cubemaps.len());
+        for (cube, key_opt) in other.cubemaps.into_iter().zip(other.cube_keys) {
+            let dst = if let Some(key) = key_opt {
+                if let Some(Some(existing)) = self.cube_index.get(&key).copied() {
+                    existing
+                } else {
+                    let idx = self.cubemaps.len();
+                    self.cubemaps.push(cube);
+                    self.cube_keys.push(Some(key.clone()));
+                    self.cube_index.insert(key, Some(idx));
+                    idx
+                }
+            } else {
+                let idx = self.cubemaps.len();
+                self.cubemaps.push(cube);
+                self.cube_keys.push(None);
+                idx
+            };
+            cube_remap.push(dst);
+        }
+
+        let map_tex = |slot: &mut Option<usize>| {
+            *slot = slot.and_then(|i| tex_remap.get(i).copied());
+        };
+        for p in parts {
+            map_tex(&mut p.color_tex);
+            map_tex(&mut p.normal_tex);
+            map_tex(&mut p.masks1_tex);
+            map_tex(&mut p.masks2_tex);
+            map_tex(&mut p.detail_tex);
+            map_tex(&mut p.detail2_tex);
+            map_tex(&mut p.specular_warp_tex);
+            map_tex(&mut p.diffuse_warp_tex);
+            map_tex(&mut p.fresnel_warp_tex);
+            p.env_map = p.env_map.and_then(|i| cube_remap.get(i).copied());
+        }
+    }
+
+    /// Removes 2D textures no longer referenced by `parts` and remaps all part texture indices.
+    pub fn compact_unused(&mut self, parts: &mut [NativePart]) {
+        if self.textures.is_empty() {
+            return;
+        }
+        let mut used = vec![false; self.textures.len()];
+        let mark = |slot: Option<usize>, used: &mut [bool]| {
+            if let Some(i) = slot {
+                if let Some(u) = used.get_mut(i) {
+                    *u = true;
+                }
+            }
+        };
+        for p in parts.iter() {
+            mark(p.color_tex, &mut used);
+            mark(p.normal_tex, &mut used);
+            mark(p.masks1_tex, &mut used);
+            mark(p.masks2_tex, &mut used);
+            mark(p.detail_tex, &mut used);
+            mark(p.detail2_tex, &mut used);
+            mark(p.specular_warp_tex, &mut used);
+            mark(p.diffuse_warp_tex, &mut used);
+            mark(p.fresnel_warp_tex, &mut used);
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        let mut remap = vec![None; self.textures.len()];
+        let mut new_textures = Vec::with_capacity(self.textures.len());
+        let mut new_keys = Vec::with_capacity(self.tex_keys.len());
+        let old_textures = std::mem::take(&mut self.textures);
+        let old_keys = std::mem::take(&mut self.tex_keys);
+        for ((idx, tex), key_opt) in old_textures.into_iter().enumerate().zip(old_keys) {
+            if used[idx] {
+                let dst = new_textures.len();
+                remap[idx] = Some(dst);
+                new_textures.push(tex);
+                new_keys.push(key_opt);
+            }
+        }
+        self.textures = new_textures;
+        self.tex_keys = new_keys;
+        self.tex_index.retain(|_, val| match val {
+            None => true,
+            Some(old_idx) => {
+                if let Some(new_idx) = remap.get(*old_idx).copied().flatten() {
+                    *old_idx = new_idx;
+                    true
+                } else {
+                    false
+                }
+            }
+        });
+        let map_tex = |slot: &mut Option<usize>| {
+            *slot = slot.and_then(|i| remap.get(i).copied().flatten());
+        };
+        for p in parts {
+            map_tex(&mut p.color_tex);
+            map_tex(&mut p.normal_tex);
+            map_tex(&mut p.masks1_tex);
+            map_tex(&mut p.masks2_tex);
+            map_tex(&mut p.detail_tex);
+            map_tex(&mut p.detail2_tex);
+            map_tex(&mut p.specular_warp_tex);
+            map_tex(&mut p.diffuse_warp_tex);
+            map_tex(&mut p.fresnel_warp_tex);
+        }
+    }
+}
 
 pub const VERTEX_FLOATS: usize = 12;
 
@@ -152,22 +375,23 @@ pub struct NativePart {
     /// initial posed geometry for bounds and particle surface sampling.
     pub skin: Option<NativeSkin>,
     pub indices: Vec<u32>,
-    pub color_tex: Option<TexImage>,
-    pub normal_tex: Option<TexImage>,
-    pub masks1_tex: Option<TexImage>,
-    pub masks2_tex: Option<TexImage>,
-    pub detail_tex: Option<TexImage>,
-    pub detail2_tex: Option<TexImage>,
-    pub specular_warp_tex: Option<TexImage>,
-    pub diffuse_warp_tex: Option<TexImage>,
-    pub fresnel_warp_tex: Option<TexImage>,
-    pub env_map: Option<Arc<s2res::NativeCubemap>>,
+    pub color_tex: Option<usize>,
+    pub normal_tex: Option<usize>,
+    pub masks1_tex: Option<usize>,
+    pub masks2_tex: Option<usize>,
+    pub detail_tex: Option<usize>,
+    pub detail2_tex: Option<usize>,
+    pub specular_warp_tex: Option<usize>,
+    pub diffuse_warp_tex: Option<usize>,
+    pub fresnel_warp_tex: Option<usize>,
+    pub env_map: Option<usize>,
     pub mat: HeroMaterialParams,
 }
 
 /// Complete assembled hero + wearables scene loaded natively from `pak01_dir.vpk`.
 pub struct NativeScene {
     pub parts: Vec<NativePart>,
+    pub textures: TexturePool,
     pub min: [f32; 3],
     pub max: [f32; 3],
     pub rig: ModelRig,
@@ -199,7 +423,10 @@ impl NativeScene {
     /// to hero and wearable geometry, bounds, skinning palettes, and rig anchors
     /// without rotating the world-space pedestal or portrait camera/lights.
     pub fn set_hero_rotation(&mut self, angles_s2: [f32; 3]) {
-        let r_s2 = if angles_s2.iter().all(|a| !a.is_finite() || a.abs() < 1e-6) {
+        if angles_s2.iter().any(|a| !a.is_finite()) {
+            return;
+        }
+        let r_s2 = if angles_s2.iter().all(|a| a.abs() < 1e-6) {
             IDENTITY
         } else {
             qangle_matrix_s2(angles_s2)
@@ -221,12 +448,13 @@ impl NativeScene {
         }
         let r_gltf = mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &delta_s2), &GLTF_TO_S2_ROT);
         self.animator.hero_rot_s2 = r_s2;
+        let (prev_min, prev_max) = (self.min, self.max);
         self.min = [f32::MAX; 3];
         self.max = [f32::MIN; 3];
         for part in &mut self.parts {
             for v in part.vertices.chunks_exact_mut(VERTEX_FLOATS) {
                 let p = mul_point(&r_gltf, [v[0], v[1], v[2]]);
-                let n = norm3(mul_dir(&r_gltf, [v[3], v[4], v[5]]));
+                let n = normalize_or(mul_dir(&r_gltf, [v[3], v[4], v[5]]), [0.0, 1.0, 0.0]);
                 let t = mul_dir(&r_gltf, [v[8], v[9], v[10]]);
                 v[0..3].copy_from_slice(&p);
                 v[3..6].copy_from_slice(&n);
@@ -241,6 +469,10 @@ impl NativeScene {
             if let Some(skin) = &mut part.skin {
                 skin.palette.hero_rot_s2 = r_s2;
             }
+        }
+        if self.min[0] > self.max[0] {
+            self.min = prev_min;
+            self.max = prev_max;
         }
         for map in [&mut self.rig.hero_bones, &mut self.rig.hero_skin_mats] {
             for m in map.values_mut() {
@@ -302,12 +534,26 @@ pub struct SkinPalette {
 
 impl SkinPalette {
     pub fn matrices(&self, worlds: &[Vec<Mat4>]) -> Vec<Mat4> {
-        self.bones.iter().map(|(index, inverse_bind)| {
-            let skin = index.and_then(|i| worlds.get(self.rig)?.get(i))
-                .map(|world| mul_mat4(world, inverse_bind)).unwrap_or(IDENTITY);
+        let mut out = Vec::with_capacity(self.bones.len());
+        self.fill_matrices(worlds, &mut out);
+        out
+    }
+
+    pub fn fill_matrices(&self, worlds: &[Vec<Mat4>], out: &mut Vec<Mat4>) {
+        out.clear();
+        out.reserve(self.bones.len());
+        let rig_worlds = worlds.get(self.rig);
+        for (index, inverse_bind) in &self.bones {
+            let skin = index
+                .and_then(|i| rig_worlds?.get(i))
+                .map(|world| mul_mat4(world, inverse_bind))
+                .unwrap_or(IDENTITY);
             let skin = mul_mat4(&self.hero_rot_s2, &skin);
-            scale_entity_matrix(mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&skin, S2_SCALE)), &GLTF_TO_S2_ROT),self.entity_scale)
-        }).collect()
+            out.push(scale_entity_matrix(
+                mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&skin, S2_SCALE)), &GLTF_TO_S2_ROT),
+                self.entity_scale,
+            ));
+        }
     }
 }
 
@@ -327,6 +573,11 @@ struct AnimatedRig {
     model: Option<String>,
     skeleton: Skeleton,
     clip: Option<AnimationClip>,
+    /// Precomputed wearable-bone -> hero-bone index mapping for bone merging without per-frame string lookups.
+    hero_merge: Vec<Option<usize>>,
+    posed_world: Vec<Mat4>,
+    posed_done: Vec<bool>,
+    skin_mats: Vec<Mat4>,
 }
 
 struct AnimationFrame {
@@ -349,8 +600,7 @@ impl NativeAnimator {
         self.rate != 0.0 && self.rigs.iter().any(|r| r.clip.as_ref().is_some_and(|c| c.frames.len() > 1))
     }
 
-    /// Loads a `C_OP_RenderModels` particle mesh (e.g. Terrorblade's default glowing blade
-    /// planes) and skins it rigidly to `bone_name` on the hero rig so it animates on GPU.
+    /// Loads a `C_OP_RenderModels` particle mesh and skins it rigidly to `bone_name` on the hero rig.
     #[allow(clippy::too_many_arguments)]
     pub fn build_particle_model(
         &self,
@@ -362,15 +612,15 @@ impl NativeAnimator {
         euler_s2: [f32; 3],
         scale: f32,
         color: [f32; 3],
-    ) -> Vec<NativePart> {
+    ) -> (Vec<NativePart>, TexturePool) {
         let Some(hero_rig) = self.rigs.first() else {
-            return Vec::new();
+            return (Vec::new(), TexturePool::default());
         };
         let bone_key = bone_name.to_ascii_lowercase();
         let Some(bone_idx) = hero_rig.skeleton.names.iter().position(|n| n == &bone_key) else {
-            return Vec::new();
+            return (Vec::new(), TexturePool::default());
         };
-        let Ok(loaded) = load_native_scene(
+        let Ok(mut loaded) = load_native_scene(
             pak,
             &[model_path.to_string()],
             &HashMap::new(),
@@ -379,7 +629,7 @@ impl NativeAnimator {
             &[],
             &|_| {},
         ) else {
-            return Vec::new();
+            return (Vec::new(), TexturePool::default());
         };
         let att_mat = trs_mat4(attach_pos_s2, attach_rot_s2);
         let rot_mat = qangle_matrix_s2(euler_s2);
@@ -396,7 +646,8 @@ impl NativeAnimator {
             hero_rot_s2: self.hero_rot_s2,
             bones: vec![(Some(bone_idx), local_s2)],
         };
-        let mut out = Vec::new();
+        let mut brightened: HashMap<usize, usize> = HashMap::new();
+        let mut out = Vec::with_capacity(loaded.parts.len());
         for mut part in loaded.parts {
             let raw_verts = part
                 .skin
@@ -419,12 +670,17 @@ impl NativeAnimator {
             part.mat.tint_color = color;
             part.mat.bloom_scale = part.mat.bloom_scale.max(1.8);
             part.mat.bloom_color = color;
-            if let Some((_, rgba)) = &mut part.color_tex {
-                for px in rgba.chunks_exact_mut(4) {
-                    px[0] = ((px[0] as f32 * 2.1).min(255.0)) as u8;
-                    px[1] = ((px[1] as f32 * 2.1).min(255.0)) as u8;
-                    px[2] = ((px[2] as f32 * 2.1).min(255.0)) as u8;
-                }
+            if let Some(orig_idx) = part.color_tex {
+                let bright_idx = *brightened.entry(orig_idx).or_insert_with(|| {
+                    let mut image = loaded.textures.textures[orig_idx].image.clone();
+                    for px in image.1.chunks_exact_mut(4) {
+                        px[0] = ((px[0] as f32 * 2.1).min(255.0)) as u8;
+                        px[1] = ((px[1] as f32 * 2.1).min(255.0)) as u8;
+                        px[2] = ((px[2] as f32 * 2.1).min(255.0)) as u8;
+                    }
+                    loaded.textures.push_unique_texture(TextureKind::Srgb, image)
+                });
+                part.color_tex = Some(bright_idx);
             }
             if let Some((_, val)) = part.mat.shader_floats.iter_mut().find(|(k, _)| *k == "u_illumination_scale") {
                 *val = val.max(2.2);
@@ -438,16 +694,18 @@ impl NativeAnimator {
             }
             out.push(part);
         }
-        out
+        if !brightened.is_empty() {
+            loaded.textures.compact_unused(&mut out);
+        }
+        (out, loaded.textures)
     }
 
     /// Evaluate only bones on the CPU. The mesh remains on the GPU, including
     /// wearable bone merges, so animation does not reupload all hero vertices.
     pub fn sample(&mut self, time: f32, rig: &mut ModelRig) -> Vec<Vec<Mat4>> {
-        let mut hero = None;
         let mut hero_cycle: Option<f32> = None;
-        let mut worlds = Vec::with_capacity(self.rigs.len());
-        for r in &mut self.rigs {
+        let mut worlds: Vec<Vec<Mat4>> = Vec::with_capacity(self.rigs.len());
+        for (rig_idx, r) in self.rigs.iter_mut().enumerate() {
             if let Some(clip) = &r.clip {
                 let dur = clip.duration();
                 if r.model.is_none() {
@@ -470,26 +728,51 @@ impl NativeAnimator {
                     clip.sample(time * self.rate + dur * self.cycle, &mut r.skeleton);
                 }
             }
-            let (world, skins) = compute_skeleton_matrices(&r.skeleton, if r.model.is_some() { hero.as_ref() } else { None });
-            let mut source_bones = HashMap::with_capacity(world.len());
-            let mut bones = HashMap::with_capacity(world.len());
-            let mut skin_mats = HashMap::with_capacity(world.len());
-            for (i, name) in r.skeleton.names.iter().enumerate() {
-                source_bones.insert(name.clone(), world[i]);
-                let posed_rot = mul_mat4(&self.hero_rot_s2, &world[i]);
-                let skin_rot = mul_mat4(&self.hero_rot_s2, &skins[i]);
-                bones.insert(name.clone(), scale_entity_matrix(mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&posed_rot, S2_SCALE)),self.entity_scale));
-                skin_mats.insert(name.clone(), scale_entity_matrix(mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&skin_rot, S2_SCALE)), &GLTF_TO_S2_ROT),self.entity_scale));
-            }
-            if let Some(key) = &r.model {
-                rig.item_bones.insert(key.clone(), bones);
-                rig.item_skin_mats.insert(key.clone(), skin_mats);
+            let hero_world = (rig_idx > 0).then(|| worlds[0].as_slice());
+            compute_skeleton_matrices_indexed(
+                &r.skeleton,
+                hero_world,
+                &r.hero_merge,
+                &mut r.posed_world,
+                &mut r.posed_done,
+                &mut r.skin_mats,
+            );
+            let (bones_map, skin_map) = if let Some(key) = &r.model {
+                let bones = match rig.item_bones.get_mut(key) {
+                    Some(m) => m,
+                    None => rig.item_bones.entry(key.clone()).or_insert_with(|| HashMap::with_capacity(r.skeleton.names.len())),
+                };
+                let skins = match rig.item_skin_mats.get_mut(key) {
+                    Some(m) => m,
+                    None => rig.item_skin_mats.entry(key.clone()).or_insert_with(|| HashMap::with_capacity(r.skeleton.names.len())),
+                };
+                (bones, skins)
             } else {
-                hero = Some(source_bones);
-                rig.hero_bones = bones;
-                rig.hero_skin_mats = skin_mats;
+                (&mut rig.hero_bones, &mut rig.hero_skin_mats)
+            };
+            for (i, name) in r.skeleton.names.iter().enumerate() {
+                let posed_rot = mul_mat4(&self.hero_rot_s2, &r.posed_world[i]);
+                let skin_rot = mul_mat4(&self.hero_rot_s2, &r.skin_mats[i]);
+                let bone_m = scale_entity_matrix(
+                    mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&posed_rot, S2_SCALE)),
+                    self.entity_scale,
+                );
+                let skin_m = scale_entity_matrix(
+                    mul_mat4(&mul_mat4(&S2_TO_GLTF_ROT, &scale_mat4_translation(&skin_rot, S2_SCALE)), &GLTF_TO_S2_ROT),
+                    self.entity_scale,
+                );
+                if let Some(slot) = bones_map.get_mut(name) {
+                    *slot = bone_m;
+                } else {
+                    bones_map.insert(name.clone(), bone_m);
+                }
+                if let Some(slot) = skin_map.get_mut(name) {
+                    *slot = skin_m;
+                } else {
+                    skin_map.insert(name.clone(), skin_m);
+                }
             }
-            worlds.push(world);
+            worlds.push(r.posed_world.clone());
         }
         worlds
     }
@@ -586,14 +869,15 @@ pub fn load_native_scene_with_pak(
     step: &dyn Fn(&'static str),
 ) -> Result<NativeScene, String> {
     let mut parts: Vec<NativePart> = Vec::new();
+    let mut textures = TexturePool::default();
     let mut min = [f32::MAX; 3];
     let mut max = [f32::MIN; 3];
     let mut rig = ModelRig::default();
     let mut animator = NativeAnimator::default();
 
     let mut hero_bones_s2: Option<HashMap<String, Mat4>> = None;
+    let mut hero_bone_indices: HashMap<String, usize> = HashMap::new();
     let mut mat_cache: HashMap<String, ParsedMaterial> = HashMap::new();
-    let mut tex_cache: HashMap<String, Option<TexImage>> = HashMap::new();
     let mut loaded = 0usize;
     let mut hero_material_group = None;
 
@@ -622,7 +906,7 @@ pub fn load_native_scene_with_pak(
             hero_material_group.as_deref(),
             merge_ref,
             &mut mat_cache,
-            &mut tex_cache,
+            &mut textures,
             &mut parts,
             &mut min,
             &mut max,
@@ -634,10 +918,28 @@ pub fn load_native_scene_with_pak(
         for part in &mut parts[start_parts..] {
             if let Some(skin) = &mut part.skin { skin.palette.rig = animator.rigs.len(); }
         }
+        let hero_merge: Vec<Option<usize>> = if n == 0 {
+            for (bi, name) in model_rig.skeleton.names.iter().enumerate() {
+                hero_bone_indices.insert(name.clone(), bi);
+            }
+            Vec::new()
+        } else {
+            model_rig
+                .skeleton
+                .names
+                .iter()
+                .map(|name| hero_bone(&hero_bone_indices, name).copied())
+                .collect()
+        };
+        let bone_count = model_rig.skeleton.names.len();
         animator.rigs.push(AnimatedRig {
             model: (n != 0).then(|| key.clone()),
             skeleton: model_rig.skeleton,
             clip: model_rig.clip,
+            hero_merge,
+            posed_world: Vec::with_capacity(bone_count),
+            posed_done: Vec::with_capacity(bone_count),
+            skin_mats: Vec::with_capacity(bone_count),
         });
         if n == 0 && hero {
             hero_material_group = model_rig.material_group;
@@ -665,6 +967,7 @@ pub fn load_native_scene_with_pak(
 
     Ok(NativeScene {
         parts,
+        textures,
         min,
         max,
         rig,
@@ -715,7 +1018,7 @@ fn load_single_vmdl(
     parent_material_group: Option<&str>,
     merge_into: Option<&HashMap<String, Mat4>>,
     mat_cache: &mut HashMap<String, ParsedMaterial>,
-    tex_cache: &mut HashMap<String, Option<TexImage>>,
+    textures: &mut TexturePool,
     out_parts: &mut Vec<NativePart>,
     min: &mut [f32; 3],
     max: &mut [f32; 3],
@@ -865,7 +1168,7 @@ fn load_single_vmdl(
                 mesh_remap_start,
                 &mat_remap,
                 mat_cache,
-                tex_cache,
+                textures,
                 out_parts,
                 min,
                 max,
@@ -927,8 +1230,44 @@ struct Skeleton {
     parents: Vec<i32>,
     bind_pos: Vec<[f32; 3]>,
     bind_rot: Vec<[f32; 4]>,
+    /// Precomputed inverse bind-pose world matrices (constant for the lifetime of the skeleton).
+    inv_bind: Vec<Mat4>,
     pose_pos: Vec<[f32; 3]>,
     pose_rot: Vec<[f32; 4]>,
+}
+
+fn compute_inv_bind_matrices(parents: &[i32], bind_pos: &[[f32; 3]], bind_rot: &[[f32; 4]]) -> Vec<Mat4> {
+    let n = parents.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut bind_world = vec![IDENTITY; n];
+    let mut bind_done = vec![false; n];
+    fn resolve_bind(
+        i: usize,
+        parents: &[i32],
+        bind_pos: &[[f32; 3]],
+        bind_rot: &[[f32; 4]],
+        world: &mut [Mat4],
+        done: &mut [bool],
+    ) {
+        if done[i] {
+            return;
+        }
+        done[i] = true;
+        let local = trs_mat4(bind_pos[i], bind_rot[i]);
+        let p = parents[i];
+        if p >= 0 && (p as usize) < parents.len() && (p as usize) != i {
+            resolve_bind(p as usize, parents, bind_pos, bind_rot, world, done);
+            world[i] = mul_mat4(&world[p as usize], &local);
+        } else {
+            world[i] = local;
+        }
+    }
+    for i in 0..n {
+        resolve_bind(i, parents, bind_pos, bind_rot, &mut bind_world, &mut bind_done);
+    }
+    bind_world.iter().map(invert_rigid).collect()
 }
 
 fn parse_skeleton(data_kv: &Kv3) -> Skeleton {
@@ -938,6 +1277,7 @@ fn parse_skeleton(data_kv: &Kv3) -> Skeleton {
             parents: Vec::new(),
             bind_pos: Vec::new(),
             bind_rot: Vec::new(),
+            inv_bind: Vec::new(),
             pose_pos: Vec::new(),
             pose_rot: Vec::new(),
         };
@@ -990,6 +1330,7 @@ fn parse_skeleton(data_kv: &Kv3) -> Skeleton {
     bind_rot.resize(n, [0.0, 0.0, 0.0, 1.0]);
     names.truncate(n);
 
+    let inv_bind = compute_inv_bind_matrices(&parents, &bind_pos, &bind_rot);
     let pose_pos = bind_pos.clone();
     let pose_rot = bind_rot.clone();
     Skeleton {
@@ -997,6 +1338,7 @@ fn parse_skeleton(data_kv: &Kv3) -> Skeleton {
         parents,
         bind_pos,
         bind_rot,
+        inv_bind,
         pose_pos,
         pose_rot,
     }
@@ -1183,28 +1525,81 @@ fn apply_idle_pose(res: &ResourceBlocks<'_>, ctrl_kv: &Kv3, skel: &mut Skeleton,
     let blocks = data.get("m_frameblockArray")?.as_arr()?;
     let count = data.get("m_nFrames").and_then(Kv3::as_i32).unwrap_or(1).max(1) as usize;
     // Keep malformed metadata from allocating gigabytes on the preview thread.
-    if count > 12000 || count.checked_mul(skel.names.len())? > 2_000_000 { return None; }
+    const MAX_ANIM_POSE_SLOTS: usize = 2_000_000;
+    if count > 12000 || count.checked_mul(skel.names.len())? > MAX_ANIM_POSE_SLOTS {
+        return None;
+    }
+    let valid_blocks = select_valid_frameblocks(blocks, count, skel.names.len())?;
     let fps = idle_anim.get("fps").or_else(|| idle_anim.get("m_fps")).and_then(Kv3::as_f32)
         .filter(|v| v.is_finite() && *v>0.0 && *v<=240.0).unwrap_or(30.0);
-    let mut frames = Vec::with_capacity(count);
-    for frame in 0..count {
-        skel.pose_pos.clone_from(&skel.bind_pos);
-        skel.pose_rot.clone_from(&skel.bind_rot);
-        if let Some(block) = blocks.iter().find(|block| {
-            let first = block.get("m_nStartFrame").and_then(Kv3::as_i32).unwrap_or(0).max(0) as usize;
-            let last = block.get("m_nEndFrame").and_then(Kv3::as_i32).unwrap_or(first as i32).max(0) as usize;
-            frame >= first && frame <= last
-        }) {
-            let local_frame = frame.saturating_sub(block.get("m_nStartFrame").and_then(Kv3::as_i32).unwrap_or(0).max(0) as usize);
-            if let Some(indices) = block.get("m_segmentIndexArray").or_else(|| block.get("m_nSegmentIndexArray")).and_then(Kv3::as_arr) {
+    struct PreparedBlock<'a> {
+        start: usize,
+        end: usize,
+        static_pos: Vec<[f32; 3]>,
+        static_rot: Vec<[f32; 4]>,
+        dynamic_segments: Vec<(&'a [u8], usize)>,
+    }
+    let prepared_blocks: Vec<PreparedBlock<'_>> = valid_blocks
+        .into_iter()
+        .map(|(start, end, block)| {
+            skel.pose_pos.clone_from(&skel.bind_pos);
+            skel.pose_rot.clone_from(&skel.bind_rot);
+            let mut dynamic_segments = Vec::new();
+            if let Some(indices) = block
+                .get("m_segmentIndexArray")
+                .or_else(|| block.get("m_nSegmentIndexArray"))
+                .and_then(Kv3::as_arr)
+            {
                 for index in indices {
-                    let Some(segment) = index.as_i32().filter(|i| *i>=0).and_then(|i| segments.get(i as usize)) else { continue };
-                    let Some(channel) = segment.get("m_nLocalChannel").and_then(Kv3::as_i32).filter(|i| *i>=0).and_then(|i| channels.get(i as usize)) else { continue };
-                    if let Some(container) = segment.get("m_container").and_then(Kv3::as_blob) {
-                        decode_anim_segment(container, &decoders, channel.kind, &channel.elem_to_skel, local_frame, skel);
+                    let Some(segment) = index.as_i32().filter(|i| *i >= 0).and_then(|i| segments.get(i as usize)) else {
+                        continue;
+                    };
+                    let Some(ch_idx) = segment
+                        .get("m_nLocalChannel")
+                        .and_then(Kv3::as_i32)
+                        .filter(|i| *i >= 0)
+                        .map(|i| i as usize)
+                        .filter(|&i| i < channels.len())
+                    else {
+                        continue;
+                    };
+                    let channel = &channels[ch_idx];
+                    if channel.kind == 0 {
+                        continue;
+                    }
+                    let Some(container) = segment.get("m_container").and_then(Kv3::as_blob) else {
+                        continue;
+                    };
+                    if is_static_anim_segment(container, &decoders) {
+                        decode_anim_segment(container, &decoders, channel.kind, &channel.elem_to_skel, 0, skel);
+                    } else {
+                        dynamic_segments.push((container, ch_idx));
                     }
                 }
             }
+            PreparedBlock {
+                start,
+                end,
+                static_pos: skel.pose_pos.clone(),
+                static_rot: skel.pose_rot.clone(),
+                dynamic_segments,
+            }
+        })
+        .collect();
+
+    let mut frames = Vec::with_capacity(count);
+    for frame in 0..count {
+        if let Some(block) = prepared_blocks.iter().find(|b| frame >= b.start && frame <= b.end) {
+            skel.pose_pos.clone_from(&block.static_pos);
+            skel.pose_rot.clone_from(&block.static_rot);
+            let local_frame = frame.saturating_sub(block.start);
+            for &(container, ch_idx) in &block.dynamic_segments {
+                let channel = &channels[ch_idx];
+                decode_anim_segment(container, &decoders, channel.kind, &channel.elem_to_skel, local_frame, skel);
+            }
+        } else {
+            skel.pose_pos.clone_from(&skel.bind_pos);
+            skel.pose_rot.clone_from(&skel.bind_rot);
         }
         frames.push(AnimationFrame { positions: skel.pose_pos.clone(), rotations: skel.pose_rot.clone() });
     }
@@ -1213,7 +1608,37 @@ fn apply_idle_pose(res: &ResourceBlocks<'_>, ctrl_kv: &Kv3, skel: &mut Skeleton,
     Some(clip)
 }
 
-/// Decodes Frame 0 values from a single Source 2 `ANIM` segment `m_container` blob.
+fn select_valid_frameblocks<'a>(
+    blocks: &'a [Kv3],
+    count: usize,
+    bone_count: usize,
+) -> Option<Vec<(usize, usize, &'a Kv3)>> {
+    const MAX_FRAME_BLOCKS: usize = 2048;
+    const MAX_ANIM_POSE_SLOTS: usize = 2_000_000;
+    let mut valid = Vec::new();
+    for block in blocks {
+        let start = block.get("m_nStartFrame").and_then(Kv3::as_i32).unwrap_or(0).max(0) as usize;
+        let end = block.get("m_nEndFrame").and_then(Kv3::as_i32).unwrap_or(start as i32).max(0) as usize;
+        if start >= count || end < start {
+            continue;
+        }
+        let next_len = valid.len() + 1;
+        if next_len > MAX_FRAME_BLOCKS || next_len.checked_mul(bone_count)? > MAX_ANIM_POSE_SLOTS {
+            return None;
+        }
+        valid.push((start, end.min(count - 1), block));
+    }
+    Some(valid)
+}
+
+fn is_static_anim_segment(buf: &[u8], decoders: &[&str]) -> bool {
+    let Some(decoder_idx) = rd_u16(buf, 0).map(usize::from) else {
+        return false;
+    };
+    decoders.get(decoder_idx).is_some_and(|name| name.contains("Static"))
+}
+
+/// Decodes one frame from a single Source 2 `ANIM` segment `m_container` blob.
 fn decode_anim_segment(
     buf: &[u8],
     decoders: &[&str],
@@ -1419,28 +1844,6 @@ fn compute_skeleton_matrices(
         return (Vec::new(), Vec::new());
     }
 
-    // Bind-pose world matrices (parents always precede children in Source 2,
-    // but we resolve recursively with memoization just in case).
-    let mut bind_world = vec![IDENTITY; n];
-    let mut bind_done = vec![false; n];
-    fn resolve_bind(i: usize, skel: &Skeleton, world: &mut [Mat4], done: &mut [bool]) {
-        if done[i] {
-            return;
-        }
-        done[i] = true;
-        let local = trs_mat4(skel.bind_pos[i], skel.bind_rot[i]);
-        let p = skel.parents[i];
-        if p >= 0 && (p as usize) < skel.names.len() && (p as usize) != i {
-            resolve_bind(p as usize, skel, world, done);
-            world[i] = mul_mat4(&world[p as usize], &local);
-        } else {
-            world[i] = local;
-        }
-    }
-    for i in 0..n {
-        resolve_bind(i, skel, &mut bind_world, &mut bind_done);
-    }
-
     // Posed world matrices (or merged from hero skeleton by bone name).
     let mut posed_world = vec![IDENTITY; n];
     let mut posed_done = vec![false; n];
@@ -1474,17 +1877,72 @@ fn compute_skeleton_matrices(
 
     let mut skin_mats = Vec::with_capacity(n);
     for i in 0..n {
-        let inv_bind = invert_rigid(&bind_world[i]);
-        skin_mats.push(mul_mat4(&posed_world[i], &inv_bind));
+        skin_mats.push(mul_mat4(&posed_world[i], &skel.inv_bind[i]));
     }
 
     (posed_world, skin_mats)
 }
 
+/// Fast per-frame skeleton evaluation using precomputed `inv_bind` and `hero_merge` indices
+/// into reusable scratch vectors.
+fn compute_skeleton_matrices_indexed(
+    skel: &Skeleton,
+    hero_world: Option<&[Mat4]>,
+    hero_merge: &[Option<usize>],
+    posed_world: &mut Vec<Mat4>,
+    posed_done: &mut Vec<bool>,
+    skin_mats: &mut Vec<Mat4>,
+) {
+    let n = skel.names.len();
+    posed_world.clear();
+    posed_done.clear();
+    skin_mats.clear();
+    if n == 0 {
+        return;
+    }
+    posed_world.resize(n, IDENTITY);
+    posed_done.resize(n, false);
+    skin_mats.reserve(n);
+
+    fn resolve_posed(
+        i: usize,
+        skel: &Skeleton,
+        hero_world: Option<&[Mat4]>,
+        hero_merge: &[Option<usize>],
+        world: &mut [Mat4],
+        done: &mut [bool],
+    ) {
+        if done[i] {
+            return;
+        }
+        done[i] = true;
+        if let Some(hw) = hero_world
+            .and_then(|w| hero_merge.get(i).copied().flatten().and_then(|hi| w.get(hi)))
+        {
+            world[i] = *hw;
+            return;
+        }
+        let local = trs_mat4(skel.pose_pos[i], skel.pose_rot[i]);
+        let p = skel.parents[i];
+        if p >= 0 && (p as usize) < skel.names.len() && (p as usize) != i {
+            resolve_posed(p as usize, skel, hero_world, hero_merge, world, done);
+            world[i] = mul_mat4(&world[p as usize], &local);
+        } else {
+            world[i] = local;
+        }
+    }
+    for i in 0..n {
+        resolve_posed(i, skel, hero_world, hero_merge, posed_world, posed_done);
+    }
+    for i in 0..n {
+        skin_mats.push(mul_mat4(&posed_world[i], &skel.inv_bind[i]));
+    }
+}
+
 /// Bone lookup matching Source 2's bone-merge behavior (case-insensitive,
 /// ignoring namespace prefixes, `_duplicate` suffixes, and parent-path prefixes
 /// like `spine_0_spine_1_clavicle_r` -> `clavicle_r`).
-pub fn hero_bone<'a>(bones: &'a HashMap<String, Mat4>, name: &str) -> Option<&'a Mat4> {
+pub fn hero_bone<'a, T>(bones: &'a HashMap<String, T>, name: &str) -> Option<&'a T> {
     let lower = name.to_ascii_lowercase();
     let lower = lower.rsplit_once(':').map(|(_, r)| r).unwrap_or(&lower);
     let lower = lower.strip_suffix("_duplicate").unwrap_or(lower);
@@ -1785,16 +2243,16 @@ fn extract_mesh_drawcalls(
     mesh_remap_start: usize,
     mat_remap: &HashMap<String, String>,
     mat_cache: &mut HashMap<String, ParsedMaterial>,
-    tex_cache: &mut HashMap<String, Option<TexImage>>,
+    textures: &mut TexturePool,
     out_parts: &mut Vec<NativePart>,
     min: &mut [f32; 3],
     max: &mut [f32; 3],
 ) {
-    // Build per-mesh skinning matrices matching `BLENDINDICES` order:
-    // Priority 1: `MDAT.m_skeleton.m_bones[]` (each entry has exact `m_boneName` + `m_invBindPose`!).
+    // Build per-mesh skinning matrices and GPU palette entries matching `BLENDINDICES` order in one pass:
+    // Priority 1: `MDAT.m_skeleton.m_bones[]` (explicit `m_boneName` + `m_invBindPose`).
     // Priority 2: `DATA.m_remappingTable[mesh_remap_start + i]` -> `skin_s2[skel_idx]`.
     // Priority 3: direct `skin_s2[i]`.
-    let mesh_skin_s2: Vec<Mat4> = if let Some(mbones) = mdat_kv
+    let (mesh_skin_s2, palette_bones): (Vec<Mat4>, Vec<(Option<usize>, Mat4)>) = if let Some(mbones) = mdat_kv
         .get("m_skeleton")
         .and_then(|s| s.get("m_bones"))
         .and_then(Kv3::as_arr)
@@ -1815,41 +2273,48 @@ fn extract_mesh_drawcalls(
                     .copied()
                     .or_else(|| data_remap.get(mesh_remap_start + mi).copied());
                 let Some(si) = sk_idx else {
-                    return IDENTITY;
+                    return (IDENTITY, (None, IDENTITY));
                 };
+                let bone = (si < posed_world_s2.len()).then_some(si);
                 if let Some(ibp) = b.get("m_invBindPose").and_then(Kv3::as_arr).filter(|a| a.len() >= 12) {
                     let inv_bind = mat3x4_row_to_mat4(ibp);
                     if let Some(pw) = posed_world_s2.get(si) {
-                        return mul_mat4(pw, &inv_bind);
+                        return (mul_mat4(pw, &inv_bind), (bone, inv_bind));
                     }
                 }
-                skin_s2.get(si).copied().unwrap_or(IDENTITY)
+                let skin = skin_s2.get(si).copied().unwrap_or(IDENTITY);
+                let inv_bind = bone
+                    .map(|bi| mul_mat4(&invert_rigid(&posed_world_s2[bi]), &skin))
+                    .unwrap_or(IDENTITY);
+                (skin, (bone, inv_bind))
             })
-            .collect()
+            .unzip()
     } else if !data_remap.is_empty() && mesh_remap_start < data_remap.len() {
         data_remap[mesh_remap_start..]
             .iter()
-            .map(|&si| skin_s2.get(si).copied().unwrap_or(IDENTITY))
-            .collect()
+            .map(|&si| {
+                let skin = skin_s2.get(si).copied().unwrap_or(IDENTITY);
+                let bone = (si < posed_world_s2.len()).then_some(si);
+                let inv_bind = bone
+                    .map(|bi| mul_mat4(&invert_rigid(&posed_world_s2[bi]), &skin))
+                    .unwrap_or(IDENTITY);
+                (skin, (bone, inv_bind))
+            })
+            .unzip()
     } else {
-        skin_s2.to_vec()
+        skin_s2
+            .iter()
+            .enumerate()
+            .map(|(si, &skin)| {
+                let bone = (si < posed_world_s2.len()).then_some(si);
+                let inv_bind = bone
+                    .map(|bi| mul_mat4(&invert_rigid(&posed_world_s2[bi]), &skin))
+                    .unwrap_or(IDENTITY);
+                (skin, (bone, inv_bind))
+            })
+            .unzip()
     };
-
-    let mesh_bones: Vec<Option<usize>> = if let Some(bones) = mdat_kv.get("m_skeleton").and_then(|s| s.get("m_bones")).and_then(Kv3::as_arr).filter(|a| !a.is_empty()) {
-        bones.iter().enumerate().map(|(i,b)| {
-            let name = b.get("m_boneName").and_then(Kv3::as_str).unwrap_or("").trim().to_ascii_lowercase();
-            skel_name_to_idx.get(&name).copied().or_else(|| data_remap.get(mesh_remap_start+i).copied())
-        }).collect()
-    } else if !data_remap.is_empty() && mesh_remap_start < data_remap.len() {
-        data_remap[mesh_remap_start..].iter().map(|i| Some(*i)).collect()
-    } else {
-        (0..skin_s2.len()).map(Some).collect()
-    };
-    let palette = SkinPalette { rig: 0, entity_scale:1.0, hero_rot_s2: IDENTITY, bones: mesh_skin_s2.iter().enumerate().map(|(i,skin)| {
-        let bone = mesh_bones.get(i).copied().flatten().filter(|i| *i < posed_world_s2.len());
-        let inverse_bind = bone.map(|i| mul_mat4(&invert_rigid(&posed_world_s2[i]),skin)).unwrap_or(IDENTITY);
-        (bone,inverse_bind)
-    }).collect() };
+    let palette = SkinPalette { rig: 0, entity_scale: 1.0, hero_rot_s2: IDENTITY, bones: palette_bones };
 
     let Some(scene_objs) = mdat_kv.get("m_sceneObjects").and_then(Kv3::as_arr) else {
         return;
@@ -1983,67 +2448,77 @@ fn extract_mesh_drawcalls(
                     .and_then(|(vb, bo, a)| read_uv(vb, bo, a, vi))
                     .unwrap_or([0.0, 0.0]);
 
+                let raw_bi = if animate || !mesh_skin_s2.is_empty() {
+                    bi_attr.and_then(|(vb, bo, a)| read_u8x4(vb, bo, a, vi))
+                } else {
+                    None
+                };
+                let raw_bw = if animate || raw_bi.is_some() {
+                    bw_attr
+                        .and_then(|(vb, bo, a)| read_u8x4(vb, bo, a, vi))
+                        .map(|w| w.map(|v| v as f32 / 255.0))
+                        .unwrap_or([1.0, 0.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0, 0.0]
+                };
+
                 if animate {
                     bind_vertices.extend_from_slice(&[
-                        pos_s2[1]*S2_SCALE,pos_s2[2]*S2_SCALE,pos_s2[0]*S2_SCALE,
-                        nrm_s2[1],nrm_s2[2],nrm_s2[0],uv[0],uv[1],
-                        tan_s2[1],tan_s2[2],tan_s2[0],tan_sign,
+                        pos_s2[1] * S2_SCALE, pos_s2[2] * S2_SCALE, pos_s2[0] * S2_SCALE,
+                        nrm_s2[1], nrm_s2[2], nrm_s2[0], uv[0], uv[1],
+                        tan_s2[1], tan_s2[2], tan_s2[0], tan_sign,
                     ]);
-                    let joints = bi_attr.and_then(|(vb,bo,a)| read_u8x4(vb,bo,a,vi)).unwrap_or([0;4]);
-                    let mut weights = bw_attr.and_then(|(vb,bo,a)| read_u8x4(vb,bo,a,vi))
-                        .map(|w| w.map(|v| v as f32/255.0)).unwrap_or([1.0,0.0,0.0,0.0]);
-                    for j in 0..4 { if joints[j] as usize >= palette.bones.len() { weights[j]=0.0; } }
+                    let joints = raw_bi.unwrap_or([0; 4]);
+                    let mut weights = raw_bw;
+                    for j in 0..4 {
+                        if joints[j] as usize >= palette.bones.len() {
+                            weights[j] = 0.0;
+                        }
+                    }
                     influences.extend(joints.map(|i| i as f32));
                     influences.extend(weights);
                 }
 
                 // Apply CPU skinning if skeleton & BLENDINDICES exist.
                 if !mesh_skin_s2.is_empty() {
-                    if let Some((vb_i, bo_i, a_i)) = bi_attr {
-                        if let Some(raw_bi) = read_u8x4(vb_i, bo_i, a_i, vi) {
-                            let raw_bw = bw_attr
-                                .and_then(|(vb_w, bo_w, a_w)| read_u8x4(vb_w, bo_w, a_w, vi))
-                                .map(|b| [b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, b[3] as f32 / 255.0])
-                                .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-
-                            let mut wsum = 0.0f32;
-                            let mut sp = [0.0f32; 3];
-                            let mut sn = [0.0f32; 3];
-                            let mut st = [0.0f32; 3];
-                            for j in 0..4 {
-                                let w = raw_bw[j];
-                                if w <= 1e-5 {
-                                    continue;
-                                }
-                                let local_b = raw_bi[j] as usize;
-                                let Some(m) = mesh_skin_s2.get(local_b) else {
-                                    continue;
-                                };
-                                let tp = mul_point(m, pos_s2);
-                                let tn = mul_dir(m, nrm_s2);
-                                let tt = mul_dir(m, tan_s2);
-                                sp[0] += tp[0] * w;
-                                sp[1] += tp[1] * w;
-                                sp[2] += tp[2] * w;
-                                sn[0] += tn[0] * w;
-                                sn[1] += tn[1] * w;
-                                sn[2] += tn[2] * w;
-                                for k in 0..3 { st[k] += tt[k] * w; }
-                                wsum += w;
+                    if let Some(raw_bi) = raw_bi {
+                        let mut wsum = 0.0f32;
+                        let mut sp = [0.0f32; 3];
+                        let mut sn = [0.0f32; 3];
+                        let mut st = [0.0f32; 3];
+                        for j in 0..4 {
+                            let w = raw_bw[j];
+                            if w <= 1e-5 {
+                                continue;
                             }
-                            if wsum > 1e-4 {
-                                let inv = 1.0 / wsum;
-                                pos_s2 = [sp[0] * inv, sp[1] * inv, sp[2] * inv];
-                                nrm_s2 = norm3([sn[0], sn[1], sn[2]]);
-                                tan_s2 = norm3(st);
-                            }
+                            let local_b = raw_bi[j] as usize;
+                            let Some(m) = mesh_skin_s2.get(local_b) else {
+                                continue;
+                            };
+                            let tp = mul_point(m, pos_s2);
+                            let tn = mul_dir(m, nrm_s2);
+                            let tt = mul_dir(m, tan_s2);
+                            sp[0] += tp[0] * w;
+                            sp[1] += tp[1] * w;
+                            sp[2] += tp[2] * w;
+                            sn[0] += tn[0] * w;
+                            sn[1] += tn[1] * w;
+                            sn[2] += tn[2] * w;
+                            for k in 0..3 { st[k] += tt[k] * w; }
+                            wsum += w;
+                        }
+                        if wsum > 1e-4 {
+                            let inv = 1.0 / wsum;
+                            pos_s2 = [sp[0] * inv, sp[1] * inv, sp[2] * inv];
+                            nrm_s2 = normalize_or([sn[0], sn[1], sn[2]], [0.0, 1.0, 0.0]);
+                            tan_s2 = normalize_or(st, [0.0, 1.0, 0.0]);
                         }
                     }
                 }
 
                 // Convert Source 2 inches -> glTF meters: (y, z, x) * 0.0254.
                 let pos_g = [pos_s2[1] * S2_SCALE, pos_s2[2] * S2_SCALE, pos_s2[0] * S2_SCALE];
-                let nrm_g = norm3([nrm_s2[1], nrm_s2[2], nrm_s2[0]]);
+                let nrm_g = normalize_or([nrm_s2[1], nrm_s2[2], nrm_s2[0]], [0.0, 1.0, 0.0]);
                 let tan_g = [tan_s2[1], tan_s2[2], tan_s2[0]];
                 for k in 0..3 {
                     if pos_g[k].is_finite() {
@@ -2073,29 +2548,43 @@ fn extract_mesh_drawcalls(
             let color_tex = parsed_mat
                 .color_path
                 .as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Srgb, false));
             let normal_tex = parsed_mat
                 .normal_path
                 .as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, true));
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Linear, true));
             let masks1_tex = parsed_mat
                 .masks1_path
                 .as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Linear, false));
             let masks2_tex = parsed_mat
                 .masks2_path
                 .as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Linear, false));
             let detail_tex = parsed_mat
                 .detail_path
                 .as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
-            let detail2_tex = parsed_mat.detail2_path.as_deref().and_then(|p| load_texture_cached(pak,p,tex_cache,false));
-            let specular_warp_tex = parsed_mat.specular_warp_path.as_deref().and_then(|p| load_texture_cached(pak,p,tex_cache,false));
-            let diffuse_warp_tex = parsed_mat.diffuse_warp_path.as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
-            let fresnel_warp_tex = parsed_mat.fresnel_warp_path.as_deref()
-                .and_then(|p| load_texture_cached(pak, p, tex_cache, false));
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Srgb, false));
+            let detail2_tex = parsed_mat
+                .detail2_path
+                .as_deref()
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Srgb, false));
+            let specular_warp_tex = parsed_mat
+                .specular_warp_path
+                .as_deref()
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Lookup, false));
+            let diffuse_warp_tex = parsed_mat
+                .diffuse_warp_path
+                .as_deref()
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Lookup, false));
+            let fresnel_warp_tex = parsed_mat
+                .fresnel_warp_path
+                .as_deref()
+                .and_then(|p| textures.intern_texture(pak, p, TextureKind::Lookup, false));
+            let env_map = parsed_mat
+                .env_map_path
+                .as_deref()
+                .and_then(|p| textures.intern_cubemap(pak, p));
 
             if detail_tex.is_none() {
                 mat.detail_mode = 0;
@@ -2115,7 +2604,7 @@ fn extract_mesh_drawcalls(
                 specular_warp_tex,
                 diffuse_warp_tex,
                 fresnel_warp_tex,
-                env_map: parsed_mat.env_map.clone(),
+                env_map,
                 mat,
             });
         }
@@ -2178,21 +2667,27 @@ fn read_normal(
 ) -> Option<[f32; 3]> {
     let o = attr_offset(bind_off, vi, vb.stride, a.offset)?;
     match a.dxgi_format {
-        2 | 6 => Some(norm3([
-            rd_f32(&vb.data, o)?,
-            rd_f32(&vb.data, o.checked_add(4)?)?,
-            rd_f32(&vb.data, o.checked_add(8)?)?,
-        ])),
+        2 | 6 => Some(normalize_or(
+            [
+                rd_f32(&vb.data, o)?,
+                rd_f32(&vb.data, o.checked_add(4)?)?,
+                rd_f32(&vb.data, o.checked_add(8)?)?,
+            ],
+            [0.0, 1.0, 0.0],
+        )),
         28 => {
             let s = vb.data.get(o..o.checked_add(4)?)?;
             if compressed {
                 Some(decompress_normal_rgba8([s[0], s[1], s[2], s[3]]))
             } else {
-                Some(norm3([
-                    s[0] as f32 / 127.5 - 1.0,
-                    s[1] as f32 / 127.5 - 1.0,
-                    s[2] as f32 / 127.5 - 1.0,
-                ]))
+                Some(normalize_or(
+                    [
+                        s[0] as f32 / 127.5 - 1.0,
+                        s[1] as f32 / 127.5 - 1.0,
+                        s[2] as f32 / 127.5 - 1.0,
+                    ],
+                    [0.0, 1.0, 0.0],
+                ))
             }
         }
         42 => {
@@ -2220,7 +2715,7 @@ fn decode_signed_oct_pair(x: u8, y: u8) -> [f32; 3] {
     };
     let (ax, sx, sz) = component(x);
     let (ay, sy, _) = component(y);
-    norm3([ax * sx, ay * sy, (1.0 - ax - ay) * sz])
+    normalize_or([ax * sx, ay * sy, (1.0 - ax - ay) * sz], [0.0, 1.0, 0.0])
 }
 
 fn read_tangent(vb: &VertexBuf, bind_off: usize, a: &AttrField, vi: usize, compressed: bool) -> Option<[f32; 4]> {
@@ -2270,7 +2765,7 @@ fn decompress_normal_r32u(packed: u32) -> [f32; 3] {
     if !nz.is_finite() {
         nz = 1.0;
     }
-    norm3([nx, ny, nz])
+    normalize_or([nx, ny, nz], [0.0, 1.0, 0.0])
 }
 
 // ---------------------------------------------------------------- Native .vmat_c parser (KV3 + NTRO)
@@ -2288,7 +2783,6 @@ struct ParsedMaterial {
     diffuse_warp_path: Option<String>,
     fresnel_warp_path: Option<String>,
     env_map_path: Option<String>,
-    env_map: Option<Arc<s2res::NativeCubemap>>,
 }
 
 fn load_material_cached(
@@ -2299,7 +2793,7 @@ fn load_material_cached(
     if let Some(m) = cache.get(mat_key) {
         return m.clone();
     }
-    let mut parsed = if !mat_key.is_empty() {
+    let parsed = if !mat_key.is_empty() {
         let vmat_c = format!("{mat_key}_c");
         pak.read(&vmat_c)
             .and_then(|b| parse_vmat_native(&b))
@@ -2307,31 +2801,8 @@ fn load_material_cached(
     } else {
         ParsedMaterial::default()
     };
-    parsed.env_map=parsed.env_map_path.as_ref().and_then(|path| pak.read(&format!("{path}_c")))
-        .and_then(|blob| s2res::decode_vtex_cubemap(&blob)).map(Arc::new);
     cache.insert(mat_key.to_string(), parsed.clone());
     parsed
-}
-
-fn load_texture_cached(
-    pak: &mut PakIndex,
-    tex_key: &str,
-    cache: &mut HashMap<String, Option<TexImage>>,
-    is_normal: bool,
-) -> Option<TexImage> {
-    let cache_key = if is_normal { format!("n:{tex_key}") } else { tex_key.to_string() };
-    if let Some(cached) = cache.get(&cache_key) {
-        return cached.clone();
-    }
-    let vtex_c = format!("{}_c", norm_res(tex_key));
-    let mut decoded = pak.read(&vtex_c).and_then(|b| s2res::decode_vtex_rgba(&b));
-    if is_normal {
-        if let Some((_, ref mut rgba)) = decoded {
-            unpack_dxt5nm_if_needed(rgba);
-        }
-    }
-    cache.insert(cache_key, decoded.clone());
-    decoded
 }
 
 /// Source 2 hero normal maps are stored as DXT5nm (`AG` swizzled: R≈0, B≈0, A=X, G=Y).
@@ -2482,7 +2953,6 @@ fn parse_vmat_native(blob: &[u8]) -> Option<ParsedMaterial> {
     let env_map_path = (ints.get("f_specular_cube_map").copied().unwrap_or(0)!=0)
         .then(|| get_tex(&["g_tcubemap"])).flatten();
 
-    let use_detail2 = false;
     let detail_path = get_tex(&["g_tdetail", "g_tdetail1"]);
     let detail2_path = get_tex(&["g_tdetail2"]);
     let specular_warp_path = get_tex(&["g_tspecularwarp"]);
@@ -2564,9 +3034,8 @@ fn parse_vmat_native(blob: &[u8]) -> Option<ParsedMaterial> {
             .unwrap_or(0);
         p.detail_mode = f_detail;
         p.detail_blend = floats
-            .get(if use_detail2 { "g_fldetail2blendfactor" } else { "g_fldetailblendfactor" })
+            .get("g_fldetailblendfactor")
             .or_else(|| floats.get("g_fldetail1blendfactor"))
-            .or_else(|| floats.get("g_fldetailblendfactor"))
             .copied()
             .unwrap_or(1.0)
             .clamp(0.0, 4.0);
@@ -2577,8 +3046,7 @@ fn parse_vmat_native(blob: &[u8]) -> Option<ParsedMaterial> {
             .clamp(0.0, 1.0);
 
         if let Some(sc) = vecs
-            .get(if use_detail2 { "g_vdetail2texcoordscale" } else { "g_vdetailtexcoordscale" })
-            .or_else(|| vecs.get("g_vdetailtexcoordscale"))
+            .get("g_vdetailtexcoordscale")
             .or_else(|| vecs.get("g_vdetail1texcoordscale"))
         {
             if sc[0].abs() > 1e-4 && sc[1].abs() > 1e-4 {
@@ -2591,8 +3059,7 @@ fn parse_vmat_native(blob: &[u8]) -> Option<ParsedMaterial> {
         }
 
         if let Some(scr) = vecs
-            .get(if use_detail2 { "g_vdetail2texcoordscroll" } else { "g_vdetailtexcoordscroll" })
-            .or_else(|| vecs.get("g_vdetailtexcoordscroll"))
+            .get("g_vdetailtexcoordscroll")
             .or_else(|| vecs.get("g_vdetail1texcoordscroll"))
             .or_else(|| vecs.get("g_vdetail1scroll"))
         {
@@ -2654,19 +3121,10 @@ fn parse_vmat_native(blob: &[u8]) -> Option<ParsedMaterial> {
         diffuse_warp_path,
         fresnel_warp_path,
         env_map_path,
-        env_map: None,
     })
 }
 
-// ---------------------------------------------------------------- Math & binary helpers
-
-fn norm_res(path: &str) -> String {
-    path.trim()
-        .trim_start_matches('/')
-        .replace('\\', "/")
-        .trim_end_matches("_c")
-        .to_ascii_lowercase()
-}
+// ---------------------------------------------------------------- Math helpers
 
 /// IEEE-754 binary16 (half-float) -> f32.
 #[inline]
@@ -2704,16 +3162,6 @@ fn norm_quat(q: [f32; 4]) -> [f32; 4] {
     }
 }
 
-#[inline]
-fn norm3(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l > 1e-8 {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        [0.0, 1.0, 0.0]
-    }
-}
-
 /// Converts a Source 2 row-major 3x4 `matrix3x4a_t` (12 floats) into column-major `Mat4`.
 fn mat3x4_row_to_mat4(a: &[Kv3]) -> Mat4 {
     let f = |i: usize| a.get(i).and_then(Kv3::as_f32).unwrap_or(0.0);
@@ -2723,39 +3171,6 @@ fn mat3x4_row_to_mat4(a: &[Kv3]) -> Mat4 {
         f(2), f(6), f(10), 0.0,
         f(3), f(7), f(11), 1.0,
     ]
-}
-
-/// Column-major TRS matrix from translation + quaternion `[x, y, z, w]`.
-fn trs_mat4(t: [f32; 3], q: [f32; 4]) -> Mat4 {
-    let [x, y, z, w] = norm_quat(q);
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
-    [
-        1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz),       2.0 * (xz - wy),       0.0,
-        2.0 * (xy - wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx),       0.0,
-        2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (xx + yy), 0.0,
-        t[0],                  t[1],                  t[2],                  1.0,
-    ]
-}
-
-fn mul_mat4(a: &Mat4, b: &Mat4) -> Mat4 {
-    let mut out = [0.0f32; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[c * 4 + r] = a[r] * b[c * 4]
-                + a[4 + r] * b[c * 4 + 1]
-                + a[8 + r] * b[c * 4 + 2]
-                + a[12 + r] * b[c * 4 + 3];
-        }
-    }
-    out
 }
 
 /// Inverts an orthonormal rigid-body 4x4 matrix (rotation + translation).
@@ -2783,60 +3198,6 @@ fn scale_mat4_translation(m: &Mat4, s: f32) -> Mat4 {
     out
 }
 
-#[inline]
-fn mul_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
-    [
-        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-    ]
-}
-
-#[inline]
-fn mul_dir(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
-        m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
-        m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
-    ]
-}
-
-#[inline]
-fn rd_u16(b: &[u8], p: usize) -> Option<u16> {
-    let s = b.get(p..p.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn rd_u32(b: &[u8], p: usize) -> Option<u32> {
-    let s = b.get(p..p.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn rd_i32(b: &[u8], p: usize) -> Option<i32> {
-    let s = b.get(p..p.checked_add(4)?)?;
-    Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn rd_f32(b: &[u8], p: usize) -> Option<f32> {
-    let s = b.get(p..p.checked_add(4)?)?;
-    Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn rd_u64(b: &[u8], p: usize) -> Option<u64> {
-    let s = b.get(p..p.checked_add(8)?)?;
-    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
-}
-
-fn read_cstr_at(buf: &[u8], pos: usize) -> Option<String> {
-    let rest = buf.get(pos..)?;
-    let len = rest.iter().position(|&b| b == 0)?;
-    Some(String::from_utf8_lossy(&rest[..len]).into_owned())
-}
-
 // ---------------------------------------------------------------- Tests
 
 #[cfg(test)]
@@ -2858,5 +3219,173 @@ mod tests {
             decode_mbuf_bytes(&zstd_4b, 1, packed_stride, true),
             Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
         );
+    }
+
+    #[test]
+    fn texture_pool_merge_deduplicates_keyed_and_preserves_unique() {
+        use super::*;
+        let mut main_pool = TexturePool::default();
+        let k = ("materials/shared.vtex".to_string(), TextureKind::Srgb);
+        main_pool.textures.push(PooledTexture { kind: TextureKind::Srgb, image: ([1, 1], vec![1, 2, 3, 255]) });
+        main_pool.tex_keys.push(Some(k.clone()));
+        main_pool.tex_index.insert(k.clone(), Some(0));
+
+        let mut other = TexturePool::default();
+        other.textures.push(PooledTexture { kind: TextureKind::Srgb, image: ([1, 1], vec![1, 2, 3, 255]) });
+        other.tex_keys.push(Some(k.clone()));
+        other.tex_index.insert(k, Some(0));
+        let unique_idx = other.push_unique_texture(TextureKind::Linear, ([1, 1], vec![9, 8, 7, 255]));
+        assert_eq!(unique_idx, 1);
+
+        let mut parts = vec![NativePart {
+            vertices: Vec::new(),
+            skin: None,
+            indices: Vec::new(),
+            color_tex: Some(0),
+            normal_tex: Some(1),
+            masks1_tex: None,
+            masks2_tex: None,
+            detail_tex: None,
+            detail2_tex: None,
+            specular_warp_tex: None,
+            diffuse_warp_tex: None,
+            fresnel_warp_tex: None,
+            env_map: None,
+            mat: HeroMaterialParams::default(),
+        }];
+        main_pool.merge_from(other, &mut parts);
+        assert_eq!(main_pool.textures.len(), 2);
+        assert_eq!(parts[0].color_tex, Some(0));
+        assert_eq!(parts[0].normal_tex, Some(1));
+    }
+
+    #[test]
+    fn indexed_skeleton_matches_hashmap_merge() {
+        use super::*;
+        let hero_skel = {
+            let parents = vec![-1, 0];
+            let bind_pos = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+            let bind_rot = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+            let inv_bind = compute_inv_bind_matrices(&parents, &bind_pos, &bind_rot);
+            Skeleton {
+                names: vec!["root".into(), "hand_r".into()],
+                parents,
+                bind_pos: bind_pos.clone(),
+                bind_rot: bind_rot.clone(),
+                inv_bind,
+                pose_pos: vec![[1.0, 2.0, 3.0], [10.0, 5.0, 0.0]],
+                pose_rot: bind_rot,
+            }
+        };
+        let (hero_world, _) = compute_skeleton_matrices(&hero_skel, None);
+        let hero_map: HashMap<String, Mat4> = hero_skel
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), hero_world[i]))
+            .collect();
+        let hero_idx_map: HashMap<String, usize> = hero_skel
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+
+        let item_skel = {
+            let parents = vec![-1, 0];
+            let bind_pos = vec![[0.0, 0.0, 0.0], [0.0, 4.0, 0.0]];
+            let bind_rot = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+            let inv_bind = compute_inv_bind_matrices(&parents, &bind_pos, &bind_rot);
+            Skeleton {
+                names: vec!["hand_r_duplicate".into(), "tip".into()],
+                parents,
+                bind_pos: bind_pos.clone(),
+                bind_rot: bind_rot.clone(),
+                inv_bind,
+                pose_pos: bind_pos,
+                pose_rot: bind_rot,
+            }
+        };
+        let (ref_world, ref_skins) = compute_skeleton_matrices(&item_skel, Some(&hero_map));
+        let merge_idx: Vec<Option<usize>> = item_skel
+            .names
+            .iter()
+            .map(|n| hero_bone(&hero_idx_map, n).copied())
+            .collect();
+        assert_eq!(merge_idx, vec![Some(1), None]);
+        let (mut pw, mut pd, mut sm) = (Vec::new(), Vec::new(), Vec::new());
+        compute_skeleton_matrices_indexed(&item_skel, Some(&hero_world), &merge_idx, &mut pw, &mut pd, &mut sm);
+        assert_eq!(pw, ref_world);
+        assert_eq!(sm, ref_skins);
+    }
+
+    #[test]
+    fn detects_static_anim_segment_decoders() {
+        use super::is_static_anim_segment;
+        let decoders = ["CCompressedStaticQuaternion", "CCompressedAnimQuaternion"];
+        let static_hdr = [0u8, 0, 1, 0, 1, 0, 8, 0];
+        let dyn_hdr = [1u8, 0, 1, 0, 1, 0, 8, 0];
+        assert!(is_static_anim_segment(&static_hdr, &decoders));
+        assert!(!is_static_anim_segment(&dyn_hdr, &decoders));
+    }
+
+    #[test]
+    fn texture_pool_merge_clears_oob_and_compacts_unused() {
+        use super::*;
+        let mut main_pool = TexturePool::default();
+        let a = main_pool.push_unique_texture(TextureKind::Srgb, ([1, 1], vec![1, 2, 3, 255]));
+        let b = main_pool.push_unique_texture(TextureKind::Srgb, ([1, 1], vec![4, 5, 6, 255]));
+        assert_eq!((a, b), (0, 1));
+
+        let other = TexturePool::default();
+        let mut parts = vec![NativePart {
+            vertices: Vec::new(),
+            skin: None,
+            indices: Vec::new(),
+            color_tex: Some(0), // OOB for empty `other`; must not alias `main_pool.textures[0]`
+            normal_tex: None,
+            masks1_tex: None,
+            masks2_tex: None,
+            detail_tex: None,
+            detail2_tex: None,
+            specular_warp_tex: None,
+            diffuse_warp_tex: None,
+            fresnel_warp_tex: None,
+            env_map: Some(0), // OOB cubemap
+            mat: HeroMaterialParams::default(),
+        }];
+        main_pool.merge_from(other, &mut parts);
+        assert_eq!(parts[0].color_tex, None);
+        assert_eq!(parts[0].env_map, None);
+
+        // Now reference only texture 1 and compact; texture 0 should be dropped and index 1 -> 0.
+        parts[0].color_tex = Some(1);
+        main_pool.compact_unused(&mut parts);
+        assert_eq!(main_pool.textures.len(), 1);
+        assert_eq!(main_pool.textures[0].image.1, vec![4, 5, 6, 255]);
+        assert_eq!(parts[0].color_tex, Some(0));
+    }
+
+    #[test]
+    fn select_valid_frameblocks_filters_and_caps() {
+        use super::*;
+        let mk_block = |start: i64, end: i64| {
+            Kv3::Obj(vec![
+                ("m_nStartFrame".into(), Kv3::Int(start)),
+                ("m_nEndFrame".into(), Kv3::Int(end)),
+            ])
+        };
+        let blocks = vec![
+            mk_block(10, 12), // out of range for count=5
+            mk_block(3, 1),   // inverted range
+            mk_block(0, 99),  // valid, clamped to 4
+        ];
+        let valid = select_valid_frameblocks(&blocks, 5, 100).unwrap();
+        assert_eq!(valid.len(), 1);
+        assert_eq!((valid[0].0, valid[0].1), (0, 4));
+
+        // Thousands of blocks on a 1-frame clip must be rejected instead of allocating unbounded pose arrays.
+        let flood = vec![mk_block(0, 0); 3000];
+        assert!(select_valid_frameblocks(&flood, 1, 200).is_none());
     }
 }

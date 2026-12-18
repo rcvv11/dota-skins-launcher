@@ -10,6 +10,7 @@ use crate::s2model::{self, NativePart};
 use super::Subject;
 pub(super) struct ModelData {
     pub(super) parts: Vec<NativePart>,
+    pub(super) textures: s2model::TexturePool,
     pub(super) center: [f32; 3],
     pub(super) half: [f32; 3],
     pub(super) radius: f32,
@@ -125,6 +126,7 @@ fn load(
         if let Some(gem_name) = fx_items.iter().find_map(|i| i.gem.as_deref()) {
             if let Some(gc) = gd.gem_palette.iter().find(|c| c.name.eq_ignore_ascii_case(gem_name.trim())) {
                 let rgb = [gc.rgb[0] as f32 / 255.0, gc.rgb[1] as f32 / 255.0, gc.rgb[2] as f32 / 255.0];
+                let mut tinted_textures: HashMap<usize, usize> = HashMap::new();
                 for part in &mut scene.parts {
                     if part.mat.color_warp {
                         part.mat.rim_color = rgb;
@@ -134,22 +136,30 @@ fn load(
                                 *val = rgb;
                             }
                         }
-                        if let Some((_, rgba)) = &mut part.color_tex {
-                            for px in rgba.chunks_exact_mut(4) {
-                                let r = px[0] as f32 / 255.0;
-                                let g = px[1] as f32 / 255.0;
-                                let b = px[2] as f32 / 255.0;
-                                let mx = r.max(g).max(b);
-                                let mn = r.min(g).min(b);
-                                let w = ((mx - mn) * 2.2).clamp(0.0, 1.0);
-                                if w > 0.01 {
-                                    px[0] = ((r * (1.0 - w) + mx * rgb[0] * w).clamp(0.0, 1.0) * 255.0) as u8;
-                                    px[1] = ((g * (1.0 - w) + mx * rgb[1] * w).clamp(0.0, 1.0) * 255.0) as u8;
-                                    px[2] = ((b * (1.0 - w) + mx * rgb[2] * w).clamp(0.0, 1.0) * 255.0) as u8;
+                        if let Some(orig_idx) = part.color_tex {
+                            let tinted_idx = *tinted_textures.entry(orig_idx).or_insert_with(|| {
+                                let mut image = scene.textures.textures[orig_idx].image.clone();
+                                for px in image.1.chunks_exact_mut(4) {
+                                    let r = px[0] as f32 / 255.0;
+                                    let g = px[1] as f32 / 255.0;
+                                    let b = px[2] as f32 / 255.0;
+                                    let mx = r.max(g).max(b);
+                                    let mn = r.min(g).min(b);
+                                    let w = ((mx - mn) * 2.2).clamp(0.0, 1.0);
+                                    if w > 0.01 {
+                                        px[0] = ((r * (1.0 - w) + mx * rgb[0] * w).clamp(0.0, 1.0) * 255.0) as u8;
+                                        px[1] = ((g * (1.0 - w) + mx * rgb[1] * w).clamp(0.0, 1.0) * 255.0) as u8;
+                                        px[2] = ((b * (1.0 - w) + mx * rgb[2] * w).clamp(0.0, 1.0) * 255.0) as u8;
+                                    }
                                 }
-                            }
+                                scene.textures.push_unique_texture(s2model::TextureKind::Srgb, image)
+                            });
+                            part.color_tex = Some(tinted_idx);
                         }
                     }
+                }
+                if !tinted_textures.is_empty() {
+                    scene.textures.compact_unused(&mut scene.parts);
                 }
             }
         }
@@ -157,17 +167,18 @@ fn load(
     // Draw opaque geometry first, translucent/additive overlays second.
     scene.parts.sort_by_key(|p| i32::from(p.mat.translucent || p.mat.additive));
 
-    let mut data = finish(scene.parts, scene.min, scene.max)?;
+    let mut data = finish(scene.parts, scene.textures, scene.min, scene.max)?;
     let mut fx_models = models.to_vec();
     if let Some(preset) = &wardrobe {
         if let Some(model) = &preset.background_model {
             let styles = HashMap::from([(model_key(model), assets.portrait_skin)]);
-            if let Ok(pedestal) = s2model::load_native_scene(pak,&[model.clone()],&styles,false,None,&[],step) {
+            if let Ok(mut pedestal) = s2model::load_native_scene(pak,&[model.clone()],&styles,false,None,&[],step) {
                 let key = model_key(model);
                 scene.rig.item_bones.insert(key.clone(),pedestal.rig.hero_bones);
                 scene.rig.item_skin_mats.insert(key.clone(),pedestal.rig.hero_skin_mats);
                 scene.rig.item_points.insert(key,pedestal.rig.hero_points);
                 fx_models.push(model.clone());
+                data.textures.merge_from(pedestal.textures, &mut pedestal.parts);
                 for mut part in pedestal.parts {
                     // This is a separate world entity, never bone-merged into the hero.
                     part.skin = None;
@@ -190,7 +201,7 @@ fn load(
         };
         if !effects.is_empty() {
             for mp in preview_fx::resolve_model_particles(pak, &fx_models, &effects) {
-                let parts = scene.animator.build_particle_model(
+                let (mut parts, pool) = scene.animator.build_particle_model(
                     pak,
                     &mp.model,
                     &mp.bone_name,
@@ -200,6 +211,7 @@ fn load(
                     mp.scale,
                     mp.color,
                 );
+                data.textures.merge_from(pool, &mut parts);
                 data.parts.extend(parts);
             }
             data.fx = preview_fx::load_scene(pak, &fx_models, &effects, &scene.rig, step);
@@ -226,9 +238,7 @@ struct PreviewAssets {
     activity_modifiers: Vec<(Option<String>, String)>,
 }
 
-fn model_key(path: &str) -> String {
-    path.trim().replace('\\', "/").trim_start_matches('/').trim_end_matches("_c").to_ascii_lowercase()
-}
+use crate::s2res::norm_res as model_key;
 
 /// Keep geometry, material styles and particle attachment keys on the same
 /// actual model path, including a style's separate model and arcana refits.
@@ -301,7 +311,7 @@ fn prepare_assets(models: &[String], items: &[PreviewFxItem], table: Option<&cra
     PreviewAssets { models: models.iter().map(|p| resolve(p)).collect(), items, styles, portrait_model, portrait_map, portrait_skin, activity_modifiers }
 }
 
-fn finish(parts: Vec<NativePart>, min: [f32; 3], max: [f32; 3]) -> Result<ModelData, String> {
+fn finish(parts: Vec<NativePart>, textures: s2model::TexturePool, min: [f32; 3], max: [f32; 3]) -> Result<ModelData, String> {
     if parts.is_empty() {
         return Err(crate::tr!("в модели нет геометрии", "the model has no geometry").into());
     }
@@ -321,6 +331,7 @@ fn finish(parts: Vec<NativePart>, min: [f32; 3], max: [f32; 3]) -> Result<ModelD
     let triangles = parts.iter().map(|p| p.indices.len() / 3).sum();
     Ok(ModelData {
         parts,
+        textures,
         center,
         half,
         radius,
