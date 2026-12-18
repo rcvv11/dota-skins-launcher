@@ -51,7 +51,10 @@ jobs:
       - name: Тесты
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           node --check native/panorama_ui.js
+          node native/tests/panorama_ui_test.js
           cargo test --locked
           New-Item -ItemType Directory -Force target | Out-Null
           g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -static -Inative/src native/tests/hook_decoder_test.cpp native/src/common.cpp native/src/hook.cpp native/src/log_thunks.cpp -o target/hook_decoder_test.exe -lpsapi

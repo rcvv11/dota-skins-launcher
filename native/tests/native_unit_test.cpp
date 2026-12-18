@@ -390,12 +390,14 @@ void TestPeScanBounds() {
     EXPECT(dsl::FindRipRef(tiny, textBuf + 14) == nullptr);
     EXPECT(dsl::FindCallTo(tiny, textBuf + 18) == nullptr);
 
-    // CallAfter null/zero safety and valid displacement decode.
+    // CallAfter null/zero/bounds safety and valid displacement decode (requires n + 4 bytes inside len).
     uint8_t pat[] = {0xE8};
     EXPECT(dsl::CallAfter(nullptr, 10, pat, 1) == nullptr);
     EXPECT(dsl::CallAfter(textBuf, 0, pat, 1) == nullptr);
     EXPECT(dsl::CallAfter(textBuf, 10, pat, 0) == nullptr);
-    EXPECT(dsl::CallAfter(textBuf + 10, 1, pat, 1) == textBuf + 18);
+    EXPECT(dsl::CallAfter(textBuf + 10, 1, pat, 1) == nullptr);
+    EXPECT(dsl::CallAfter(textBuf + 10, 4, pat, 1) == nullptr);
+    EXPECT(dsl::CallAfter(textBuf + 10, 5, pat, 1) == textBuf + 18);
 
     // FindMasked and FindWild respect buffer bounds and wildcard patterns.
     uint8_t hay[] = {0x10, 0x20, 0x33, 0x40, 0x50};
@@ -639,6 +641,80 @@ void TestEconItemEquippedState() {
     EXPECT(s_allocs == s_frees);
 }
 
+void TestBoundedStringSet() {
+    dsl::BoundedStringSet s(3);
+    EXPECT(s.Insert("a"));
+    EXPECT(!s.Insert("a"));
+    EXPECT(s.Insert("b"));
+    EXPECT(s.Insert("c"));
+    EXPECT(s.Size() == 3);
+    // Inserting a 4th distinct key evicts oldest ("a") while retaining "b", "c", "d".
+    EXPECT(s.Insert("d"));
+    EXPECT(s.Size() == 3);
+    EXPECT(!s.Insert("b"));
+    EXPECT(!s.Insert("c"));
+    EXPECT(!s.Insert("d"));
+    EXPECT(s.Insert("a"));
+    EXPECT(s.Size() == 3);
+}
+
+void TestDynamicScriptCache() {
+    dsl::DynamicScriptCache cache(/*defaultMax=*/2, /*tableMax=*/2);
+    const std::string t1 = cache.Resolve("table", "DSLSetGlows(1);");
+    const std::string d1 = cache.Resolve("dressed", "DSLDressed = {a:1};");
+    EXPECT(t1 == cache.Resolve("table", "DSLSetGlows(1);"));
+    EXPECT(d1 == cache.Resolve("dressed", "DSLDressed = {a:1};"));
+
+    // Churning "hosts" must never evict entries from "table" or "dressed".
+    for (int i = 0; i < 10; i++) {
+        cache.Resolve("hosts", "DSLSetItemHosts(" + std::to_string(i) + ");");
+    }
+    EXPECT(cache.TagSize("hosts") == 2);
+    EXPECT(t1 == cache.Resolve("table", "DSLSetGlows(1);"));
+    EXPECT(d1 == cache.Resolve("dressed", "DSLDressed = {a:1};"));
+
+    // LRU eviction within a tag keeps the recently hit entry and evicts the cold one.
+    const std::string q1 = cache.Resolve("quick", "q1");
+    const std::string q2 = cache.Resolve("quick", "q2");
+    EXPECT(q1 == cache.Resolve("quick", "q1"));  // refresh q1 as MRU
+    const std::string q3 = cache.Resolve("quick", "q3");  // evicts q2, keeps q1
+    EXPECT(q1 == cache.Resolve("quick", "q1"));
+    EXPECT(q3 == cache.Resolve("quick", "q3"));
+    EXPECT(q2 != cache.Resolve("quick", "q2"));  // q2 had to be reallocated
+}
+
+void TestSnapshotPersonaPreset() {
+    {
+        dsl::UniqueLock lock(dsl::g_personaLock);
+        dsl::g_personaDefs.clear();
+        dsl::g_personaOn.clear();
+        dsl::g_personaPicked.clear();
+        dsl::g_loadoutItems.clear();
+        dsl::g_wearItems.clear();
+        dsl::g_personaDefs["h1"] = {10, 1001, "npc_h1", 1000};
+        dsl::g_personaDefs["h2"] = {20, 2001, "npc_h2", 2000};
+        dsl::g_personaOn.insert(10);
+        dsl::g_loadoutItems = {
+            {10, "npc_h1", "weapon", 111, 0, false},
+            {10, "npc_h1", "weapon_persona_1", 112, 1, false},
+            {20, "npc_h2", "weapon", 211, 0, false},
+            {20, "npc_h2", "weapon_persona_1", 212, 0, false},
+        };
+        dsl::g_wearItems = {
+            {10, "npc_h1", "head", 121, 0, false},
+            {20, "npc_h2", "head", 221, 0, false},
+        };
+    }
+    const auto snap = dsl::SnapshotPersonaPreset();
+    EXPECT(snap.activePersonas.size() == 1 && snap.activePersonas[0].hero == 10);
+    EXPECT(snap.classicPersonas.size() == 1 && snap.classicPersonas[0].hero == 20);
+    EXPECT(snap.personaHeroes.count(10) == 1 && snap.personaHeroes.count(20) == 0);
+    // Hero 10 (persona active) keeps only *_persona_1 loadout and drops classic wear; hero 20 keeps classic only.
+    EXPECT(snap.activeLoadout.size() == 2);
+    EXPECT(snap.activeLoadout[0].def == 112 && snap.activeLoadout[1].def == 211);
+    EXPECT(snap.activeWear.size() == 1 && snap.activeWear[0].def == 221);
+}
+
 }  // namespace
 
 int main() {
@@ -652,6 +728,9 @@ int main() {
     TestPeScanBounds();
     TestLoadConfig();
     TestEconItemEquippedState();
+    TestBoundedStringSet();
+    TestDynamicScriptCache();
+    TestSnapshotPersonaPreset();
     if (g_failed) {
         fprintf(stderr, "%d native unit test(s) failed\n", g_failed);
         return 1;

@@ -46,6 +46,8 @@ if (-not $SkipTests) {
     if (Get-Command node -ErrorAction SilentlyContinue) {
         node --check native/panorama_ui.js
         if ($LASTEXITCODE -ne 0) { exit 1 }
+        node native/tests/panorama_ui_test.js
+        if ($LASTEXITCODE -ne 0) { exit 1 }
     }
 }
 
