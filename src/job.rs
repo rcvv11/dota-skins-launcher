@@ -67,13 +67,16 @@ impl Plan {
         restart: bool,
     ) -> Self {
         let catalog = catalog_arc.as_ref();
-        let selected: std::collections::HashSet<&str> = profile.skins.iter().map(String::as_str).collect();
         let persona_extra = crate::catalog::persona_slot_skins(catalog, &profile.persona_items);
-        let mut all: Vec<&crate::catalog::Skin> = catalog
-            .skins
-            .iter()
-            .filter(|s| selected.contains(s.id.as_str()))
-            .collect();
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(profile.skins.len());
+        let mut all: Vec<&crate::catalog::Skin> = Vec::with_capacity(profile.skins.len() + persona_extra.len());
+        for id in &profile.skins {
+            if seen_ids.insert(id.as_str()) {
+                if let Some(s) = catalog.get(id) {
+                    all.push(s);
+                }
+            }
+        }
         all.extend(persona_extra.iter());
         // Active hero view uses persona items when a persona is equipped;
         // classic items stay for menu swaps.
@@ -501,7 +504,7 @@ fn run(plan: &Plan, step: &dyn Fn(&str)) -> Result<String, String> {
                 if hero_of.contains_key(name) {
                     continue;
                 }
-                if let Some(skin) = catalog.skins.iter().find(|s| &s.name == name) {
+                if let Some(skin) = catalog.get_by_name_exact(name) {
                     let list: Vec<String> =
                         skin.hero_names().iter().filter_map(|x| npcs.get(&crate::schema::norm(x)).cloned()).collect();
                     if !list.is_empty() {

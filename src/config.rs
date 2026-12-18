@@ -150,23 +150,17 @@ impl Profile {
             return false;
         }
         let worn: std::collections::HashSet<&str> = self.skins.iter().map(String::as_str).collect();
-        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for s in &catalog.skins {
-            let prefer = worn.contains(s.id.as_str());
-            by_name
-                .entry(s.name.as_str())
-                .and_modify(|existing| {
-                    if prefer && !worn.contains(*existing) {
-                        *existing = s.id.as_str();
-                    }
-                })
-                .or_insert(s.id.as_str());
-        }
         let resolve = |key: &str| -> Option<String> {
             if key.starts_with("hero:") || catalog.get(key).is_some() {
                 return None;
             }
-            by_name.get(key).filter(|&&id| id != key).map(|&id| id.to_string())
+            let candidates = catalog.skins_by_name(key);
+            let matched = candidates
+                .iter()
+                .copied()
+                .find(|s| s.name == key && worn.contains(s.id.as_str()))
+                .or_else(|| candidates.into_iter().find(|s| s.name == key))?;
+            (matched.id != key).then(|| matched.id.clone())
         };
 
         let mut changed = false;

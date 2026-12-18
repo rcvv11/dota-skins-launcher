@@ -122,7 +122,7 @@ pub fn request_default(data: &GameData, npc: &str, slot: &str, tick: u64) {
 
 fn request_rows(catalog: &crate::catalog::Catalog, ids: &[String], style: Option<u32>, persona: bool, tick: u64, styles: Option<&crate::styles::Styles>) -> Vec<(u64, String)> {
     let mut rows = Vec::new();
-    for skin in catalog.skins.iter().filter(|s| ids.contains(&s.id)) {
+    for skin in ids.iter().filter_map(|id| catalog.get(id)) {
         if !crate::schema::quick_equip_slot(&skin.slot) { continue; }
         let Some(def) = skin.index else { continue };
         let styled = styles.and_then(|m| m.get(&skin.name.trim().to_lowercase())).is_some_and(|s| !s.is_empty());

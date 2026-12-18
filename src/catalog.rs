@@ -11,11 +11,23 @@ pub struct Catalog {
     #[serde(skip)]
     by_id: std::collections::HashMap<String, usize>,
     #[serde(skip)]
+    by_name_lower: std::collections::HashMap<String, Vec<usize>>,
+    #[serde(skip)]
+    by_index: std::collections::HashMap<u32, Vec<usize>>,
+    #[serde(skip)]
+    by_hero: std::collections::HashMap<String, Vec<usize>>,
+    #[serde(skip)]
+    general_indices: Vec<usize>,
+    #[serde(skip)]
     heroes_cache: Vec<String>,
+    #[serde(skip)]
+    heroes_with_general_cache: Vec<String>,
     #[serde(skip)]
     slots_cache: Vec<String>,
     #[serde(skip)]
     has_general_cache: bool,
+    #[serde(skip)]
+    indexed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -284,16 +296,31 @@ impl Catalog {
     pub fn rebuild_index(&mut self) {
         self.by_id.clear();
         self.by_id.reserve(self.skins.len());
+        self.by_name_lower.clear();
+        self.by_name_lower.reserve(self.skins.len());
+        self.by_index.clear();
+        self.by_index.reserve(self.skins.len());
+        self.by_hero.clear();
+        self.general_indices.clear();
         let mut heroes: Vec<String> = Vec::new();
         let mut slots: Vec<String> = Vec::new();
         let mut has_general = false;
         for (i, s) in self.skins.iter().enumerate() {
             self.by_id.entry(s.id.clone()).or_insert(i);
+            let name_key = s.name.trim().to_lowercase();
+            if !name_key.is_empty() {
+                self.by_name_lower.entry(name_key).or_default().push(i);
+            }
+            if let Some(def) = s.index {
+                self.by_index.entry(def).or_default().push(i);
+            }
             let names = s.hero_names();
             if names.is_empty() {
                 has_general = true;
+                self.general_indices.push(i);
             } else {
                 for h in names {
+                    self.by_hero.entry(h.to_string()).or_default().push(i);
                     heroes.push(h.to_string());
                 }
             }
@@ -305,14 +332,20 @@ impl Catalog {
         heroes.dedup();
         slots.sort_by(|a, b| slot_label(a).cmp(&slot_label(b)));
         slots.dedup();
+        self.heroes_with_general_cache.clear();
+        if has_general {
+            self.heroes_with_general_cache.push(NO_HERO.to_string());
+        }
+        self.heroes_with_general_cache.extend(heroes.iter().cloned());
         self.heroes_cache = heroes;
         self.slots_cache = slots;
         self.has_general_cache = has_general;
+        self.indexed = true;
     }
 
     pub fn get(&self, id: &str) -> Option<&Skin> {
-        if let Some(&idx) = self.by_id.get(id) {
-            self.skins.get(idx)
+        if self.indexed {
+            self.by_id.get(id).and_then(|&idx| self.skins.get(idx))
         } else {
             self.skins.iter().find(|s| s.id == id)
         }
@@ -320,6 +353,118 @@ impl Catalog {
 
     pub fn has_general(&self) -> bool {
         self.has_general_cache
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Skin> {
+        if self.indexed {
+            let idx = *self.by_id.get(id)?;
+            self.skins.get_mut(idx)
+        } else {
+            self.skins.iter_mut().find(|s| s.id == id)
+        }
+    }
+
+    /// All catalog skins whose trimmed name matches `name` case-insensitively.
+    pub fn skins_by_name(&self, name: &str) -> Vec<&Skin> {
+        let key = name.trim().to_lowercase();
+        if key.is_empty() {
+            return Vec::new();
+        }
+        if self.indexed {
+            self.by_name_lower
+                .get(&key)
+                .map(|idxs| idxs.iter().filter_map(|&i| self.skins.get(i)).collect())
+                .unwrap_or_default()
+        } else {
+            self.skins
+                .iter()
+                .filter(|s| s.name.trim().to_lowercase() == key)
+                .collect()
+        }
+    }
+
+    /// First catalog skin matching `name.trim()` ASCII case-insensitively.
+    pub fn get_by_name_ci(&self, name: &str) -> Option<&Skin> {
+        let trimmed = name.trim();
+        if self.indexed {
+            self.by_name_lower
+                .get(&trimmed.to_lowercase())
+                .and_then(|idxs| {
+                    idxs.iter()
+                        .filter_map(|&i| self.skins.get(i))
+                        .find(|s| s.name.eq_ignore_ascii_case(trimmed))
+                })
+        } else {
+            self.skins.iter().find(|s| s.name.eq_ignore_ascii_case(trimmed))
+        }
+    }
+
+    /// First catalog skin whose `name` equals `name` exactly.
+    pub fn get_by_name_exact(&self, name: &str) -> Option<&Skin> {
+        if self.indexed {
+            self.by_name_lower
+                .get(&name.trim().to_lowercase())
+                .and_then(|idxs| {
+                    idxs.iter()
+                        .filter_map(|&i| self.skins.get(i))
+                        .find(|s| s.name == name)
+                })
+        } else {
+            self.skins.iter().find(|s| s.name == name)
+        }
+    }
+
+    /// All catalog skins with item definition index `def`.
+    pub fn skins_by_index(&self, def: u32) -> Vec<&Skin> {
+        if self.indexed {
+            self.by_index
+                .get(&def)
+                .map(|idxs| idxs.iter().filter_map(|&i| self.skins.get(i)).collect())
+                .unwrap_or_default()
+        } else {
+            self.skins.iter().filter(|s| s.index == Some(def)).collect()
+        }
+    }
+
+    /// Indices into `self.skins` belonging to `hero` (or general items when `hero == NO_HERO`).
+    pub fn hero_skin_indices(&self, hero: &str) -> Vec<usize> {
+        if self.indexed {
+            if hero == NO_HERO {
+                self.general_indices.clone()
+            } else {
+                self.by_hero.get(hero).cloned().unwrap_or_default()
+            }
+        } else if hero == NO_HERO {
+            self.skins
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_general())
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            self.skins
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.fits_hero(hero))
+                .map(|(i, _)| i)
+                .collect()
+        }
+    }
+
+    /// All catalog skins belonging to `hero` (or general items when `hero == NO_HERO`).
+    pub fn skins_for_hero(&self, hero: &str) -> Vec<&Skin> {
+        if self.indexed {
+            let slice = if hero == NO_HERO {
+                self.general_indices.as_slice()
+            } else {
+                self.by_hero.get(hero).map(Vec::as_slice).unwrap_or(&[])
+            };
+            slice.iter().filter_map(|&i| self.skins.get(i)).collect()
+        } else if hero == NO_HERO {
+            self.skins.iter().filter(|s| s.is_general()).collect()
+        } else {
+            self.skins.iter().filter(|s| s.fits_hero(hero)).collect()
+        }
     }
 
     /// Whether a 3D preview can be built: its own model, or a hero to wear it
@@ -332,8 +477,8 @@ impl Catalog {
 
     /// Adds the user's attached files to the matching items.
     pub fn merge_custom(&mut self, custom: &crate::config::CustomFiles) {
-        for skin in &mut self.skins {
-            if let Some(files) = custom.get(&skin.id) {
+        for (id, files) in custom {
+            if let Some(skin) = self.get_mut(id) {
                 for f in files {
                     if !skin.files.contains(f) {
                         skin.files.push(f.clone());
@@ -347,6 +492,11 @@ impl Catalog {
         &self.heroes_cache
     }
 
+    /// Hero list prefixed with [`NO_HERO`] when general items exist.
+    pub fn heroes_with_general(&self) -> &[String] {
+        &self.heroes_with_general_cache
+    }
+
     /// Selected + forced skins worn by a hero in the given look (matching [`Self::outfit`]).
     pub fn outfit_skins<'a>(
         &'a self,
@@ -355,16 +505,16 @@ impl Catalog {
         selected: &std::collections::BTreeSet<String>,
         forced: Option<&str>,
     ) -> Vec<&'a Skin> {
-        let forced = forced.and_then(|id| self.get(id));
-        self.skins
+        let forced_skin = forced.and_then(|id| self.get(id));
+        selected
             .iter()
+            .filter_map(|id| self.get(id))
             .filter(|s| {
-                selected.contains(&s.id)
-                    && s.fits_hero(hero)
+                s.fits_hero(hero)
                     && is_persona_slot(&s.slot) == persona
-                    && forced.map_or(true, |f| !f.conflicts_with(s))
+                    && forced_skin.map_or(true, |f| f.id != s.id && !f.conflicts_with(s))
             })
-            .chain(forced)
+            .chain(forced_skin)
             .collect()
     }
 
@@ -402,17 +552,16 @@ impl Catalog {
         out
     }
 
-    /// Models that make up a hero as worn: base body, then for every slot the
-    /// selected item (or `forced`, which wins its slot) or the default item,
-    /// including cross-equipped items from `persona_items` when `persona` is true.
-    pub fn outfit_with_persona(
+    /// Resolves both model paths and worn skins for a hero look in one pass, avoiding
+    /// recomputing [`Self::outfit_skins_with_persona`] twice.
+    pub fn outfit_models_and_skins_with_persona(
         &self,
         hero: &str,
         persona: bool,
         selected: &std::collections::BTreeSet<String>,
         persona_items: &std::collections::BTreeMap<String, String>,
         forced: Option<&str>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<(Vec<String>, Vec<Skin>)> {
         let hm = self.hero_models.get(hero)?;
         let base = if persona {
             hm.persona_model.clone()?
@@ -458,7 +607,19 @@ impl Catalog {
             }
         }
         out.dedup();
-        Some(out)
+        Some((out, worn))
+    }
+
+    pub fn outfit_with_persona(
+        &self,
+        hero: &str,
+        persona: bool,
+        selected: &std::collections::BTreeSet<String>,
+        persona_items: &std::collections::BTreeMap<String, String>,
+        forced: Option<&str>,
+    ) -> Option<Vec<String>> {
+        self.outfit_models_and_skins_with_persona(hero, persona, selected, persona_items, forced)
+            .map(|(models, _)| models)
     }
 
     pub fn slots(&self) -> &[String] {
@@ -675,4 +836,63 @@ pub fn items_hash(raw: &[u8]) -> u64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn sample_catalog() -> Catalog {
+        let mut cat = Catalog::default();
+        cat.skins.push(Skin {
+            id: "101".into(),
+            name: "Alpha Blade".into(),
+            hero: "Hero A".into(),
+            heroes: vec!["Hero A".into()],
+            slot: "weapon".into(),
+            model: Some("models/a_blade.vmdl".into()),
+            index: Some(5001),
+            ..Default::default()
+        });
+        cat.skins.push(Skin {
+            id: "102".into(),
+            name: "Global Terrain".into(),
+            slot: "terrain".into(),
+            index: Some(5002),
+            ..Default::default()
+        });
+        cat.hero_models.insert(
+            "Hero A".into(),
+            HeroModel {
+                model: "models/hero_a.vmdl".into(),
+                persona_model: None,
+                defaults: BTreeMap::from([("weapon".into(), "models/default_weapon.vmdl".into())]),
+            },
+        );
+        cat.rebuild_index();
+        cat
+    }
+
+    #[test]
+    fn indexed_lookups_and_outfit_single_pass() {
+        let mut cat = sample_catalog();
+        assert!(cat.get("missing").is_none());
+        assert_eq!(cat.get_by_name_ci("  alpha blade ").map(|s| s.id.as_str()), Some("101"));
+        assert_eq!(cat.skins_by_index(5001).len(), 1);
+        assert_eq!(cat.skins_for_hero("Hero A").len(), 1);
+        assert_eq!(cat.skins_for_hero(NO_HERO).len(), 1);
+        assert_eq!(cat.heroes_with_general(), &[NO_HERO.to_string(), "Hero A".to_string()]);
+        cat.get_mut("101").unwrap().rarity = "arcana".into();
+        assert_eq!(cat.get("101").unwrap().rarity, "arcana");
+
+        let selected = BTreeSet::from(["101".to_string()]);
+        let persona_items = BTreeMap::new();
+        let (models, worn) = cat
+            .outfit_models_and_skins_with_persona("Hero A", false, &selected, &persona_items, Some("101"))
+            .unwrap();
+        assert_eq!(models, vec!["models/hero_a.vmdl", "models/a_blade.vmdl"]);
+        // Forced item already in `selected` must not be duplicated in `worn`.
+        assert_eq!(worn.len(), 1);
+    }
 }

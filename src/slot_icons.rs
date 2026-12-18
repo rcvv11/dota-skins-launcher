@@ -129,7 +129,7 @@ pub fn body_slot_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> 
         for hero in &h.heroes {
             let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
             let npc = npc.to_ascii_lowercase();
-            if !seen.insert((npc.clone(), h.slot.clone())) {
+            if !seen.insert((npc.clone(), h.slot.to_ascii_lowercase())) {
                 continue;
             }
             let Some(id) = data.hero_ids.get(&npc) else { continue };
@@ -154,7 +154,8 @@ pub fn body_slot_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> 
             let Some(npc) = data.npcs.get(&crate::schema::norm(hero)) else { continue };
             let npc = npc.to_ascii_lowercase();
             let has_base = items.iter().any(|o| o.slot == "hero_base" && o.heroes.iter().any(|x| x == hero));
-            if has_base || !seen.insert((npc.clone(), "hero_base".to_string())) {
+            let key = (npc.clone(), "hero_base".to_string());
+            if has_base || seen.contains(&key) {
                 continue;
             }
             let Some(id) = data.hero_ids.get(&npc) else { continue };
@@ -171,6 +172,7 @@ pub fn body_slot_lines(data: &crate::gamedata::GameData, items: &[HeroItem]) -> 
                 })
                 .collect();
             if !defs.is_empty() {
+                seen.insert(key);
                 let list: Vec<String> = defs.iter().map(u32::to_string).collect();
                 lines.push(format!("bodyslot|{id}|hero_base|{classic}|{}", list.join(",")));
             }

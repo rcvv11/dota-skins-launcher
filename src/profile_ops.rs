@@ -292,9 +292,9 @@ pub fn ensure_persona_equipped(profile: &mut Profile, catalog: &Catalog, hero: &
         return false;
     }
     if let Some(p) = catalog
-        .skins
-        .iter()
-        .find(|s| s.slot == "persona_selector" && s.fits_hero(hero))
+        .skins_for_hero(hero)
+        .into_iter()
+        .find(|s| s.slot == "persona_selector")
     {
         return crate::picks::wear(profile, catalog, &[p]);
     }
@@ -335,11 +335,22 @@ pub fn toggle_persona_item(profile: &mut Profile, catalog: &Catalog, hero: &str,
 /// Puts the hero's persona selector on (`want = Some(true)`), off (`Some(false)`), or toggles (`None`).
 /// Returns `Ok((now_on, changed))` or `Err` if no persona exists for `hero`.
 pub fn set_persona(profile: &mut Profile, catalog: &Catalog, hero: &str, want: Option<bool>) -> Result<(bool, bool), String> {
-    let personas: Vec<&Skin> = catalog
-        .skins
-        .iter()
-        .filter(|s| s.slot == "persona_selector" && s.hero_names().iter().any(|h| same_hero(h, hero)))
-        .collect();
+    let personas: Vec<&Skin> = if !catalog.heroes().is_empty() {
+        let mut seen = HashSet::new();
+        catalog
+            .heroes()
+            .iter()
+            .filter(|h| same_hero(h, hero))
+            .flat_map(|h| catalog.skins_for_hero(h))
+            .filter(|s| s.slot == "persona_selector" && seen.insert(s.id.as_str()))
+            .collect()
+    } else {
+        catalog
+            .skins
+            .iter()
+            .filter(|s| s.slot == "persona_selector" && s.hero_names().iter().any(|h| same_hero(h, hero)))
+            .collect()
+    };
     let Some(first) = personas.first() else {
         return Err(format!("no persona found for {hero}"));
     };
@@ -366,10 +377,13 @@ pub fn set_styles<'a>(
     only_styled: bool,
 ) -> bool {
     let before = profile.styles.clone();
-    let worn: Vec<String> = catalog
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(profile.skins.len() + profile.persona_items.len());
+    let worn: Vec<String> = profile
         .skins
         .iter()
-        .filter(|s| profile.skins.contains(&s.id) || profile.persona_items.values().any(|id| id == &s.id))
+        .chain(profile.persona_items.values())
+        .filter(|id| seen_ids.insert(id.as_str()))
+        .filter_map(|id| catalog.get(id))
         .map(|s| s.name.clone())
         .collect();
     for name in item_names {
@@ -389,8 +403,8 @@ pub fn set_prismatic_gem(profile: &mut Profile, catalog: &Catalog, id: &str, col
     let name = skin.name.as_str();
     let heroes = skin.hero_names();
     if !heroes.is_empty() {
-        for s in &catalog.skins {
-            if s.hero_names().iter().any(|h| heroes.contains(h)) {
+        for h in &heroes {
+            for s in catalog.skins_for_hero(h) {
                 profile.gems.remove(&s.id);
                 profile.gems.remove(&s.name);
             }
@@ -486,9 +500,8 @@ pub fn set_ethereal_color(profile: &mut Profile, catalog: &Catalog, target_id: &
 
 fn hero_skin_keys(catalog: &Catalog, hero_name: &str) -> HashSet<String> {
     catalog
-        .skins
-        .iter()
-        .filter(|s| s.fits_hero(hero_name))
+        .skins_for_hero(hero_name)
+        .into_iter()
         .flat_map(|s| [s.id.clone(), s.name.clone()])
         .collect()
 }

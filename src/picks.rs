@@ -186,13 +186,13 @@ pub fn presses_after(cursor: &Cursor) -> Vec<Press> {
 pub fn items_at<'a>(catalog: &'a Catalog, press: &Press, names: Option<&crate::sets::NameIndex>) -> Vec<&'a Skin> {
     if let Some(index) = names {
         let ids = index.resolve(&press.labels);
-        let by_name: Vec<&Skin> = catalog.skins.iter().filter(|s| ids.contains(&s.id)).collect();
+        let by_name: Vec<&Skin> = ids.iter().filter_map(|id| catalog.get(id)).collect();
         if !by_name.is_empty() {
             return by_name;
         }
     }
     if press.def > 0 {
-        return catalog.skins.iter().filter(|s| s.index == Some(press.def)).collect();
+        return catalog.skins_by_index(press.def);
     }
     Vec::new()
 }

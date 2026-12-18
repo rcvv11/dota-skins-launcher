@@ -117,10 +117,12 @@ pub fn with_siblings(items: &mut [HeroItem], catalog: &crate::catalog::Catalog, 
         if crate::catalog::is_body_slot(&h.slot) {
             continue;
         }
-        h.siblings = catalog
-            .skins
+        let mut seen = std::collections::HashSet::new();
+        h.siblings = h
+            .heroes
             .iter()
-            .filter(|o| o.name != h.item.name && o.slot == h.slot && o.hero_names().iter().any(|n| h.heroes.iter().any(|x| x == n)))
+            .flat_map(|hero| catalog.skins_for_hero(hero))
+            .filter(|o| o.name != h.item.name && o.slot == h.slot && seen.insert(o.id.as_str()))
             .filter(|o| o.index.is_some_and(|i| owned.contains(&i)))
             .map(ItemRef::of)
             .collect();
@@ -285,34 +287,7 @@ impl Table {
     }
 
     fn find_gem_items(&self) -> Vec<String> {
-        let text: &[u8] = &self.text;
-        let mut names = Vec::new();
-        let mut heroes = std::collections::HashSet::new();
-        for &(open, close) in self.items.values() {
-            let block = &text[open..=close];
-            if find_from(block, b"\"affected_by_color_gems\"", 0).is_none() {
-                continue;
-            }
-            names.extend(scalar(block, b"name"));
-            heroes.extend(crate::schema::hero_of(block).map(|h| h.to_ascii_lowercase()));
-        }
-        for hero in &heroes {
-            for (_, (open, close)) in self.hero_items.get(hero).into_iter().flatten() {
-                let block = &text[*open..=*close];
-                if crate::schema::slot_of(block).as_deref() == Some("hero_base")
-                    && find_from(block, b"\"entity_model\"", 0).is_some()
-                {
-                    names.extend(scalar(block, b"name"));
-                }
-            }
-        }
-        // Built-in Prismatic Gem items that don't carry the `affected_by_color_gems` flag
-        // in `items_game.txt` (TB Arcana horns piece, Techies Arcana, Witch Doctor ward).
-        for def in ["37161", "6879", "7380"] {
-            if let Some(&(open, close)) = self.items.get(def) {
-                names.extend(scalar(&text[open..=close], b"name"));
-            }
-        }
+        let mut names: Vec<String> = self.gem_item_defs().into_iter().map(|(name, _)| name).collect();
         names.sort();
         names.dedup();
         names

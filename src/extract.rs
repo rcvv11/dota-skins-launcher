@@ -106,9 +106,9 @@ fn persona_defaults(skins: &[&Skin], catalog: &Catalog, owned: &HashSet<u32>) ->
                 // the own items worn in that slot instead of its default
                 dsts.extend(
                     catalog
-                        .skins
-                        .iter()
-                        .filter(|o| &o.slot == slot && o.fits_hero(hero) && o.index.is_some_and(|i| owned.contains(&i)))
+                        .skins_for_hero(hero)
+                        .into_iter()
+                        .filter(|o| &o.slot == slot && o.index.is_some_and(|i| owned.contains(&i)))
                         .filter_map(|o| o.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(compiled_path)),
                 );
                 for dst in dsts {
@@ -221,19 +221,22 @@ fn same_slot_items(skins: &[&Skin], catalog: &Catalog, owned: &HashSet<u32>) -> 
         }
         let Some(model) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) else { continue };
         let src = compiled_path(model);
-        for other in &catalog.skins {
-            if other.id == s.id || other.slot != s.slot || !other.hero_names().iter().any(|h| s.fits_hero(h)) {
-                continue;
+        let mut seen_other = HashSet::new();
+        for hero in s.hero_names() {
+            for other in catalog.skins_for_hero(hero) {
+                if other.id == s.id || other.slot != s.slot || !seen_other.insert(other.id.as_str()) {
+                    continue;
+                }
+                if !other.index.is_some_and(|i| owned.contains(&i)) {
+                    continue;
+                }
+                let Some(m) = other.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) else { continue };
+                let dst = compiled_path(m);
+                if dst == src || chosen_models.contains(&dst) {
+                    continue;
+                }
+                out.push(Req { id: s.name.clone(), src: src.clone(), dst });
             }
-            if !other.index.is_some_and(|i| owned.contains(&i)) {
-                continue;
-            }
-            let Some(m) = other.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) else { continue };
-            let dst = compiled_path(m);
-            if dst == src || chosen_models.contains(&dst) {
-                continue;
-            }
-            out.push(Req { id: s.name.clone(), src: src.clone(), dst });
         }
     }
     out
