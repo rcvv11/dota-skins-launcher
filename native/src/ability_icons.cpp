@@ -2,6 +2,7 @@
 #include "hook.h"
 #include "offsets.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -101,10 +102,11 @@ static void ResolveAbilityIconTargets(const uint8_t* base, const Section& text, 
     const uint8_t* const* vt = FindVtableByRtti(base, text, rdata, data, ".?AVC_DOTABaseAbility@@");
     if (!vt || (const uint8_t*)(vt + 0x730 / 8 + 1) > rdata.start + rdata.size) return;
     uint8_t* getTex = (uint8_t*)vt[0x730 / 8];
-    if (getTex < text.start || getTex + 0x180 > text.start + text.size) return;
+    if (getTex < text.start || getTex >= text.start + text.size) return;
     // test bpl,bpl; je +15; mov rcx,rsi; call <GetAbilityIconModifierTextureName>
     static const uint8_t kCallPat[] = {0x40, 0x84, 0xED, 0x74, 0x0F, 0x48, 0x8B, 0xCE, 0xE8};
-    uint8_t* fn = CallAfter(getTex, 0x200, kCallPat, sizeof(kCallPat));
+    const size_t scanLen = std::min<size_t>(0x200, static_cast<size_t>((text.start + text.size) - getTex));
+    uint8_t* fn = CallAfter(getTex, scanLen, kCallPat, sizeof(kCallPat));
     if (!fn || fn < text.start || fn + 0x80 > text.start + text.size) return;
     // mov [rsp+8],rbx; mov [rsp+18h],rbp; mov [rsp+20h],rsi (15 bytes, no RIP-relative)
     static const uint8_t kProlog[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,

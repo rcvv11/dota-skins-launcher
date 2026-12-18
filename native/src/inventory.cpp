@@ -105,8 +105,9 @@ std::atomic<LONG> g_injected{0};
 // Lock ordering (non-recursive SRWLOCK):
 //   1. g_injectLock -> g_typeCacheLock -> g_invLock
 //   2. g_soNotifyLock -> g_invLock
-// g_soNotifyLock is held shared across g_SoUpdated and exclusive in HookedSoCacheUnsubscribed
-// so virtual CEconItem pointers stay valid during SO notifications; g_typeCacheLock is held
+// g_soNotifyLock is held exclusively (re-entrancy-guarded per thread via `t_inSoNotify`)
+// across both g_SoUpdated and HookedSoCacheUnsubscribed so virtual CEconItem pointers stay
+// valid during SO notifications and a re-entrant unsubscribe cannot race with another thread.
 // exclusive across HookedSerializeSoCache while virtual items are temporarily hidden.
 SRWLOCK g_injectLock = SRWLOCK_INIT;
 SRWLOCK g_typeCacheLock = SRWLOCK_INIT;
@@ -147,29 +148,12 @@ struct DesiredEquip {
 
 std::unordered_map<uint32_t, DesiredEquip> BuildDesiredPresetMap() {
     std::unordered_map<uint32_t, DesiredEquip> desired;
-    std::vector<WearItem> wear, loadout;
-    std::map<std::string, int> globalItems;
-    std::map<int, int> styles;
-    std::vector<PersonaDef> activePersonas;
-    {
-        SharedLock lock(g_personaLock);
-        wear = g_wearItems;
-        loadout = g_loadoutItems;
-        globalItems = g_globalItems;
-        styles = g_itemStyles;
-        for (const auto& kv : g_personaDefs) {
-            auto p = g_personaPicked.find(kv.second.hero);
-            bool on = (p != g_personaPicked.end()) ? p->second.on : (g_personaOn.count(kv.second.hero) > 0);
-            if (on) activePersonas.push_back(kv.second);
-        }
-    }
-    for (const auto& kv : styles) {
+    const PersonaPresetSnapshot snap = SnapshotPersonaPreset();
+    for (const auto& kv : snap.itemStyles) {
         if (kv.first > 0) desired[static_cast<uint32_t>(kv.first)].style = static_cast<uint8_t>(kv.second);
     }
-    std::set<int> personaHeroes;
     const int personaType = SlotTypeOf("persona_selector");
-    for (const auto& d : activePersonas) {
-        personaHeroes.insert(d.hero);
+    for (const auto& d : snap.activePersonas) {
         int slot = SlotIndexOf(d.hero, personaType);
         if (slot >= 0 && d.def > 0) {
             auto& e = desired[static_cast<uint32_t>(d.def)];
@@ -178,15 +162,9 @@ std::unordered_map<uint32_t, DesiredEquip> BuildDesiredPresetMap() {
             e.slot = static_cast<uint16_t>(slot);
         }
     }
-    auto applyWearList = [&](const std::vector<WearItem>& list, bool allowPersona) {
+    auto applyWearList = [&](const std::vector<WearItem>& list) {
         for (const auto& w : list) {
             if (w.def <= 0) continue;
-            bool isPSlot = w.slot.size() > 10 && w.slot.compare(w.slot.size() - 10, 10, "_persona_1") == 0;
-            if (allowPersona) {
-                if (isPSlot ? !personaHeroes.count(w.hero) : personaHeroes.count(w.hero)) continue;
-            } else {
-                if (personaHeroes.count(w.hero)) continue;
-            }
             int slot = SlotIndexOf(w.hero, SlotTypeOf(w.slot));
             if (slot < 0) continue;
             auto& e = desired[static_cast<uint32_t>(w.def)];
@@ -196,9 +174,9 @@ std::unordered_map<uint32_t, DesiredEquip> BuildDesiredPresetMap() {
             e.style = static_cast<uint8_t>(w.style);
         }
     };
-    applyWearList(loadout, true);
-    applyWearList(wear, false);
-    for (const auto& g : globalItems) {
+    applyWearList(snap.activeLoadout);
+    applyWearList(snap.activeWear);
+    for (const auto& g : snap.globalItems) {
         if (g.second <= 0) continue;
         int slot = SlotIndexOf(1000, SlotTypeOf(g.first));
         if (slot < 0) continue;
@@ -300,7 +278,7 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
 
 void NotifyItemUpdated(uint8_t* inv, uint32_t def, uint8_t* item) {
     if (!inv || !item || !def || !g_SoUpdated) return;
-    CondSharedLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
+    CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
     bool alive = false;
     {
         SharedLock lock(g_invLock);
@@ -882,6 +860,7 @@ void HookedSoCacheUnsubscribed(void* inv, const void* soid) {
     uint8_t* local = LocalPlayerInventory();
     if (local && inv == local && SameSoid(local, soid)) {
         CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
+        ScopedDepth notifyDepth(t_inSoNotify);
         {
             UniqueLock lock(g_invLock);
             g_virtualItems.clear();

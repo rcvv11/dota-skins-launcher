@@ -109,8 +109,8 @@ uint8_t* FunctionStart(uint8_t* p, size_t limit) {
 }
 
 uint8_t* CallAfter(uint8_t* from, size_t len, const uint8_t* pattern, size_t n) {
-    if (!from || !pattern || len == 0 || n == 0) return nullptr;
-    for (size_t i = 0; i < len; i++) {
+    if (!from || !pattern || n == 0 || n > SIZE_MAX - 4 || len < n + 4) return nullptr;
+    for (size_t i = 0; i + n + 4 <= len; i++) {
         uint8_t* p = from + i;
         if (memcmp(p, pattern, n) == 0) return p + n + 4 + ReadAt<int32_t>(p, n);
     }
@@ -390,24 +390,14 @@ void BuildWorldScan(WorldScan& out) {
     out.models.clear();
     out.modelsValid = false;
     if (!g_itemHostsReady || !g_entityList) return;
-    auto** chunks = reinterpret_cast<uint8_t**>(*g_entityList);
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + static_cast<size_t>(i) * off::entity::kChunkStride;
-            const uint8_t* ent = ReadAt<const uint8_t*>(e, off::entity::kIdentityEntity);
-            const uint32_t handle = ReadAt<uint32_t>(e, off::entity::kIdentityHandle);
-            const int index = c * 512 + i;
-            if (!ent || static_cast<int>(handle & 0x7fff) != index) continue;
-            out.entities.push_back({index, handle, ent});
-            const uint8_t* node = nullptr;
-            std::string model = ModelOf(ent, &node);
-            if (!model.empty() && node) {
-                out.models.push_back({index, handle, ent, node, std::move(model)});
-            }
+    ForEachRawWorldEntity([&](int index, uint32_t handle, const uint8_t* ent) {
+        out.entities.push_back({index, handle, ent});
+        const uint8_t* node = nullptr;
+        std::string model = ModelOf(ent, &node);
+        if (!model.empty() && node) {
+            out.models.push_back({index, handle, ent, node, std::move(model)});
         }
-    }
+    });
     out.modelsValid = true;
 }
 

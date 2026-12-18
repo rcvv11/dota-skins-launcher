@@ -16,7 +16,6 @@ PurgeFn g_Purge = nullptr;
 namespace {
 SRWLOCK g_logLock = SRWLOCK_INIT;
 FILE* g_logFile = nullptr;
-ULONGLONG g_lastFlushTick = 0;
 }  // namespace
 
 std::wstring Utf8ToWide(std::string_view s) {
@@ -74,15 +73,14 @@ void LogInit(const std::string& appDir) {
     MoveFileUtf8(appDir + "model_swap.log", appDir + "model_swap.prev.log");
     g_logFile = OpenFileUtf8(appDir + "model_swap.log", L"w");
     if (g_logFile) {
-        setvbuf(g_logFile, nullptr, _IOFBF, 16384);
+        // Small buffer for atomic per-line WriteFile calls; each Log() flushes immediately so abrupt exits keep logs.
+        setvbuf(g_logFile, nullptr, _IOFBF, 4096);
     }
-    g_lastFlushTick = GetTickCount64();
 }
 
 void LogFlush() {
     UniqueLock lock(g_logLock);
     if (g_logFile) fflush(g_logFile);
-    g_lastFlushTick = GetTickCount64();
 }
 
 void LogShutdown() {
@@ -104,15 +102,11 @@ void Log(const char* fmt, ...) {
     if (written < 0) buf[0] = '\0';
 
     const ULONGLONG now = GetTickCount64();
-    const bool urgent = (buf[0] == '[' && (buf[1] == '-' || buf[1] == '!'));
 
     UniqueLock lock(g_logLock);
     if (g_logFile) {
         fprintf(g_logFile, "%llu %s\n", (unsigned long long)now, buf);
-        if (urgent || now - g_lastFlushTick >= 250) {
-            fflush(g_logFile);
-            g_lastFlushTick = now;
-        }
+        fflush(g_logFile);
     }
 }
 

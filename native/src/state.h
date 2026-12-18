@@ -301,7 +301,6 @@ extern std::atomic<LONG> g_personaVersion;
 extern std::map<std::string, PersonaDef> g_personaDefs;
 extern std::set<int> g_personaOn;
 extern std::map<int, PersonaPick> g_personaPicked;
-extern std::string g_personaKeysJs;
 extern std::vector<WearItem> g_wearItems;
 extern std::vector<WearItem> g_loadoutItems;
 extern std::map<std::string, int> g_globalItems;
@@ -388,7 +387,26 @@ bool IsPersonaRule(const Rules& rules, const std::string& dst, const std::string
 const char* InternAbilityIcon(const std::string& value);
 AbilityIconDecision ResolveAbilityIconOverride(const std::string& npc, const char* rawAbility,
                                                bool personaShown, const char** outCustom);
+struct PersonaPresetSnapshot {
+    std::vector<PersonaDef> activePersonas;
+    std::vector<PersonaDef> classicPersonas;
+    std::set<int> personaHeroes;
+    std::vector<WearItem> activeLoadout;
+    std::vector<WearItem> activeWear;
+    std::vector<WearItem> allLoadout;
+    std::vector<WearItem> allWear;
+    std::map<std::string, int> globalItems;
+    std::vector<BodySlot> bodySlots;
+    std::map<int, int> itemStyles;
+    ULONGLONG appliedAt = 0;
+};
+
+inline bool IsPersonaSlotName(const std::string& slot) {
+    return slot.size() > 10 && slot.compare(slot.size() - 10, 10, "_persona_1") == 0;
+}
+
 bool PersonaShownLocked(int hero);
+PersonaPresetSnapshot SnapshotPersonaPreset();
 void UpdatePersonaShown();
 bool FileTime(const std::string& path, FILETIME& out);
 int AttachType(std::string_view s);
@@ -418,6 +436,12 @@ using GetStatusFn = int (*)(void* rs, ResourceName* name);
 using FindOrRegisterFn = void* (*)(void* rs, ResourceName* name, uintptr_t flag);
 inline constexpr int kResourceResident = 3;
 inline constexpr size_t kGetStatusSlot = 0x198 / 8;
+
+inline int ResourceStatus(void* rs, ResourceName* name) {
+    if (!rs || !name) return 0;
+    auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(rs))[kGetStatusSlot]);
+    return status(rs, name);
+}
 
 extern SRWLOCK g_loadedAsLock;
 extern std::unordered_map<std::string, std::string> g_loadedAs;
@@ -490,11 +514,7 @@ const char* UnitNameOf(const void* npc);
 const char* DesignerNameOf(const uint8_t* ent);
 
 template <typename Fn>
-inline void ForEachWorldEntity(Fn&& fn) {
-    if (g_tickScan) {
-        for (const auto& se : g_tickScan->entities) fn(se.index, se.handle, se.ent);
-        return;
-    }
+inline void ForEachRawWorldEntity(Fn&& fn) {
     uint8_t** chunks = g_entityList ? reinterpret_cast<uint8_t**>(*g_entityList) : nullptr;
     for (int c = 0; chunks && c < 64; c++) {
         uint8_t* chunk = chunks[c];
@@ -511,27 +531,26 @@ inline void ForEachWorldEntity(Fn&& fn) {
 }
 
 template <typename Fn>
+inline void ForEachWorldEntity(Fn&& fn) {
+    if (g_tickScan) {
+        for (const auto& se : g_tickScan->entities) fn(se.index, se.handle, se.ent);
+        return;
+    }
+    ForEachRawWorldEntity(std::forward<Fn>(fn));
+}
+
+template <typename Fn>
 inline void ForEachWorldModel(Fn&& fn) {
     if (g_tickScan && g_tickScan->modelsValid) {
         for (const auto& m : g_tickScan->models) fn(m.index, m.handle, m.ent, m.node, m.model);
         return;
     }
-    uint8_t** chunks = g_entityList ? reinterpret_cast<uint8_t**>(*g_entityList) : nullptr;
-    for (int c = 0; chunks && c < 64; c++) {
-        uint8_t* chunk = chunks[c];
-        if (!chunk) continue;
-        for (int i = 0; i < 512; i++) {
-            uint8_t* e = chunk + static_cast<size_t>(i) * off::entity::kChunkStride;
-            const uint8_t* ent = ReadAt<const uint8_t*>(e, off::entity::kIdentityEntity);
-            uint32_t handle = ReadAt<uint32_t>(e, off::entity::kIdentityHandle);
-            int index = c * 512 + i;
-            if (!ent || static_cast<int>(handle & 0x7fff) != index) continue;
-            const uint8_t* node = nullptr;
-            std::string model = ModelOf(ent, &node);
-            if (model.empty() || !node) continue;
-            fn(index, handle, ent, node, model);
-        }
-    }
+    ForEachRawWorldEntity([&](int index, uint32_t handle, const uint8_t* ent) {
+        const uint8_t* node = nullptr;
+        std::string model = ModelOf(ent, &node);
+        if (model.empty() || !node) return;
+        fn(index, handle, ent, node, model);
+    });
 }
 
 // --- loadout.cpp ---
@@ -623,6 +642,9 @@ void TrackGemEffect(void* npc, int32_t fx);
 void OnGameplayMenuChanged(bool inMenu);
 
 // --- panorama.cpp ---
+void RunDynamicScript(void* panel, const char* tag, const std::string& script);
+void SendDressedState(int kind, void* panel, const std::string& dressedObj, bool force = false);
+void ResetDressedSentState(int kind);
 void MaybeSendGlows(int kind);
 void MaybeRefreshPreview();
 DWORD WINAPI HookPanorama(LPVOID);

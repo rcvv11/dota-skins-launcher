@@ -36,7 +36,6 @@ static SRWLOCK g_itemViewsLock = SRWLOCK_INIT;
 static std::unordered_map<const void*, uint8_t> g_itemViewStyles;
 void InvalidateEquippedSetCache() { g_equippedSetGen.fetch_add(1, std::memory_order_acq_rel); }
 static uint8_t* g_inventoryManager = nullptr;
-static const int kInventoryOffset = 0x120;
 struct PersonaSlot {
     int slot;
     void* view;
@@ -100,7 +99,7 @@ static bool ResolveLoadoutOverride(int hero, int slot, int wornDef, bool haveWor
 }
 
 static void* HookedGetItemInLoadout(void* inventory, int hero, int slot, bool ignorePreview) {
-    if (inventory == g_inventoryManager + kInventoryOffset) {
+    if (inventory == g_inventoryManager + off::inventory::kLocalInvOffset) {
         void* view = nullptr;
         int def = 0, style = 0;
         bool needsWorn = false;
@@ -341,6 +340,7 @@ static void* GlobalItemView(int def) {
 }
 
 static LONG g_quickSent[2] = {-1, -1};
+static std::string g_quickHeroesSent[2];
 void MaybeSendQuick(int kind, bool refresh) {
     void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
     if ((!refresh && g_quickSent[kind] == g_quickVersion) || !panel || !g_uiEngine || !g_OrigRunScript) return;
@@ -358,16 +358,18 @@ void MaybeSendQuick(int kind, bool refresh) {
         }
     }
     heroes += "}";
-    std::string script = "if (typeof DSLSetQuickHeroes === 'function') DSLSetQuickHeroes(" + heroes + ");";
-    if (refresh)
-        script += std::string("$.Schedule(0, function () { if (typeof DSLClearGlows === 'function') DSLClearGlows(); if (typeof DSLRefresh === 'function') DSLRefresh(") +
-                  (rebuild ? "false" : "true") + "); });";
-    static int runs = 0;
-    std::string name = "dota_skins_quick_" + std::to_string(++runs) + ".js";
     g_quickSent[kind] = g_quickVersion;
-    {
+    if (g_quickHeroesSent[kind] != heroes) {
+        g_quickHeroesSent[kind] = heroes;
+        RunDynamicScript(panel, "quick", "if (typeof DSLSetQuickHeroes === 'function') DSLSetQuickHeroes(" + heroes + ");");
+    }
+    if (refresh) {
+        const char* refreshScript = rebuild
+            ? "$.Schedule(0, function () { if (typeof DSLClearGlows === 'function') DSLClearGlows(); if (typeof DSLRefresh === 'function') DSLRefresh(false); });"
+            : "$.Schedule(0, function () { if (typeof DSLClearGlows === 'function') DSLClearGlows(); if (typeof DSLRefresh === 'function') DSLRefresh(true); });";
+        const char* refreshName = rebuild ? "dota_skins_quick_refresh_hard.js" : "dota_skins_quick_refresh_soft.js";
         ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+        g_OrigRunScript(g_uiEngine, panel, refreshScript, refreshName, 0);
     }
 }
 
@@ -487,7 +489,7 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
     }
     if (alreadyApplied) return false;
     if (!previousDef && g_viewDefOffset >= 0) {
-        auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, item.hero, slot, true);
+        auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + off::inventory::kLocalInvOffset, item.hero, slot, true);
         if (PlausiblePtr(account)) previousDef = *(const uint16_t*)(account + g_viewDefOffset);
     }
     if (item.restoreAccount) {
@@ -504,7 +506,7 @@ bool QuickEquipped(const char* payload, ULONGLONG pickedAt, int* resolvedDef, bo
             pending = g_quickPicks.count({item.hero, slot}) > 0;
         }
         if (!selected && !pending) return false;
-        auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, item.hero, slot, true);
+        auto* account = (uint8_t*)g_OrigGetItemInLoadout(g_inventoryManager + off::inventory::kLocalInvOffset, item.hero, slot, true);
         if (PlausiblePtr(account) && g_viewDefOffset >= 0) {
             int accountDef = *(const uint16_t*)(account + g_viewDefOffset);
             displayDef = accountDef;
@@ -577,50 +579,24 @@ void PersonaTick(int kind) {
     if (!g_uiEngine || !panel || !g_OrigRunScript) return;
     built = v;
     if (!g_inMenu) PreloadPersonaModels();
-    std::vector<PersonaDef> wanted, classic;
-    std::string keys;  // for the script: {HERO: 1}
-    std::vector<WearItem> wear, loadout;
-    std::map<std::string, int> globalItems;
-    ULONGLONG appliedAt;
-    std::vector<BodySlot> bodySlots;
-    {
-        SharedLock lock(g_personaLock);
-        for (auto& d : g_personaDefs) {
-            auto p = g_personaPicked.find(d.second.hero);
-            bool on = p != g_personaPicked.end() ? p->second.on : g_personaOn.count(d.second.hero) > 0;
-            if (!on) {
-                if (d.second.classic > 0) classic.push_back(d.second);
-                continue;
-            }
-            wanted.push_back(d.second);
-            keys += (keys.empty() ? "" : ",") + JsString(d.first) + ":1";
-        }
-        wear = g_wearItems;
-        loadout = g_loadoutItems;
-        globalItems = g_globalItems;
-        appliedAt = g_loadoutAppliedAt;
-        bodySlots = g_bodySlots;
-    }
+    const PersonaPresetSnapshot snap = SnapshotPersonaPreset();
     auto table = std::make_shared<PersonaTable>();
-    std::set<int> personaHeroes;
     const int personaType = SlotTypeOf("persona_selector");
-    for (auto& d : wanted) {
+    for (const auto& d : snap.activePersonas) {
         int slot = SlotIndexOf(d.hero, personaType);
         void* view = slot >= 0 ? ItemView(d.def) : nullptr;
         if (view) table->heroes[d.hero].push_back({slot, view, true, {}, false, d.def, 0});
-        personaHeroes.insert(d.hero);
         Log("[%c] Persona: hero %d wears persona item %d (type %d, slot %d, item %p)", view ? '+' : '-', d.hero, d.def, personaType, slot, view);
     }
-    if (wanted.empty()) Log("[*] Persona: none worn");
-    for (auto& d : classic) {
+    if (snap.activePersonas.empty()) Log("[*] Persona: none worn");
+    for (const auto& d : snap.classicPersonas) {
         int slot = SlotIndexOf(d.hero, personaType);
         void* view = slot >= 0 ? ItemView(d.classic) : nullptr;
         // (the menu's only: a match's hero is the server's)
         if (view) table->heroes[d.hero].push_back({slot, view, false, {}, false, d.classic, 0});
     }
-    for (auto& w : loadout) {
-        bool isPersonaSlot = w.slot.size() > 10 && w.slot.compare(w.slot.size() - 10, 10, "_persona_1") == 0;
-        if (isPersonaSlot ? !personaHeroes.count(w.hero) : personaHeroes.count(w.hero)) continue;
+    for (const auto& w : snap.activeLoadout) {
+        const bool isPersonaSlot = IsPersonaSlotName(w.slot);
         int slot = SlotIndexOf(w.hero, SlotTypeOf(w.slot));
         void* view = slot >= 0 ? ItemView(w.def, w.style) : nullptr;
         if (view) table->heroes[w.hero].push_back({slot, view, isPersonaSlot, {}, true, w.def, w.style});
@@ -628,10 +604,9 @@ void PersonaTick(int kind) {
     // the dressed heroes' items (not over a persona shown: those are its classic look's)
     std::string dressed;
     std::set<std::string> dressedNpcs, ownGlows;
-    for (auto& w : wear)
+    for (const auto& w : snap.allWear)
         if (w.ownGlows) ownGlows.insert(w.npc);
-    for (auto& w : wear) {
-        if (personaHeroes.count(w.hero)) continue;
+    for (const auto& w : snap.activeWear) {
         int type = SlotTypeOf(w.slot);
         int slot = SlotIndexOf(w.hero, type);
         void* view = slot >= 0 ? ItemView(w.def, w.style) : nullptr;
@@ -640,9 +615,9 @@ void PersonaTick(int kind) {
         if (view) dressedNpcs.insert(w.npc);
     }
     std::set<int> wearHeroes;
-    for (auto& w : wear) wearHeroes.insert(w.hero);
-    for (auto& b : bodySlots) {
-        if (g_viewDefOffset < 0 || personaHeroes.count(b.hero) || wearHeroes.count(b.hero)) continue;
+    for (const auto& w : snap.allWear) wearHeroes.insert(w.hero);
+    for (const auto& b : snap.bodySlots) {
+        if (g_viewDefOffset < 0 || snap.personaHeroes.count(b.hero) || wearHeroes.count(b.hero)) continue;
         int slot = SlotIndexOf(b.hero, SlotTypeOf(b.slot));
         if (slot < 0) continue;
         void* view = ItemView(b.classic);
@@ -650,7 +625,7 @@ void PersonaTick(int kind) {
         Log("[%c] Body items: hero %d %s uses default item %d over %zu body definitions (slot %d)", view ? '+' : '-',
             b.hero, b.slot.c_str(), b.classic, b.bodies.size(), slot);
     }
-    for (auto& g : globalItems) {
+    for (const auto& g : snap.globalItems) {
         int type = SlotTypeOf(g.first);
         int slot = SlotIndexOf(1000, type);
         void* view = slot >= 0 ? GlobalItemView(g.second) : nullptr;
@@ -658,8 +633,7 @@ void PersonaTick(int kind) {
         Log("[%c] Global: %s item %d (type %d, slot %d)", view ? '+' : '-', g.first.c_str(), g.second, type, slot);
     }
     if (!g_inMenu && g_localHeroId) {
-        bool on = false;
-        for (auto& d : wanted) on |= d.hero == g_localHeroId;
+        const bool on = snap.personaHeroes.count(g_localHeroId) > 0;
         static int sent = -1;
         static LONG sentFor = -1;
         if (sentFor != g_localHeroId || sent != (int)on) {
@@ -677,35 +651,45 @@ void PersonaTick(int kind) {
     oldTable.reset();
     InvalidateEquippedSetCache();
     bool acknowledged = false;
-    ReconcileQuick(loadout, table.get(), appliedAt, &acknowledged);
+    ReconcileQuick(snap.allLoadout, table.get(), snap.appliedAt, &acknowledged);
     bool quickPending = false;
     {
         SharedLock lock(g_quickLock);
         quickPending = !g_quickPicks.empty();
     }
     MaybeSendQuick(kind);
-    static int runs = 0;
-    std::string name = "dota_skins_persona_" + std::to_string(++runs) + ".js";
     for (auto& n : ownGlows) dressedNpcs.erase(n);
     for (const auto& n : dressedNpcs) dressed += (dressed.empty() ? "" : ",") + JsString(n) + ":1";
-    bool lookChanged = false;
+    std::string dressedObj = "{" + dressed + "}";
+    static std::set<int> lastPersonaHeroes;
+    bool lookChanged = (snap.personaHeroes != lastPersonaHeroes);
+    lastPersonaHeroes = snap.personaHeroes;
     {
         UniqueLock lock(g_personaLock);
-        lookChanged = g_personaKeysJs != "{" + keys + "}" || g_dressedJs != "{" + dressed + "}";
-        g_personaKeysJs = "{" + keys + "}";
-        g_dressedJs = "{" + dressed + "}";
+        lookChanged = lookChanged || (g_dressedJs != dressedObj);
+        g_dressedJs = dressedObj;
     }
     static std::map<std::string, int> lastGlobalItems;
-    bool globalChanged = globalItems != lastGlobalItems;
-    lastGlobalItems = globalItems;
-    std::string script = "DSLDressed = {" + dressed + "};";
-    if (lookChanged || !acknowledged)
-        script += "if (typeof DSLClearGlows === 'function') DSLClearGlows();";
-    if (lookChanged || globalChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame)))
-        script += "$.DispatchEvent('DOTALoadoutChanged');";
-    {
+    bool globalChanged = snap.globalItems != lastGlobalItems;
+    lastGlobalItems = snap.globalItems;
+    SendDressedState(kind, panel, dressedObj);
+    const bool wantClear = lookChanged || !acknowledged;
+    const bool wantLoadout = lookChanged || globalChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame));
+    if (wantClear || wantLoadout) {
+        const char* actionScript = nullptr;
+        const char* actionName = nullptr;
+        if (wantClear && wantLoadout) {
+            actionScript = "if (typeof DSLClearGlows === 'function') DSLClearGlows();$.DispatchEvent('DOTALoadoutChanged');";
+            actionName = "dota_skins_persona_clear_loadout.js";
+        } else if (wantClear) {
+            actionScript = "if (typeof DSLClearGlows === 'function') DSLClearGlows();";
+            actionName = "dota_skins_persona_clear.js";
+        } else {
+            actionScript = "$.DispatchEvent('DOTALoadoutChanged');";
+            actionName = "dota_skins_persona_loadout.js";
+        }
         ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+        g_OrigRunScript(g_uiEngine, panel, actionScript, actionName, 0);
     }
 }
 
@@ -1217,7 +1201,10 @@ bool ReconcileQuickNow() {
 }
 
 void ResetQuickLoopState(int kind) {
-    if (kind >= 0 && kind < 2) g_quickSent[kind] = -1;
+    if (kind >= 0 && kind < 2) {
+        g_quickSent[kind] = -1;
+        g_quickHeroesSent[kind].clear();
+    }
 }
 
 bool GetEquippedItemInfo(int hero, int slot, int& outDef, uint64_t& outItemId) {
@@ -1225,7 +1212,7 @@ bool GetEquippedItemInfo(int hero, int slot, int& outDef, uint64_t& outItemId) {
     outItemId = 0;
     if (!hero || slot < 0 || !g_OrigGetItemInLoadout || !g_inventoryManager || g_viewDefOffset < 0) return false;
     const auto* worn = reinterpret_cast<const uint8_t*>(
-        g_OrigGetItemInLoadout(g_inventoryManager + kInventoryOffset, hero, slot, true));
+        g_OrigGetItemInLoadout(g_inventoryManager + off::inventory::kLocalInvOffset, hero, slot, true));
     if (!PlausiblePtr(worn)) return false;
     outDef = ReadAt<uint16_t>(worn, static_cast<size_t>(g_viewDefOffset));
     const auto* vt = ReadAt<const void* const*>(worn, 0);

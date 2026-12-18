@@ -3,8 +3,12 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <list>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dsl {
@@ -17,11 +21,91 @@ extern HMODULE g_module;
 extern std::string g_appDir;
 extern HANDLE g_shutdownEvent;
 
-// --- Buffered logging (flushes on errors, periodic interval, or shutdown) ---
+// --- Immediately-flushed line logging ---
 void LogInit(const std::string& appDir);
 void LogShutdown();
 void LogFlush();
 void Log(const char* fmt, ...);
+
+// Bounded FIFO dedup set for one-shot diagnostic logs so long sessions never grow unboundedly.
+class BoundedStringSet {
+public:
+    explicit BoundedStringSet(size_t maxEntries = 512) : maxEntries_(maxEntries) {}
+    bool Insert(std::string key) {
+        if (!set_.insert(key).second) return false;
+        order_.push_back(std::move(key));
+        while (order_.size() > maxEntries_) {
+            set_.erase(order_.front());
+            order_.pop_front();
+        }
+        return true;
+    }
+    size_t Size() const { return set_.size(); }
+private:
+    size_t maxEntries_;
+    std::unordered_set<std::string> set_;
+    std::deque<std::string> order_;
+};
+
+// Per-tag LRU cache mapping dynamic Panorama scripts to stable V8 filenames
+// while keeping only a single copy of each script string in memory.
+class DynamicScriptCache {
+public:
+    explicit DynamicScriptCache(size_t defaultMax = 64, size_t tableMax = 8)
+        : defaultMax_(defaultMax ? defaultMax : 1),
+          tableMax_(tableMax ? tableMax : 1) {}
+
+    DynamicScriptCache(const DynamicScriptCache&) = delete;
+    DynamicScriptCache& operator=(const DynamicScriptCache&) = delete;
+
+    std::string Resolve(const char* tag, const std::string& script) {
+        const std::string tagStr = (tag && *tag) ? tag : "dyn";
+        const size_t cap = (tagStr == "table") ? tableMax_ : defaultMax_;
+        auto& bucket = buckets_.try_emplace(tagStr, cap).first->second;
+        auto it = bucket.byScript.find(std::string_view(script));
+        if (it != bucket.byScript.end()) {
+            if (it->second != bucket.lru.begin()) {
+                bucket.lru.splice(bucket.lru.begin(), bucket.lru, it->second);
+            }
+            return it->second->name;
+        }
+        while (bucket.lru.size() >= bucket.maxEntries && !bucket.lru.empty()) {
+            bucket.byScript.erase(std::string_view(bucket.lru.back().script));
+            bucket.lru.pop_back();
+        }
+        std::string name = "dota_skins_" + tagStr + "_" + std::to_string(++nextId_) + ".js";
+        bucket.lru.emplace_front();
+        bucket.lru.front().script = script;
+        bucket.lru.front().name = name;
+        bucket.byScript.emplace(std::string_view(bucket.lru.front().script), bucket.lru.begin());
+        return name;
+    }
+
+    size_t TagSize(const char* tag) const {
+        auto it = buckets_.find((tag && *tag) ? tag : "dyn");
+        return it == buckets_.end() ? 0 : it->second.lru.size();
+    }
+
+private:
+    struct Entry {
+        std::string script;
+        std::string name;
+    };
+    struct TagBucket {
+        explicit TagBucket(size_t cap) : maxEntries(cap) {}
+        TagBucket(const TagBucket&) = delete;
+        TagBucket& operator=(const TagBucket&) = delete;
+        size_t maxEntries;
+        // Declared before byScript so byScript (holding string_views into lru) is destroyed first.
+        std::list<Entry> lru;
+        std::unordered_map<std::string_view, std::list<Entry>::iterator> byScript;
+    };
+
+    size_t defaultMax_;
+    size_t tableMax_;
+    uint64_t nextId_ = 0;
+    std::unordered_map<std::string, TagBucket> buckets_;
+};
 
 // --- RAII SRWLOCK guards ---
 class SharedLock {

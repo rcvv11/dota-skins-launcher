@@ -79,7 +79,6 @@ std::atomic<LONG> g_personaVersion{0};
 std::map<std::string, PersonaDef> g_personaDefs;
 std::set<int> g_personaOn;
 std::map<int, PersonaPick> g_personaPicked;
-std::string g_personaKeysJs = "{}";
 std::vector<WearItem> g_wearItems;
 std::vector<WearItem> g_loadoutItems;
 std::map<std::string, int> g_globalItems;
@@ -1116,6 +1115,41 @@ void CommitParsedConfig(ParsedConfig& c, const std::string& path) {
 }
 
 }  // namespace
+
+PersonaPresetSnapshot SnapshotPersonaPreset() {
+    PersonaPresetSnapshot snap;
+    {
+        SharedLock lock(g_personaLock);
+        for (const auto& kv : g_personaDefs) {
+            auto p = g_personaPicked.find(kv.second.hero);
+            const bool on = (p != g_personaPicked.end()) ? p->second.on : (g_personaOn.count(kv.second.hero) > 0);
+            if (on) {
+                snap.activePersonas.push_back(kv.second);
+                snap.personaHeroes.insert(kv.second.hero);
+            } else if (kv.second.classic > 0) {
+                snap.classicPersonas.push_back(kv.second);
+            }
+        }
+        snap.allWear = g_wearItems;
+        snap.allLoadout = g_loadoutItems;
+        snap.globalItems = g_globalItems;
+        snap.bodySlots = g_bodySlots;
+        snap.itemStyles = g_itemStyles;
+        snap.appliedAt = g_loadoutAppliedAt;
+    }
+    snap.activeLoadout.reserve(snap.allLoadout.size());
+    for (const auto& w : snap.allLoadout) {
+        const bool isPersonaSlot = IsPersonaSlotName(w.slot);
+        if (isPersonaSlot ? !snap.personaHeroes.count(w.hero) : snap.personaHeroes.count(w.hero)) continue;
+        snap.activeLoadout.push_back(w);
+    }
+    snap.activeWear.reserve(snap.allWear.size());
+    for (const auto& w : snap.allWear) {
+        if (snap.personaHeroes.count(w.hero)) continue;
+        snap.activeWear.push_back(w);
+    }
+    return snap;
+}
 
 bool LoadConfig(const std::string& path) {
     std::string content;

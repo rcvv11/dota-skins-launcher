@@ -23,6 +23,8 @@ SRWLOCK g_lastInjectLock = SRWLOCK_INIT;
 std::unordered_map<void*, ULONGLONG> g_lastInject;
 ULONGLONG g_lastTickMs[2] = {0, 0};
 std::string g_injectedLang[2];
+SRWLOCK g_dressedSentLock = SRWLOCK_INIT;
+std::string g_dressedSent[2];
 
 constexpr uint8_t kRunScriptProlog[] = {
     0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18,
@@ -30,29 +32,17 @@ constexpr uint8_t kRunScriptProlog[] = {
 };
 
 uint8_t* FindRunScript(HMODULE mod) {
-    static constexpr char kName[] = "CUIEngine::RunScript (compile+run)";
     Section rdata{}, text{};
     if (!ModuleSection(mod, ".rdata", rdata) || !ModuleSection(mod, ".text", text)) return nullptr;
-    uint8_t* str = nullptr;
-    for (size_t i = 0; i + sizeof(kName) <= rdata.size; i++) {
-        if (memcmp(rdata.start + i, kName, sizeof(kName)) == 0) {
-            str = rdata.start + i;
-            break;
+    const uint8_t* str = FindString(rdata, "CUIEngine::RunScript (compile+run)");
+    uint8_t* p = FindRipRef(text, str);
+    if (!p) return nullptr;
+    for (size_t back = 0; back < 0x200 && p - back >= text.start; back++) {
+        uint8_t* f = p - back;
+        if (f + sizeof(kRunScriptProlog) <= text.start + text.size &&
+            memcmp(f, kRunScriptProlog, sizeof(kRunScriptProlog)) == 0) {
+            return f;
         }
-    }
-    if (!str) return nullptr;
-    for (size_t i = 0; i + 7 <= text.size; i++) {
-        uint8_t* p = text.start + i;
-        if (p[0] != 0x48 || p[1] != 0x8D || p[2] != 0x0D) continue;
-        if (p + 7 + ReadAt<int32_t>(p, 3) != str) continue;
-        for (size_t back = 0; back < 0x200 && p - back >= text.start; back++) {
-            uint8_t* f = p - back;
-            if (f + sizeof(kRunScriptProlog) <= text.start + text.size &&
-                memcmp(f, kRunScriptProlog, sizeof(kRunScriptProlog)) == 0) {
-                return f;
-            }
-        }
-        return nullptr;
     }
     return nullptr;
 }
@@ -166,6 +156,7 @@ bool HandleDslCommand(std::string_view sv) {
         if (g_injectPanel) {
             g_loopPanels[kind].store(g_injectPanel, std::memory_order_release);
             g_glowsSent[kind] = -1;
+            ResetDressedSentState(kind);
             ResetQuickLoopState(kind);
             ResetParticlesLoopState(kind);
         }
@@ -238,6 +229,35 @@ bool DslTryInterceptDirect(const char* msg) {
 }
 }  // extern "C"
 
+void RunDynamicScript(void* panel, const char* tag, const std::string& script) {
+    if (!g_uiEngine || !panel || !g_OrigRunScript || script.empty()) return;
+    static SRWLOCK cacheLock = SRWLOCK_INIT;
+    static DynamicScriptCache cache(64, 8);
+    std::string name;
+    {
+        UniqueLock lock(cacheLock);
+        name = cache.Resolve(tag, script);
+    }
+    ScopedBoolGuard scriptGuard(t_inOurScript);
+    g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+}
+
+void SendDressedState(int kind, void* panel, const std::string& dressedObj, bool force) {
+    if (kind < 0 || kind >= 2 || !panel || !g_uiEngine || !g_OrigRunScript) return;
+    {
+        UniqueLock lock(g_dressedSentLock);
+        if (!force && g_dressedSent[kind] == dressedObj) return;
+        g_dressedSent[kind] = dressedObj;
+    }
+    RunDynamicScript(panel, "dressed", "DSLDressed = " + dressedObj + ";");
+}
+
+void ResetDressedSentState(int kind) {
+    if (kind < 0 || kind >= 2) return;
+    UniqueLock lock(g_dressedSentLock);
+    g_dressedSent[kind].clear();
+}
+
 void MaybeSendGlows(int kind) {
     if (kind != kDash) return;
     const LONG v = g_glowsVersion;
@@ -245,25 +265,23 @@ void MaybeSendGlows(int kind) {
     if (v == g_glowsSent[kind] || !g_uiEngine || !panel || !g_OrigRunScript) return;
     g_glowsSent[kind] = v;
 
-    std::string script;
+    std::string tableScript;
     {
         SharedLock lock(g_glowsLock);
-        script = "if (typeof DSLSetGlows === 'function') DSLSetGlows(" + g_glowsJs + ");"
-                 "if (typeof DSLSetGems === 'function') DSLSetGems(" + g_gemColorsJs + "," + g_gemPicksJs + "," + g_gemItemsJs + ");"
-                 "if (typeof DSLSetEthereals === 'function') DSLSetEthereals(" + g_ethGemsJs + "," + g_ethPicksJs + ");"
-                 "if (typeof DSLSetKinetics === 'function') DSLSetKinetics(" + g_kinGemsJs + "," + g_kinPicksJs + ");";
+        tableScript = "if (typeof DSLSetGlows === 'function') DSLSetGlows(" + g_glowsJs + ");"
+                      "if (typeof DSLSetGems === 'function') DSLSetGems(" + g_gemColorsJs + "," + g_gemPicksJs + "," + g_gemItemsJs + ");"
+                      "if (typeof DSLSetEthereals === 'function') DSLSetEthereals(" + g_ethGemsJs + "," + g_ethPicksJs + ");"
+                      "if (typeof DSLSetKinetics === 'function') DSLSetKinetics(" + g_kinGemsJs + "," + g_kinPicksJs + ");";
     }
+    std::string dressedObj;
     {
         SharedLock lock(g_personaLock);
-        script += "DSLDressed = " + g_dressedJs + ";";
+        dressedObj = g_dressedJs;
     }
 
     Log("[*] Sending item glows to the game UI (%s)", kLoopNames[kind]);
-    {
-        ScopedBoolGuard scriptGuard(t_inOurScript);
-        const std::string name = std::string("dota_skins_table_") + kLoopNames[kind] + "_" + std::to_string(v) + ".js";
-        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
-    }
+    RunDynamicScript(panel, "table", tableScript);
+    SendDressedState(kind, panel, dressedObj, true);
 }
 
 void MaybeRefreshPreview() {

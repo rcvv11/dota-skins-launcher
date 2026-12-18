@@ -176,6 +176,7 @@ void RefreshItemHosts(bool force) {
 }
 static std::unordered_map<std::string, void*> g_cpuMeshBindings;
 static std::unordered_map<std::string, ULONGLONG> g_cpuMeshRetry;
+static constexpr size_t kBindingRefs = 0x20;
 static void SafeDecrementRefCount(volatile LONG* refs);
 
 static void ReleaseCpuMeshBindings() {
@@ -189,13 +190,12 @@ static void ReleaseCpuMeshBindings() {
 
 static void* CpuMeshBinding(const std::string& model) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return nullptr;
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
     std::string own = std::string(kOwnPrefix) + model;
     ResourceName name;
     if (!g_SetResourceName(&name, own.c_str())) return nullptr;
     auto it = g_cpuMeshBindings.find(model);
     if (it != g_cpuMeshBindings.end() && it->second &&
-        status(g_ResourceSystem, &name) == kResourceResident && ModelHasCpuMesh(it->second)) {
+        ResourceStatus(g_ResourceSystem, &name) == kResourceResident && ModelHasCpuMesh(it->second)) {
         return it->second;
     }
     ULONGLONG now = GetTickCount64();
@@ -206,7 +206,7 @@ static void* CpuMeshBinding(const std::string& model) {
         ScopedBoolGuard jitGuard(t_inJitLoad);
         binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     }
-    if (!binding || status(g_ResourceSystem, &name) != kResourceResident || !ModelHasCpuMesh(binding)) {
+    if (!binding || ResourceStatus(g_ResourceSystem, &name) != kResourceResident || !ModelHasCpuMesh(binding)) {
         g_cpuMeshRetry[model] = now;
         return nullptr;
     }
@@ -293,21 +293,13 @@ void MaybeSendItemHosts(int kind) {
     bool sendHosts = js != g_itemHostsSent[kind];
     bool sendGems = gemsJs != g_entityGemsSent[kind];
     if (!sendHosts && !sendGems) return;
-    std::string script;
     if (sendHosts) {
         g_itemHostsSent[kind] = js;
-        script += "if (typeof DSLSetItemHosts === 'function') DSLSetItemHosts(" + js + ");";
+        RunDynamicScript(panel, "hosts", "if (typeof DSLSetItemHosts === 'function') DSLSetItemHosts(" + js + ");");
     }
     if (sendGems) {
         g_entityGemsSent[kind] = gemsJs;
-        script += "if (typeof DSLSetEntityGems === 'function') DSLSetEntityGems(" + gemsJs + ");";
-    }
-    // a new name every time and per loop (Panorama keeps a compiled script by its name)
-    static LONG version = 0;
-    std::string name = std::string("dota_skins_hosts_") + kLoopNames[kind] + "_" + std::to_string(++version) + ".js";
-    {
-        ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, script.c_str(), name.c_str(), 0);
+        RunDynamicScript(panel, "entity_gems", "if (typeof DSLSetEntityGems === 'function') DSLSetEntityGems(" + gemsJs + ");");
     }
 }
 
@@ -384,10 +376,15 @@ static CreateParticleByBindingFn g_OrigCreateParticleByBinding = nullptr;
 static bool g_particleBindingHooked = false;
 
 static void HookedCreateParticleByBinding(void* mgr, int32_t idx, void* binding, ParticleDesc* desc) {
+    void* heldRepl = nullptr;
     if (binding && !g_inMenu && !t_inOurParticle) {
-        if (void* repl = MatchParticleBindingSwap(binding, desc ? desc->entity : nullptr)) binding = repl;
+        heldRepl = MatchParticleBindingSwap(binding, desc ? desc->entity : nullptr);
+        if (heldRepl) binding = heldRepl;
     }
     g_OrigCreateParticleByBinding(mgr, idx, binding, desc);
+    if (heldRepl) {
+        SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(heldRepl) + kBindingRefs));
+    }
 }
 
 static uint8_t* ResolveParticleBindingTarget(const uint8_t* base, const Section& text,
@@ -454,13 +451,20 @@ static bool g_trackingHooked = false;
 using AddLinearProjectileFn = void (*)(void* manager, uint8_t* info);
 static AddLinearProjectileFn g_OrigAddLinearProjectile = nullptr;
 static bool g_linearHooked = false;
-static std::atomic<void*> g_attackBinding{nullptr};  // refcounted attack effect resource
+static SRWLOCK g_attackBindingLock = SRWLOCK_INIT;
+static void* g_attackBinding = nullptr;  // refcounted attack effect resource (guarded by g_attackBindingLock)
 static std::string g_attackBound;                    // which effect it is (main thread)
 static ULONGLONG g_attackChecked = 0;                // when it was last seen loaded (main thread)
 static std::atomic<LONG> g_attacksMarked{0};
 
-// Hold a refcount on cached resource bindings so engine hooks never see a freed handle.
-static const size_t kBindingRefs = 0x20;
+// Atomically increments a resource refcount only when > 0, preventing resurrection of a 0-ref binding.
+static bool TryAddRefCount(volatile LONG* refs) {
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(refs, 0, 0);
+        if (cur <= 0) return false;
+        if (InterlockedCompareExchange(refs, cur + 1, cur) == cur) return true;
+    }
+}
 
 // Atomically decrements a resource refcount only when > 1, avoiding TOCTOU races.
 static void SafeDecrementRefCount(volatile LONG* refs) {
@@ -471,54 +475,92 @@ static void SafeDecrementRefCount(volatile LONG* refs) {
     }
 }
 
+struct ScopedBindingRef {
+    void* ptr = nullptr;
+    explicit ScopedBindingRef(void* p = nullptr) : ptr(p) {}
+    ~ScopedBindingRef() {
+        if (ptr) {
+            SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(ptr) + kBindingRefs));
+        }
+    }
+    ScopedBindingRef(const ScopedBindingRef&) = delete;
+    ScopedBindingRef& operator=(const ScopedBindingRef&) = delete;
+};
+
 static void SetAttackBinding(void* next) {
     if (next && PlausiblePtr(next) && IsReadableMem(static_cast<uint8_t*>(next) + kBindingRefs, sizeof(LONG))) {
-        InterlockedIncrement(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(next) + kBindingRefs));
+        if (!TryAddRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(next) + kBindingRefs))) {
+            next = nullptr;
+        }
     } else {
         next = nullptr;
     }
-    void* prev = g_attackBinding.exchange(next, std::memory_order_acq_rel);
+    void* prev = nullptr;
+    {
+        UniqueLock lock(g_attackBindingLock);
+        prev = g_attackBinding;
+        g_attackBinding = next;
+    }
     if (prev && PlausiblePtr(prev) && IsReadableMem(static_cast<uint8_t*>(prev) + kBindingRefs, sizeof(LONG))) {
         SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(prev) + kBindingRefs));
     }
 }
 
+static void* AcquireAttackBinding() {
+    SharedLock lock(g_attackBindingLock);
+    void* fx = g_attackBinding;
+    if (!fx || !PlausiblePtr(fx) || ReadAt<void*>(fx, 0) == nullptr) return nullptr;
+    if (!TryAddRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(fx) + kBindingRefs))) return nullptr;
+    return fx;
+}
+
 static int32_t HookedCreateTracking(void* manager, uint8_t* info) {
     void* origFx = nullptr;
     bool swappedFx = false;
+    ScopedBindingRef heldRepl;
     if (info && !g_inMenu) {
-        origFx = *(void**)(info + 0x08);
-        if (void* repl = MatchParticleBindingSwap(origFx, nullptr)) {
-            *(void**)(info + 0x08) = repl;
+        origFx = ReadAt<void*>(info, 0x08);
+        heldRepl.ptr = MatchParticleBindingSwap(origFx, nullptr);
+        if (heldRepl.ptr) {
+            WriteAt<void*>(info, 0x08, heldRepl.ptr);
             swappedFx = true;
         }
     }
-    void* fx = g_attackBinding.load(std::memory_order_acquire);
-    if (fx && PlausiblePtr(fx) && ReadAt<void*>(fx, 0) != nullptr &&
-        ReadAt<LONG>(fx, kBindingRefs) > 0 && info && info[0x35] && g_heroIndex > 0) {
+    void* origAttackFx = nullptr;
+    bool swappedAttackFx = false;
+    ScopedBindingRef heldAttack;
+    if (info && info[0x35] && g_heroIndex > 0) {
         uint32_t source = ReadAt<uint32_t>(info, 0x20);
         if (source != 0xFFFFFFFF && (int)(source & 0x7FFF) == g_heroIndex) {
-            WriteAt<void*>(info, 0x10, fx);
-            if (g_attacksMarked.fetch_add(1, std::memory_order_acq_rel) == 0) Log("[*] Emblem: its attack effect is on your attacks");
+            heldAttack.ptr = AcquireAttackBinding();
+            if (heldAttack.ptr) {
+                origAttackFx = ReadAt<void*>(info, 0x10);
+                WriteAt<void*>(info, 0x10, heldAttack.ptr);
+                swappedAttackFx = true;
+                if (g_attacksMarked.fetch_add(1, std::memory_order_acq_rel) == 0) Log("[*] Emblem: its attack effect is on your attacks");
+            }
         }
     }
     int32_t r = g_OrigCreateTracking(manager, info);
-    if (swappedFx) *(void**)(info + 0x08) = origFx;
+    if (swappedAttackFx) WriteAt<void*>(info, 0x10, origAttackFx);
+    if (swappedFx) WriteAt<void*>(info, 0x08, origFx);
     return r;
 }
 
 static void HookedAddLinearProjectile(void* manager, uint8_t* info) {
     void* origFx = nullptr;
     bool swappedFx = false;
+    ScopedBindingRef heldRepl;
     if (info && !g_inMenu) {
-        origFx = *(void**)(info + 0x08);
-        if (void* repl = MatchParticleBindingSwap(origFx, nullptr)) {
-            *(void**)(info + 0x08) = repl;
+        origFx = ReadAt<void*>(info, 0x08);
+        heldRepl.ptr = MatchParticleBindingSwap(origFx, nullptr);
+        if (heldRepl.ptr) {
+            WriteAt<void*>(info, 0x08, heldRepl.ptr);
             swappedFx = true;
         }
     }
     g_OrigAddLinearProjectile(manager, info);
-    if (swappedFx) *(void**)(info + 0x08) = origFx;
+    if (swappedFx) WriteAt<void*>(info, 0x08, origFx);
 }
 
 
@@ -587,11 +629,14 @@ void AttackFxTick() {
         SetAttackBinding(nullptr);
         return;
     }
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
-    void* cur = g_attackBinding.load(std::memory_order_acquire);
-    if (!fresh && cur && status(g_ResourceSystem, &name) == kResourceResident) return;
+    void* cur = nullptr;
+    {
+        SharedLock lock(g_attackBindingLock);
+        cur = g_attackBinding;
+    }
+    if (!fresh && cur && ResourceStatus(g_ResourceSystem, &name) == kResourceResident) return;
     void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
-    if (status(g_ResourceSystem, &name) != kResourceResident) binding = nullptr;
+    if (ResourceStatus(g_ResourceSystem, &name) != kResourceResident) binding = nullptr;
     if (fresh || binding != cur)
         Log("[%c] Emblem attack effect %s: %s", binding ? '+' : '-', fx.c_str(), binding ? "ready" : "not loaded");
     if (binding != cur) SetAttackBinding(binding);
@@ -605,8 +650,7 @@ static bool LoadNow(const std::string& res) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return false;
     ResourceName name;
     if (!g_SetResourceName(&name, res.c_str())) return false;
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
-    if (status(g_ResourceSystem, &name) == kResourceResident && g_worldResources.count(res)) {
+    if (ResourceStatus(g_ResourceSystem, &name) == kResourceResident && g_worldResources.count(res)) {
         g_resourceRetry.erase(res);
         return true;
     }
@@ -614,7 +658,7 @@ static bool LoadNow(const std::string& res) {
     auto retry = g_resourceRetry.find(res);
     if (retry != g_resourceRetry.end() && now < retry->second) return false;
     g_BlockingLoad(g_ResourceSystem, &name, 0);
-    bool ok = status(g_ResourceSystem, &name) == kResourceResident;
+    bool ok = ResourceStatus(g_ResourceSystem, &name) == kResourceResident;
     if (ok) {
         g_resourceRetry.erase(res);
         g_worldResources.insert(res);
@@ -735,11 +779,11 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                     return;
                 }
                 static SRWLOCK toldLock = SRWLOCK_INIT;
-                static std::set<std::string> told;
+                static BoundedStringSet told(512);
                 bool inserted = false;
                 {
                     UniqueLock lock(toldLock);
-                    inserted = told.insert(name).second;
+                    inserted = told.Insert(name);
                 }
                 if (inserted) Log("[*] The game's own %s on your hero: made empty (%s)",
                     name.c_str(), empty ? "removed by the preset" : "ours shows");
@@ -749,11 +793,11 @@ static void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 return;
             } else if (mine) {
                 static SRWLOCK toldMenuLock = SRWLOCK_INIT;
-                static std::set<std::string> told;
+                static BoundedStringSet told(512);
                 bool inserted = false;
                 {
                     UniqueLock lock(toldMenuLock);
-                    inserted = told.insert(name).second;
+                    inserted = told.Insert(name);
                 }
                 if (inserted) Log("[*] The game's own %s on your hero: not made (ours, in the preset's style)", name.c_str());
                 if (out) *out = -1;
@@ -970,6 +1014,11 @@ void MatchGlowTick() {
         }
     }
     if (!fresh && g_preGame) {
+        std::string local;
+        {
+            SharedLock lock(g_rulesLock);
+            local = g_localNpc;
+        }
         for (auto& h : hosts) {
             int holder = h.parent >= 0 ? h.parent : (h.owner >= 0 ? h.owner : h.index);
             if (holder < 0x4000) continue;
@@ -981,11 +1030,6 @@ void MatchGlowTick() {
                 if (d.item.empty() || d.item != h.key) continue;
                 if (d.place == 2) continue;  // the item spawns it in the game only
                 // an ally's model on the pick screen wears its own items
-                std::string local;
-                {
-                    SharedLock lock(g_rulesLock);
-                    local = g_localNpc;
-                }
                 if (d.npc != local && d.npc != heroUnit) continue;
                 const std::string& fx = d.fx;
                 std::string key = "h" + std::to_string(h.handle) + "|" + fx;
@@ -1071,29 +1115,37 @@ static bool IsLocalHeroOrWearableForParticle(const void* entity) {
     return g_inMenu || index >= 0x4000 || IsLocalHeroNpc(holder, index);
 }
 
+// Returns a retained CResourceBinding* (caller releases via SafeDecrementRefCount) or nullptr.
 static void* MatchParticleBindingSwap(void* binding, void* entity) {
     if (!binding || g_inMenu || t_inOurParticle) return nullptr;
     MatchBindingSwap swap{};
+    void* retained = nullptr;
     {
         SharedLock lock(g_matchBindingsLock);
         auto it = g_matchBindingSwaps.find(binding);
-        if (it != g_matchBindingSwaps.end()) swap = it->second;
+        if (it != g_matchBindingSwaps.end()) {
+            swap = it->second;
+            if (swap.target && ReadAt<void*>(swap.target, 0) != nullptr &&
+                TryAddRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(swap.target) + kBindingRefs))) {
+                retained = swap.target;
+            }
+        }
     }
-    if (!swap.target) return nullptr;
-    if (swap.onlyMine && (!entity || !IsLocalHeroOrWearableForParticle(entity))) return nullptr;
-    if (!*(void* const*)swap.target || *(const volatile LONG*)((const uint8_t*)swap.target + kBindingRefs) <= 0)
+    if (!retained) return nullptr;
+    if (swap.onlyMine && (!entity || !IsLocalHeroOrWearableForParticle(entity))) {
+        SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(retained) + kBindingRefs));
         return nullptr;
-    return swap.target;
+    }
+    return retained;
 }
 
 static void* MatchParticleBinding(const std::string& path, bool& loadedNew, bool& deferred) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return nullptr;
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
     ResourceName name;
     if (!g_SetResourceName(&name, path.c_str())) return nullptr;
     auto it = g_matchParticleBindings.find(path);
     if (it != g_matchParticleBindings.end() && it->second) {
-        if (status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second &&
+        if (ResourceStatus(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second &&
             *(const volatile LONG*)((const uint8_t*)it->second + kBindingRefs) > 0)
             return it->second;
         SafeDecrementRefCount(reinterpret_cast<volatile LONG*>(static_cast<uint8_t*>(it->second) + kBindingRefs));
@@ -1110,7 +1162,7 @@ static void* MatchParticleBinding(const std::string& path, bool& loadedNew, bool
         ScopedBoolGuard jitGuard(t_inJitLoad);
         binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     }
-    bool resident = binding && status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
+    bool resident = binding && ResourceStatus(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
     if (!resident) {
         g_matchParticleRetry[path] = GetTickCount64() + 2000;
         deferred = true;
@@ -1130,7 +1182,12 @@ static bool EndsWithVpcf(const std::string& s) {
 
 void MatchParticlePreloadTick() {
     if (g_inMenu) {
-        if (!g_matchParticleBindings.empty() || !g_matchBindingSwaps.empty()) ReleaseMatchParticleBindings();
+        bool hasSwaps = false;
+        {
+            SharedLock lock(g_matchBindingsLock);
+            hasSwaps = !g_matchBindingSwaps.empty();
+        }
+        if (!g_matchParticleBindings.empty() || hasSwaps) ReleaseMatchParticleBindings();
         return;
     }
     if (CurrentUiState() == kUiLoading) return;
@@ -1176,14 +1233,13 @@ void MatchParticlePreloadTick() {
             if (EndsWithVpcf(kv.first)) loadedAs.emplace(kv.first, kv.second);
     }
 
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
     std::unordered_map<void*, MatchBindingSwap> swaps;
     size_t loadedCount = 0;
     bool deferred = false;
     auto residentBindingOf = [&](const std::string& res) -> void* {
         ResourceName name;
         if (!g_SetResourceName(&name, res.c_str())) return nullptr;
-        if (status(g_ResourceSystem, &name) != kResourceResident) return nullptr;
+        if (ResourceStatus(g_ResourceSystem, &name) != kResourceResident) return nullptr;
         return g_OrigFindOrRegister(g_ResourceSystem, &name, 0);
     };
 
@@ -1241,14 +1297,13 @@ void MatchParticlePreloadTick() {
 
 
 static void* LiveBinding(const std::string& model) {
-    auto status = (GetStatusFn)(*(void***)g_ResourceSystem)[kGetStatusSlot];
     ResourceName name;
     if (!g_SetResourceName(&name, model.c_str())) return nullptr;
     auto it = g_liveBindings.find(model);
     if (it != g_liveBindings.end()) {
         if (!it->second) return nullptr;
         // still loaded (else loaded again below)
-        if (status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second) return it->second;
+        if (ResourceStatus(g_ResourceSystem, &name) == kResourceResident && *(void* const*)it->second) return it->second;
         Log("[*] Live model: %s was let go, loaded again", model.c_str());
         void* stale = it->second;
         g_liveBindings.erase(it);
@@ -1257,7 +1312,7 @@ static void* LiveBinding(const std::string& model) {
         }
     }
     void* binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
-    bool resident = binding && status(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
+    bool resident = binding && ResourceStatus(g_ResourceSystem, &name) == kResourceResident && *(void* const*)binding;
     Log("[%c] Live model: %s loaded %s", resident ? '+' : '-', model.c_str(), resident ? "" : "(not resident)");
     if (!resident) binding = nullptr;
     if (binding) InterlockedIncrement((volatile LONG*)((uint8_t*)binding + kBindingRefs));
@@ -1398,6 +1453,7 @@ void LiveModelTick() {
         SharedLock lock(g_personaLock);
         baseNoMerge = g_noMerge;
     }
+    std::string heroModelLog;
     {
         SharedLock rulesLock(g_rulesLock);
     // Bodies may already have been handed out under the replacement's name.
@@ -1486,14 +1542,15 @@ void LiveModelTick() {
                 unhide.push_back({(void*)ent, handle});
         }
         if (g_heroIndex > 0 && index == g_heroIndex) {
-            // what your hero has, when it changes (a persona's body put on or not)
+            // Defer logging until after `g_rulesLock` is released so disk I/O never runs under the lock.
             static std::string lastNote;
             std::string note = model + "|" + (to ? *to : std::string("-")) + (persona ? "|p" : "") +
                                (parentNode ? "|parented" : "");
             if (note != lastNote) {
                 lastNote = note;
-                Log("[*] Your hero's model: %s (swap %s%s%s)", model.c_str(), to ? to->c_str() : "none",
-                    persona ? ", the persona's" : "", parentNode ? ", parented" : "");
+                heroModelLog = std::string("[*] Your hero's model: ") + model + " (swap " +
+                               (to ? *to : std::string("none")) + (persona ? ", the persona's" : "") +
+                               (parentNode ? ", parented" : "") + ")";
             }
         }
         if (npc && (body || (restore && g_bodyLive.count(handle)))) {
@@ -1521,6 +1578,7 @@ void LiveModelTick() {
         todo.push_back({node, ent, index, handle, model, base, desired, parentNode != nullptr, 0});
     });
     }
+    if (!heroModelLog.empty()) Log("%s", heroModelLog.c_str());
     for (auto it = g_liveOrig.begin(); it != g_liveOrig.end();) it = seen.count(it->first) ? std::next(it) : g_liveOrig.erase(it);
     for (auto it = g_bodyLive.begin(); it != g_bodyLive.end();) it = seen.count(*it) ? std::next(it) : g_bodyLive.erase(it);
     for (auto& w : unhide) if (EntityRefCurrent(w)) UnhideWearable(w.ent);
@@ -1567,9 +1625,9 @@ void LiveModelTick() {
         g_SkeletonSetModel((void*)s.node, binding);
         if (g_tickScan) g_tickScan->modelsValid = false;
         g_modelVersion.fetch_add(1, std::memory_order_acq_rel);
-        static std::set<std::string> logged;
+        static BoundedStringSet logged(512);
         std::string key = s.model + ">" + s.desired + (s.wearable ? "#" + std::to_string(s.index) : std::string());
-        if (logged.insert(key).second)
+        if (logged.Insert(std::move(key)))
             Log("[*] Live model: entity %d %s (read as %s) -> %s", s.index, s.model.c_str(), held.c_str(), s.desired.c_str());
     }
 }

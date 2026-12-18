@@ -157,14 +157,13 @@ void LoadStandInNow(void* rs, ResourceName* name) {
     if (MenuShown() || t_inJitLoad || !g_BlockingLoad || GetCurrentThreadId() != g_mainThread) return;
     const char* cur = BufStr_Get(name);
     if (_strnicmp(cur, "models/items/dota_skins_slots/", 30) != 0) return;
-    auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(rs))[kGetStatusSlot]);
-    if (status(rs, name) == kResourceResident) return;
+    if (ResourceStatus(rs, name) == kResourceResident) return;
     {
         ScopedBoolGuard jitGuard(t_inJitLoad);
         g_BlockingLoad(rs, name, 0);
     }
     Log("[%c] Stand-in %s loaded for the match",
-        status(rs, name) == kResourceResident ? '+' : '-', cur);
+        ResourceStatus(rs, name) == kResourceResident ? '+' : '-', cur);
 }
 
 void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
@@ -195,8 +194,7 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
                     ScopedBoolGuard jitGuard(t_inJitLoad);
                     binding = g_BlockingLoad(rs, &other, 0);
                 }
-                auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(rs))[kGetStatusSlot]);
-                if (binding && status(rs, &other) == kResourceResident) {
+                if (binding && ResourceStatus(rs, &other) == kResourceResident) {
                     UniqueLock lock(g_preloadLock);
                     g_resident.insert(std::move(own));
                     return binding;
@@ -285,8 +283,7 @@ bool ResourceResidentNow(const std::string& resource) {
     if (!g_SetResourceName || !g_ResourceSystem) return false;
     ResourceName name;
     if (!g_SetResourceName(&name, resource.c_str())) return false;
-    auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(g_ResourceSystem))[kGetStatusSlot]);
-    return status(g_ResourceSystem, &name) == kResourceResident;
+    return ResourceStatus(g_ResourceSystem, &name) == kResourceResident;
 }
 
 bool IsSwappableResource(const char* name) {
@@ -372,10 +369,9 @@ void RunPreloads(ULONGLONG budget) {
 
         ResourceName name;
         if (!g_SetResourceName(&name, model.c_str())) continue;
-        auto status = reinterpret_cast<GetStatusFn>((*reinterpret_cast<void***>(g_ResourceSystem))[kGetStatusSlot]);
-        const bool loaded = (status(g_ResourceSystem, &name) == kResourceResident);
+        const bool loaded = (ResourceStatus(g_ResourceSystem, &name) == kResourceResident);
         if (!loaded) g_BlockingLoad(g_ResourceSystem, &name, 0);
-        const bool ok = loaded || status(g_ResourceSystem, &name) == kResourceResident;
+        const bool ok = loaded || ResourceStatus(g_ResourceSystem, &name) == kResourceResident;
         if (!loaded) Log("[%c] Preload %s", ok ? '+' : '-', model.c_str());
 
         UniqueLock lock(g_preloadLock);

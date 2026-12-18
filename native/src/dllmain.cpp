@@ -36,14 +36,18 @@ DWORD WINAPI MainThread(LPVOID) {
         return 1;
     }
 
+    // Pre-initialize the IPC token on MainThread before installing logging hooks so
+    // `LoadLibraryExA("bcrypt.dll")` never runs lazily from inside a `tier0!Msg` hook.
+    (void)SessionIpcPrefix();
+
     const std::string cfg = g_appDir + "model_swap.cfg";
     LoadQuickCatalog(g_appDir + "equip_catalog.cfg");
     if (!LoadConfig(cfg)) {
         Log("[*] No config at %s yet, waiting for the launcher", cfg.c_str());
     }
-    SpawnDetachedThread(WatchConfig);
 
     if (!SetupResourceHooks(rs)) return 1;
+    SpawnDetachedThread(WatchConfig);
     if (HMODULE ms = GetModuleHandleA("meshsystem.dll")) {
         SetupMeshHooks(ms);
     } else {

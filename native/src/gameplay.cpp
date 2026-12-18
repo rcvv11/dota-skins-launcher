@@ -58,32 +58,6 @@ void ResolveMatGroups(const Section& text, const Section& rdata) {
 }
 
 
-static bool QuickGroupFor(const std::string& model, std::string& outGroup) {
-    if (!g_inMenu && !g_preGame) return false;
-    std::string clean = model.compare(0, 8, "dsl_own/") == 0 ? model.substr(8) : model;
-    int matchedHero = -1, matchedStyle = -1;
-    {
-        SharedLock lock(g_quickLock);
-        for (const auto& kv : g_quickPicks) {
-            const QuickPick& p = kv.second;
-            if (!p.item.assets.count(clean)) continue;
-            matchedHero = p.item.hero;
-            int s = p.item.restoreAccount ? p.displayStyle : p.style;
-            if (s > matchedStyle) matchedStyle = s;
-        }
-        if (matchedHero >= 0 && matchedStyle == 0) {
-            for (const auto& kv : g_quickPicks) {
-                const QuickPick& p = kv.second;
-                if (p.item.hero == matchedHero && p.item.body && !p.item.restoreAccount && p.style > matchedStyle)
-                    matchedStyle = p.style;
-            }
-        }
-    }
-    if (matchedHero < 0) return false;
-    outGroup = matchedStyle > 0 ? std::to_string(matchedStyle) : std::string();
-    return true;
-}
-
 // Main thread, every glow tick (a few times a second at most)
 void MatGroupTick(bool force) {
     if ((!g_GroupChanged && !g_MaskChanged) || !g_itemHostsReady || !g_entityList) return;
@@ -96,6 +70,41 @@ void MatGroupTick(bool force) {
     ULONGLONG now = GetTickCount64();
     if (!force && now - last < (hasQuickPicks ? 30 : 200)) return;
     last = now;
+    std::unordered_map<std::string, std::string> quickGroups;
+    if (g_inMenu || g_preGame) {
+        SharedLock lock(g_quickLock);
+        hasQuickPicks = !g_quickPicks.empty();
+        if (hasQuickPicks) {
+            std::unordered_map<int, int> bodyStyle;
+            for (const auto& kv : g_quickPicks) {
+                const QuickPick& p = kv.second;
+                if (p.item.body && !p.item.restoreAccount && p.style > bodyStyle[p.item.hero])
+                    bodyStyle[p.item.hero] = p.style;
+            }
+            std::unordered_map<std::string, std::pair<int, int>> assetMatch;
+            for (const auto& kv : g_quickPicks) {
+                const QuickPick& p = kv.second;
+                int s = p.item.restoreAccount ? p.displayStyle : p.style;
+                for (const auto& asset : p.item.assets) {
+                    auto it = assetMatch.find(asset);
+                    if (it == assetMatch.end()) {
+                        assetMatch.emplace(asset, std::make_pair(p.item.hero, s));
+                    } else {
+                        it->second.first = p.item.hero;
+                        if (s > it->second.second) it->second.second = s;
+                    }
+                }
+            }
+            for (const auto& am : assetMatch) {
+                int s = am.second.second;
+                if (s == 0) {
+                    auto bs = bodyStyle.find(am.second.first);
+                    if (bs != bodyStyle.end() && bs->second > s) s = bs->second;
+                }
+                quickGroups.emplace(am.first, s > 0 ? std::to_string(s) : std::string());
+            }
+        }
+    }
     std::unordered_map<std::string, std::string> groups;
     std::unordered_map<std::string, MeshMask> masks;
     {
@@ -105,8 +114,9 @@ void MatGroupTick(bool force) {
     }
     // models given a mask: choice 0 again when they leave
     static std::map<std::string, MeshMask> appliedMasks;
-    static std::set<std::string> logged;
-    static std::set<std::string> loggedGroup;
+    static BoundedStringSet logged(512);
+    static BoundedStringSet loggedGroup(512);
+    static BoundedStringSet told(512);
     // Source 2 ignores token 0 on active scene objects; restore saved token or "default" (0x75de364e).
     struct GroupedModel {
         std::string model;
@@ -124,108 +134,136 @@ void MatGroupTick(bool force) {
         }
         return tk->second;
     };
-    std::set<uint32_t> seen;
-    ForEachWorldModel([&](int index, uint32_t handle, const uint8_t* ent, const uint8_t* node, const std::string& model) {
-        seen.insert(handle);
-        std::string quickGroup;
-        bool quickOwned = QuickGroupFor(model, quickGroup);
-        // the model the file holds: the swap table's replacement of it
-        std::string key = model;
-        if (!quickOwned) {
-            SharedLock lock(g_rulesLock);
-            if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
-        }
+
+    struct MatWork {
+        int index;
+        uint32_t handle;
+        const uint8_t* ent;
+        const uint8_t* node;
+        std::string key;
         std::string wantGroup;
-        if (quickOwned) {
-            wantGroup = quickGroup;
-        } else {
-            auto g = groups.find(key);
-            if (g == groups.end()) {
-                std::string uncombined = UncombinedName(key);
-                if (uncombined != key) {
-                    auto ug = groups.find(uncombined);
-                    if (ug != groups.end()) { key = uncombined; g = ug; }
+        bool quickOwned;
+        bool mine;
+    };
+    std::set<uint32_t> seen;
+    std::vector<MatWork> pending;
+    {
+        // Acquire `g_rulesLock` once outside the entity loop; apply changes and log only after release.
+        SharedLock lock(g_rulesLock);
+        ForEachWorldModel([&](int index, uint32_t handle, const uint8_t* ent, const uint8_t* node, const std::string& model) {
+            seen.insert(handle);
+            std::string quickGroup;
+            bool quickOwned = false;
+            if (hasQuickPicks) {
+                std::string clean = model.compare(0, 8, "dsl_own/") == 0 ? model.substr(8) : model;
+                auto qi = quickGroups.find(clean);
+                if (qi != quickGroups.end()) {
+                    quickOwned = true;
+                    quickGroup = qi->second;
                 }
             }
-            if (g != groups.end()) wantGroup = g->second;
-        }
-        auto gr = grouped.find(handle);
-        if (gr != grouped.end() && gr->second.model != key) {
-            if (wantGroup.empty() && g_GroupChanged) {
+            // the model the file holds: the swap table's replacement of it
+            std::string key = model;
+            if (!quickOwned) {
+                if (const std::string* to = RuleFor(*g_rules, model)) key = *to;
+            }
+            std::string wantGroup;
+            if (quickOwned) {
+                wantGroup = quickGroup;
+            } else {
+                auto g = groups.find(key);
+                if (g == groups.end()) {
+                    std::string uncombined = UncombinedName(key);
+                    if (uncombined != key) {
+                        auto ug = groups.find(uncombined);
+                        if (ug != groups.end()) { key = uncombined; g = ug; }
+                    }
+                }
+                if (g != groups.end()) wantGroup = g->second;
+            }
+            auto gr = grouped.find(handle);
+            bool modelChanged = gr != grouped.end() && gr->second.model != key;
+            bool matWork = !wantGroup.empty() || gr != grouped.end();
+            bool maskWork = !quickOwned && (masks.count(key) || appliedMasks.count(key));
+            if (!modelChanged && !matWork && !maskWork) return;
+            bool mine = true;
+            if (!g_inMenu && index < 0x4000) {
+                const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
+                const uint8_t* holderEnt = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : ent;
+                int holder = parentNode ? EntityIndexOf(holderEnt) : index;
+                mine = holderEnt && IsLocalHeroNpc(holderEnt, holder);
+            }
+            pending.push_back({index, handle, ent, node, std::move(key), std::move(wantGroup), quickOwned, mine});
+        });
+    }
+
+    for (const auto& item : pending) {
+        if (!EntityRefCurrent({(void*)item.ent, item.handle})) continue;
+        auto gr = grouped.find(item.handle);
+        if (gr != grouped.end() && gr->second.model != item.key) {
+            if (item.wantGroup.empty() && g_GroupChanged) {
                 uint32_t resetTok = gr->second.orig ? gr->second.orig : tokenFor("default");
-                uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
+                uint32_t cur = *(const uint32_t*)(item.node + g_groupOffset);
                 if (cur != resetTok) {
-                    g_GroupChanged((void*)node, nullptr, &resetTok);
-                    Log("[*] Style: entity %d now %s (was %s): group %08x -> %08x (default)", index, key.c_str(),
+                    g_GroupChanged((void*)item.node, nullptr, &resetTok);
+                    Log("[*] Style: entity %d now %s (was %s): group %08x -> %08x (default)", item.index, item.key.c_str(),
                         gr->second.model.c_str(), cur, resetTok);
                 }
             }
             grouped.erase(gr);
             gr = grouped.end();
         }
-        auto mk = masks.find(key);
-        auto am = appliedMasks.find(key);
-        bool matWork = !wantGroup.empty() || gr != grouped.end();
-        bool maskWork = !quickOwned && (mk != masks.end() || am != appliedMasks.end());
-        if (!matWork && !maskWork) return;
-        if (!g_inMenu && index < 0x4000) {
-            // a match: your hero, its illusions, and what they wear
-            const uint8_t* parentNode = *(const uint8_t* const*)(node + g_ih.parent);
-            const uint8_t* holderEnt = parentNode ? *(const uint8_t* const*)(parentNode + g_ih.owner) : ent;
-            int holder = parentNode ? EntityIndexOf(holderEnt) : index;
-            bool mine = false;
-            {
-                SharedLock lock(g_rulesLock);
-                mine = holderEnt && IsLocalHeroNpc(holderEnt, holder);
-            }
-            if (!mine) return;
-        }
+        auto mk = masks.find(item.key);
+        auto am = appliedMasks.find(item.key);
+        bool matWork = !item.wantGroup.empty() || gr != grouped.end();
+        bool maskWork = !item.quickOwned && (mk != masks.end() || am != appliedMasks.end());
+        if (!matWork && !maskWork) continue;
+        if (!item.mine) continue;
         if (maskWork) {
-            uint8_t* state = (uint8_t*)node + g_ih.modelState;
+            uint8_t* state = (uint8_t*)item.node + g_ih.modelState;
             uint64_t cur = *(const uint64_t*)(state + g_maskOffset);
             uint64_t want = mk != masks.end() ? (cur & ~mk->second.clear) | mk->second.set
                                               : (cur & ~am->second.clear) | am->second.reset;
             if (cur != want) {
-                g_MaskChanged(state, (void*)ent, &want);
+                g_MaskChanged(state, (void*)item.ent, &want);
                 uint64_t after = *(const uint64_t*)(state + g_maskOffset);
                 char tag[32];
                 snprintf(tag, sizeof tag, "|%llx", (unsigned long long)want);
-                if (logged.insert(key + tag).second)
-                    Log("[*] Style: %s mesh mask %llx -> %llx (now %llx)", key.c_str(), (unsigned long long)cur,
+                if (logged.Insert(item.key + tag))
+                    Log("[*] Style: %s mesh mask %llx -> %llx (now %llx)", item.key.c_str(), (unsigned long long)cur,
                         (unsigned long long)want, (unsigned long long)after);
             }
-            if (mk != masks.end()) appliedMasks[key] = mk->second;
-            else appliedMasks.erase(key);
+            if (mk != masks.end()) appliedMasks[item.key] = mk->second;
+            else appliedMasks.erase(item.key);
         }
-        if (!matWork || !g_GroupChanged) return;
-        uint32_t want = !wantGroup.empty()
-            ? tokenFor(wantGroup)
+        if (!matWork || !g_GroupChanged) continue;
+        uint32_t want = !item.wantGroup.empty()
+            ? tokenFor(item.wantGroup)
             : ((gr != grouped.end() && gr->second.orig) ? gr->second.orig : tokenFor("default"));
-        uint32_t cur = *(const uint32_t*)(node + g_groupOffset);
-        if (!wantGroup.empty()) {
+        uint32_t cur = *(const uint32_t*)(item.node + g_groupOffset);
+        if (!item.wantGroup.empty()) {
             if (gr == grouped.end()) {
                 uint32_t orig = (cur != 0 && cur != want) ? cur : tokenFor("default");
-                grouped[handle] = {key, orig};
+                grouped[item.handle] = {item.key, orig};
             } else {
-                gr->second.model = key;
+                gr->second.model = item.key;
             }
         } else if (gr != grouped.end()) {
             grouped.erase(gr);
         }
-        if (cur == want) return;
-        g_GroupChanged((void*)node, nullptr, &want);
+        if (cur == want) continue;
+        g_GroupChanged((void*)item.node, nullptr, &want);
         {
-            static std::set<std::string> told;
-            uint32_t after = *(const uint32_t*)(node + g_groupOffset);
+            uint32_t after = *(const uint32_t*)(item.node + g_groupOffset);
             char tag[64];
             snprintf(tag, sizeof tag, "|%08x|%08x", cur, want);
-            if (told.insert(key + tag).second)
-                Log("[*] Style: %s group %08x -> %08x (%s), now %08x", key.c_str(), cur, want,
-                    !wantGroup.empty() ? wantGroup.c_str() : "default", after);
+            if (told.Insert(item.key + tag))
+                Log("[*] Style: %s group %08x -> %08x (%s), now %08x", item.key.c_str(), cur, want,
+                    !item.wantGroup.empty() ? item.wantGroup.c_str() : "default", after);
         }
-        if (!wantGroup.empty() && loggedGroup.insert(key).second)
-            Log("[*] Style: %s gets material group %s", key.c_str(), wantGroup.c_str());
-    });
+        if (!item.wantGroup.empty() && loggedGroup.Insert(item.key))
+            Log("[*] Style: %s gets material group %s", item.key.c_str(), item.wantGroup.c_str());
+    }
     for (auto it = grouped.begin(); it != grouped.end();) it = seen.count(it->first) ? std::next(it) : grouped.erase(it);
 }
 
@@ -367,7 +405,7 @@ void GemTick() {
     struct Given { uint32_t color; uint8_t has; uint32_t shown; };
     static std::unordered_map<const void*, Given> given;
     static std::unordered_map<const void*, bool> npcs;
-    static std::set<std::string> logged;
+    static BoundedStringSet logged(512);
     if (gems.empty() && given.empty()) return;
     std::unordered_map<const void*, uint32_t> want;
     std::vector<std::pair<EntityRef, uint32_t>> recolor;  // hero, the colour for its effects
@@ -396,7 +434,7 @@ void GemTick() {
                 recolor.push_back({{(void*)npc, handle}, g->second});
                 char tag[96];
                 snprintf(tag, sizeof tag, "|%08x", g->second);
-                if (logged.insert(g->first + tag).second)
+                if (logged.Insert(g->first + tag))
                     Log("[*] Gem: %s gets colour %02X%02X%02X", g->first.c_str(), g->second & 0xFF,
                         (g->second >> 8) & 0xFF, (g->second >> 16) & 0xFF);
             }
