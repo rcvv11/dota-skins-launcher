@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # MinGW: linker for Rust (GNU), g++ for changer.dll, windres for the icon
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+          path-type: inherit
+
+      - name: MinGW в PATH
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+
+      - name: Rust (GNU)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Версия из тега
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$v`"" | Set-Content Cargo.toml
+          $lockPath = (Resolve-Path Cargo.lock).ProviderPath
+          $lock = [System.IO.File]::ReadAllText($lockPath)
+          $lock = [regex]::Replace($lock, '(?m)(name = "dota-skins-launcher"\r?\nversion = ")[^"]*(")', "`${1}$v`$2")
+          [System.IO.File]::WriteAllText($lockPath, $lock, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Тесты
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --check native/panorama_ui.js
+          node native/tests/panorama_ui_test.js
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          New-Item -ItemType Directory -Force target | Out-Null
+          g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -static -Inative/src native/tests/hook_decoder_test.cpp native/src/common.cpp native/src/hook.cpp native/src/log_thunks.cpp -o target/hook_decoder_test.exe -lpsapi
+          .\target\hook_decoder_test.exe
+          g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -static -Inative/src native/tests/native_unit_test.cpp native/src/common.cpp native/src/gc_proto.cpp native/src/pe_scan.cpp native/src/config.cpp native/src/config_state.cpp -o target/native_unit_test.exe -lpsapi
+          .\target\native_unit_test.exe
+
+      - name: Сборка
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests
+
+      - name: Архив
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "dota-skins-launcher-${{ github.ref_name }}" } else { "dota-skins-launcher-dev" }
+          New-Item -ItemType Directory -Force pack\$name | Out-Null
+          Copy-Item dist\dota-skins-launcher.exe, dist\changer.dll pack\$name\
+          Compress-Archive -Path pack\$name -DestinationPath "$name.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "$name.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).ProviderPath "$name.zip.sha256"), "$hash  $name.zip", [System.Text.Encoding]::ASCII)
+          Add-Content $env:GITHUB_ENV "ZIP=$name.zip"
+          Add-Content $env:GITHUB_ENV "SHA=$name.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dota-skins-launcher
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.SHA }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dota-skins-launcher
+          path: release-files
+
+      - name: Релиз
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/dota-skins-launcher-${{ github.ref_name }}.zip
+            release-files/dota-skins-launcher-${{ github.ref_name }}.zip.sha256
+          generate_release_notes: true
