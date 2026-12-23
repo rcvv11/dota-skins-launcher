@@ -180,7 +180,7 @@ fn rel_folder(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
 fn reserved_root(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "dota" | "core" | "bin" | "platform" | "dota_skins_schema"
+        "dota" | "core" | "bin" | "platform" | "dota_local_pack" | "dota_skins_schema"
     )
 }
 

@@ -25,7 +25,7 @@ pub struct Plan {
     pub restart: Restart,
     /// Apply runtime swaps in memory via `changer.dll` (`inject.rs`). Empty-slot
     /// stand-in models still mount a patched `items_game.txt` via `schema_mount.rs`
-    /// (`game/dota_skins_schema/pak01_dir.vpk`, `gameinfo_branchspecific.gi`, `dota.signatures`).
+    /// (`game/dota_local_pack/pak01_dir.vpk`, `gameinfo_branchspecific.gi`, `dota.signatures`).
     pub memory_swap: bool,
     /// The items the account wears (owned.rs): their files take the preset's too.
     pub owned: std::collections::HashSet<u32>,

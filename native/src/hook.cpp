@@ -21,6 +21,19 @@ void WriteAbsJmp(uint8_t* at, void* dest) {
     memcpy(at + 6, &dest, sizeof(dest));
 }
 
+// Encodes `jmp rel32` into `out` relative to the address where the instruction
+// will actually execute (`fromAddr`), not the stack buffer holding the bytes.
+bool TryEncodeRelJmp(uint8_t* out, const uint8_t* fromAddr, void* dest) {
+    const intptr_t next = reinterpret_cast<intptr_t>(fromAddr) + 5;
+    const intptr_t target = reinterpret_cast<intptr_t>(dest);
+    const intptr_t diff = target - next;
+    if (diff < INT32_MIN || diff > INT32_MAX) return false;
+    out[0] = 0xE9;
+    int32_t disp = static_cast<int32_t>(diff);
+    memcpy(out + 1, &disp, sizeof(disp));
+    return true;
+}
+
 // ModRM + optional SIB + displacement decoder.
 bool ParseModRM(const uint8_t* code, size_t& pos, size_t maxLen, X64Insn& out) {
     if (pos >= maxLen) return false;
@@ -59,6 +72,20 @@ bool ParseModRM(const uint8_t* code, size_t& pos, size_t maxLen, X64Insn& out) {
 constexpr size_t kPageSize = 4096;
 constexpr size_t kSlabReserve = 65536;
 constexpr size_t kMaxFreezeThreads = 1024;
+constexpr size_t kTrampSlot = 64;
+constexpr size_t kTrampPoolSize = 16 * kPageSize;
+
+}  // namespace
+
+// Trampolines normally live inside the manually mapped image (no extra private
+// executable allocations). .tramp is mapped RW by the mapper and each 4 KB
+// page is flipped to RX after its first trampoline is written.
+extern "C" {
+__attribute__((section(".tramp"), aligned(4096)))
+uint8_t g_hook_tramp_pool[kTrampPoolSize];
+}
+
+namespace {
 
 struct TrampSlab {
     uint8_t* base = nullptr;
@@ -68,6 +95,32 @@ struct TrampSlab {
 
 SRWLOCK g_hookLock = SRWLOCK_INIT;
 std::vector<TrampSlab> g_slabs;
+size_t g_trampPoolUsed = 0;
+uint32_t g_trampPoolRxMask = 0;
+
+bool IsPoolTramp(const uint8_t* p) {
+    const uintptr_t pool = reinterpret_cast<uintptr_t>(g_hook_tramp_pool);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    return addr >= pool && addr < pool + kTrampPoolSize;
+}
+
+uint8_t* AllocTrampolineFromPool(uint8_t* target, bool needNear) {
+    if (g_trampPoolUsed + kTrampSlot > kTrampPoolSize) return nullptr;
+    uint8_t* p = g_hook_tramp_pool + g_trampPoolUsed;
+    const uintptr_t paddr = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t taddr = reinterpret_cast<uintptr_t>(target);
+    const uintptr_t dist = paddr > taddr ? paddr - taddr : taddr - paddr;
+    if (needNear && dist >= 0x60000000ULL) return nullptr;
+    g_trampPoolUsed += kTrampSlot;
+    return p;
+}
+
+void RewindPoolTramp(uint8_t* tramp) {
+    const uintptr_t pool = reinterpret_cast<uintptr_t>(g_hook_tramp_pool);
+    if (!IsPoolTramp(tramp)) return;
+    const size_t offset = static_cast<size_t>(reinterpret_cast<uintptr_t>(tramp) - pool);
+    if (offset + kTrampSlot == g_trampPoolUsed) g_trampPoolUsed = offset;
+}
 
 // Allocates a fresh RW 4 KB page within +-1.8 GB of `target` (never permanently RWX).
 // Caller writes the trampoline and transitions the page to PAGE_EXECUTE_READ.
@@ -163,34 +216,59 @@ public:
     ThreadFreezeGuard(uint8_t* target, size_t stolen, uint8_t* tramp) {
         const DWORD pid = GetCurrentProcessId();
         const DWORD self = GetCurrentThreadId();
-        snap_ = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap_ == INVALID_HANDLE_VALUE) return;
+        bool complete = true;
+        // Repeat snapshot passes until a full scan finds zero newly spawned threads so
+        // PAGE_READWRITE patching cannot hit an unfrozen thread on the same 4 KB page.
+        for (int pass = 0; pass < 4; pass++) {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) {
+                complete = false;
+                if (pass == 0) return;
+                break;
+            }
+            ok_ = true;
 
-        THREADENTRY32 te{};
-        te.dwSize = sizeof(te);
-        if (Thread32First(snap_, &te)) {
-            do {
-                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
-                if (count_ >= kMaxFreezeThreads) break;
-                HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
-                if (!th) continue;
-                if (SuspendThread(th) != static_cast<DWORD>(-1)) {
-                    threads_[count_++] = th;
-                    CONTEXT ctx{};
-                    ctx.ContextFlags = CONTEXT_CONTROL;
-                    if (GetThreadContext(th, &ctx)) {
-                        const uintptr_t rip = ctx.Rip;
-                        const uintptr_t start = reinterpret_cast<uintptr_t>(target);
-                        if (rip >= start && rip < start + stolen) {
-                            ctx.Rip = reinterpret_cast<uintptr_t>(tramp) + (rip - start);
-                            SetThreadContext(th, &ctx);
-                        }
+            bool added = false;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+                    if (alreadyFrozen(te.th32ThreadID)) continue;
+                    if (count_ >= kMaxFreezeThreads) {
+                        complete = false;
+                        break;
                     }
-                } else {
-                    CloseHandle(th);
-                }
-            } while (Thread32Next(snap_, &te));
+                    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (!th) {
+                        if (GetLastError() != ERROR_INVALID_PARAMETER) complete = false;
+                        continue;
+                    }
+                    if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                        tids_[count_] = te.th32ThreadID;
+                        threads_[count_++] = th;
+                        added = true;
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL;
+                        if (GetThreadContext(th, &ctx)) {
+                            const uintptr_t rip = ctx.Rip;
+                            const uintptr_t start = reinterpret_cast<uintptr_t>(target);
+                            if (rip >= start && rip < start + stolen) {
+                                ctx.Rip = reinterpret_cast<uintptr_t>(tramp) + (rip - start);
+                                SetThreadContext(th, &ctx);
+                            }
+                        }
+                    } else {
+                        complete = false;
+                        CloseHandle(th);
+                    }
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+            if (!added) break;
+            if (pass == 3) complete = false;
         }
+        allFrozen_ = ok_ && complete;
     }
 
     ~ThreadFreezeGuard() {
@@ -198,21 +276,78 @@ public:
             ResumeThread(threads_[i]);
             CloseHandle(threads_[i]);
         }
-        if (snap_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(snap_);
-        }
     }
 
-    bool ok() const { return snap_ != INVALID_HANDLE_VALUE; }
+    bool ok() const { return ok_; }
+    bool allFrozen() const { return allFrozen_; }
 
     ThreadFreezeGuard(const ThreadFreezeGuard&) = delete;
     ThreadFreezeGuard& operator=(const ThreadFreezeGuard&) = delete;
 
 private:
-    HANDLE snap_ = INVALID_HANDLE_VALUE;
+    bool alreadyFrozen(DWORD tid) const {
+        for (size_t i = 0; i < count_; i++) {
+            if (tids_[i] == tid) return true;
+        }
+        return false;
+    }
+
+    bool ok_ = false;
+    bool allFrozen_ = false;
+    DWORD tids_[kMaxFreezeThreads]{};
     HANDLE threads_[kMaxFreezeThreads]{};
     size_t count_ = 0;
 };
+
+// Writes a fully relocated trampoline. Pool pages start RW and become RX on
+// first use; later writes on an already-RX page happen only while all other
+// threads are frozen (RW when fully frozen, temporary RWX as the fallback).
+bool WriteTrampoline(uint8_t* tramp, const uint8_t* bytes, size_t len, bool fromPool) {
+    if (fromPool) {
+        const uintptr_t pool = reinterpret_cast<uintptr_t>(g_hook_tramp_pool);
+        const size_t pageIdx = static_cast<size_t>(
+            (reinterpret_cast<uintptr_t>(tramp) - pool) / kPageSize);
+        uint8_t* page = reinterpret_cast<uint8_t*>(pool + pageIdx * kPageSize);
+        const uint32_t bit = 1u << pageIdx;
+        if ((g_trampPoolRxMask & bit) == 0) {
+            // First use of this page: nothing executes from it yet.
+            DWORD oldProt = 0;
+            if (!VirtualProtect(page, kPageSize, PAGE_READWRITE, &oldProt)) return false;
+            memcpy(tramp, bytes, len);
+            FlushInstructionCache(GetCurrentProcess(), tramp, len);
+            DWORD dummy = 0;
+            if (!VirtualProtect(page, kPageSize, PAGE_EXECUTE_READ, &dummy)) return false;
+            g_trampPoolRxMask |= bit;
+            return true;
+        }
+        ThreadFreezeGuard freeze(page, 0, nullptr);
+        if (!freeze.ok()) return false;
+        DWORD oldProt = 0;
+        const DWORD prot = freeze.allFrozen() ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+        if (!VirtualProtect(page, kPageSize, prot, &oldProt)) return false;
+        memcpy(tramp, bytes, len);
+        DWORD restoreOld = 0;
+        if (!VirtualProtect(page, kPageSize, PAGE_EXECUTE_READ, &restoreOld)) {
+            // Never leave existing trampolines non-executable on this page.
+            DWORD rwxOld = 0;
+            VirtualProtect(page, kPageSize, PAGE_EXECUTE_READWRITE, &rwxOld);
+            return false;
+        }
+        FlushInstructionCache(GetCurrentProcess(), tramp, len);
+        return true;
+    }
+    memcpy(tramp, bytes, len);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(tramp, kPageSize, PAGE_EXECUTE_READ, &oldProt)) return false;
+    FlushInstructionCache(GetCurrentProcess(), tramp, len);
+    return true;
+}
+
+void ReleaseTrampoline(uint8_t* tramp, bool fromPool) {
+    if (!tramp) return;
+    if (fromPool) RewindPoolTramp(tramp);
+    else FreeTrampolinePage(tramp);
+}
 
 }  // namespace
 
@@ -465,7 +600,14 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
     if (!target || !hook || !original) return false;
     UniqueLock lock(g_hookLock);
 
-    const size_t wanted = std::max(minStolen, kAbsJmpLen);
+    // Prefer a 5-byte rel32 jump when the callback is within +-2 GB of the
+    // target (the launcher maps the image next to the game modules). Only the
+    // prologue bytes actually needed are patched; the 14-byte indirect form is
+    // the fallback.
+    uint8_t relProbe[5] = {};
+    const bool useRel = TryEncodeRelJmp(relProbe, target, hook);
+    const size_t patchLen = useRel ? 5 : kAbsJmpLen;
+    const size_t wanted = std::max(minStolen, patchLen);
     std::vector<X64Insn> insns;
     size_t stolen = 0;
     bool needNear = false;
@@ -477,7 +619,7 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
                 target, stolen, target[stolen]);
             return false;
         }
-        if (target[stolen] == 0xCC || (insn.isTerminator && stolen + insn.len < wanted)) {
+        if (target[stolen] == 0xCC || insn.isTerminator) {
             Log("[-] InstallHook: hit function terminator/padding (0x%02X) at %p+%zu before %zu bytes",
                 target[stolen], target, stolen, wanted);
             return false;
@@ -519,10 +661,21 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
         }
     }
 
-    uint8_t* tramp = AllocTrampolinePage(target, needNear);
-    if (!tramp) return false;
+    bool trampFromPool = false;
+    uint8_t* tramp = AllocTrampolineFromPool(target, needNear);
+    if (tramp) {
+        trampFromPool = true;
+    } else {
+        tramp = AllocTrampolinePage(target, needNear);
+        if (!tramp) return false;
+    }
+    if (stolen + kAbsJmpLen > kTrampSlot) {
+        ReleaseTrampoline(tramp, trampFromPool);
+        return false;
+    }
 
-    memcpy(tramp, target, stolen);
+    uint8_t trampBytes[kTrampSlot] = {};
+    memcpy(trampBytes, target, stolen);
 
     // Relocate RIP-relative ModRM and rel32 branches inside the trampoline.
     size_t off = 0;
@@ -536,87 +689,66 @@ bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original)
             const intptr_t newDisp = absDest - trampNext;
             if (newDisp < INT32_MIN || newDisp > INT32_MAX) {
                 Log("[-] InstallHook: RIP relocation out of range at %p+%zu", target, off);
-                FreeTrampolinePage(tramp);
+                ReleaseTrampoline(tramp, trampFromPool);
                 return false;
             }
             int32_t disp32 = static_cast<int32_t>(newDisp);
-            memcpy(tramp + off + insn.dispOff, &disp32, sizeof(disp32));
+            memcpy(trampBytes + off + insn.dispOff, &disp32, sizeof(disp32));
         }
         off += insn.len;
     }
-    WriteAbsJmp(tramp + stolen, target + stolen);
-
-    // Lock the trampoline page as RX (never RWX) before activating the hook.
-    DWORD trampProt = 0;
-    if (!VirtualProtect(tramp, kPageSize, PAGE_EXECUTE_READ, &trampProt)) {
-        FreeTrampolinePage(tramp);
-        return false;
+    size_t backLen = kAbsJmpLen;
+    if (TryEncodeRelJmp(trampBytes + stolen, tramp + stolen, target + stolen)) {
+        backLen = 5;
+    } else {
+        WriteAbsJmp(trampBytes + stolen, target + stolen);
     }
-    FlushInstructionCache(GetCurrentProcess(), tramp, stolen + kAbsJmpLen);
-
-    DWORD oldProt = 0;
-    if (!VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        FreeTrampolinePage(tramp);
+    if (!WriteTrampoline(tramp, trampBytes, stolen + backLen, trampFromPool)) {
+        ReleaseTrampoline(tramp, trampFromPool);
         return false;
     }
 
     uint8_t patch[32];
     memset(patch, 0x90, sizeof(patch));
-    WriteAbsJmp(patch, hook);
+    if (useRel) {
+        if (!TryEncodeRelJmp(patch, target, hook)) {
+            ReleaseTrampoline(tramp, trampFromPool);
+            return false;
+        }
+    } else {
+        WriteAbsJmp(patch, hook);
+    }
 
     bool patched = false;
     {
+        // Freeze until stable; use RW (never RWX) when every other thread is
+        // confirmed suspended, and fall back to temporary RWX only if a thread
+        // could not be frozen so unrelated code on the 4 KB page cannot NX-fault.
         ThreadFreezeGuard freeze(target, stolen, tramp);
         if (freeze.ok()) {
-            *original = tramp;
-            memcpy(target, patch, stolen);
-            FlushInstructionCache(GetCurrentProcess(), target, stolen);
-            patched = true;
+            DWORD oldProt = 0;
+            const DWORD patchProt = freeze.allFrozen() ? PAGE_READWRITE : PAGE_EXECUTE_READWRITE;
+            if (VirtualProtect(target, stolen, patchProt, &oldProt)) {
+                *original = tramp;
+                memcpy(target, patch, stolen);
+                FlushInstructionCache(GetCurrentProcess(), target, stolen);
+                DWORD dummy = 0;
+                VirtualProtect(target, stolen, oldProt, &dummy);
+                patched = true;
+            }
         }
     }
 
-    VirtualProtect(target, stolen, oldProt, &oldProt);
     if (!patched) {
-        Log("[-] InstallHook: CreateToolhelp32Snapshot failed, aborting patch at %p", target);
-        FreeTrampolinePage(tramp);
+        Log("[-] InstallHook: thread freeze or page protection failed, aborting patch at %p", target);
+        ReleaseTrampoline(tramp, trampFromPool);
         return false;
     }
     return true;
 }
 
 bool InstallHook(uint8_t* target, void* hook, void** original) {
-    return InstallHook(target, kAbsJmpLen, hook, original);
-}
-
-bool PatchImport(HMODULE mod, const char* dll, const char* name, void* hook, void** orig) {
-    if (!mod || !dll || !name || !hook || !orig) return false;
-    UniqueLock lock(g_hookLock);
-    auto* base = reinterpret_cast<uint8_t*>(mod);
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return false;
-
-    for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; imp++) {
-        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0) continue;
-        if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
-        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
-        auto* funcs = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
-        for (; names->u1.AddressOfData; names++, funcs++) {
-            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
-            auto* ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
-            if (strcmp(reinterpret_cast<const char*>(ibn->Name), name) != 0) continue;
-            DWORD old = 0;
-            if (!VirtualProtect(&funcs->u1.Function, 8, PAGE_READWRITE, &old)) return false;
-            *orig = reinterpret_cast<void*>(funcs->u1.Function);
-            InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&funcs->u1.Function), hook);
-            VirtualProtect(&funcs->u1.Function, 8, old, &old);
-            return true;
-        }
-    }
-    return false;
+    return InstallHook(target, 0, hook, original);
 }
 
 }  // namespace dsl

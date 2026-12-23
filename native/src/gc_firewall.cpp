@@ -17,8 +17,6 @@ constexpr uint32_t kMsgAdjustItemEquippedState = 1059;
 constexpr uint32_t kMsgClientToGCEquipItems    = 2569;
 constexpr uint32_t kMsgClientToGCSetItemStyle  = 2577;
 
-thread_local bool* t_sendAndWaitHandled = nullptr;
-
 bool HasEquippedVirtualAt(uint32_t heroClass, uint32_t slot) {
     if (heroClass == 0 || slot >= off::loadout::kMaxSlots) return false;
     SharedLock lock(g_invLock);
@@ -184,9 +182,9 @@ void HandleVirtualSetStyle(uint64_t itemId, uint32_t styleIndex) {
 int32_t HookedSendAndWait(void* gcClient, void* msgOut, void* msgIn,
                           uint32_t replyMsgType, int32_t bDontDisconnect, int32_t timeoutSecs) {
     bool handled = false;
-    t_sendAndWaitHandled = &handled;
+    Tls().sendAndWaitHandled = &handled;
     int32_t ret = g_OrigSendAndWait(gcClient, msgOut, msgIn, replyMsgType, bDontDisconnect, timeoutSecs);
-    if (t_sendAndWaitHandled == &handled) t_sendAndWaitHandled = nullptr;
+    if (Tls().sendAndWaitHandled == &handled) Tls().sendAndWaitHandled = nullptr;
     return (ret == 1 && handled) ? 0 : ret;
 }
 
@@ -211,8 +209,8 @@ static void EmitPresetUnequips(const std::vector<PresetUnequip>& presetUnequips)
 
 bool HookedBSendMessage(void* gcClient, uint32_t unMsgType, const uint8_t* pubData, uint32_t cubData) {
     // Consume before any yield or re-entry so suspended jobs never collide on the same OS thread.
-    bool* const waitHandled = t_sendAndWaitHandled;
-    t_sendAndWaitHandled = nullptr;
+    bool* const waitHandled = Tls().sendAndWaitHandled;
+    Tls().sendAndWaitHandled = nullptr;
 
     const bool isProto = (unMsgType & 0x80000000u) != 0;
     const uint32_t msgId = unMsgType & 0x7FFFFFFFu;

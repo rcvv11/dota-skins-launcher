@@ -16,7 +16,6 @@ std::atomic<DWORD> g_mainThread{0};
 SetResourceNameFn g_SetResourceName = nullptr;
 BlockingLoadFn g_BlockingLoad = nullptr;
 FindOrRegisterFn g_OrigFindOrRegister = nullptr;
-thread_local bool t_inJitLoad = false;
 
 namespace {
 
@@ -41,7 +40,7 @@ std::set<std::string> g_cpuMeshUpgraded;
 
 bool NeedsCpuMeshPath(const char* p) {
     if (!PlausiblePtr(p) || !p[0]) return false;
-    if (_strnicmp(p, kOwnPrefix, kOwnPrefixLen) == 0) p += kOwnPrefixLen;
+    if (_strnicmp(p, OwnPrefix().c_str(), kOwnPrefixLen) == 0) p += kOwnPrefixLen;
     return _strnicmp(p, "models/items/", 13) == 0 ||
            _strnicmp(p, "models/heroes/", 14) == 0 ||
            _strnicmp(p, "models/courier/", 15) == 0 ||
@@ -71,7 +70,7 @@ bool FindReplacementFile(const Rules& rules, const std::string& base, bool compi
         !rules.keep.count(base)) {
         for (const auto& prefix : rules.hiddenPrefixes) {
             if (base.compare(0, prefix.size(), prefix) == 0) {
-                out = std::string(kHiddenModel) + (compiled ? "_c" : "");
+                out = HiddenModel() + (compiled ? "_c" : "");
                 return true;
             }
         }
@@ -91,12 +90,12 @@ void RememberRead(const char* fileName, const std::string& replacement) {
     if (!fileName) return;
     const size_t rawLen = strlen(fileName);
     if (rawLen < 7 || !HasSwappableExt(fileName, rawLen) ||
-        _strnicmp(fileName, kOwnPrefix, kOwnPrefixLen) == 0) {
+        _strnicmp(fileName, OwnPrefix().c_str(), kOwnPrefixLen) == 0) {
         return;
     }
     std::string name = Normalize(fileName);
     if (name.size() < 7 || name.compare(name.size() - 2, 2, "_c") != 0 ||
-        name.compare(0, kOwnPrefixLen, kOwnPrefix) == 0) {
+        name.compare(0, kOwnPrefixLen, OwnPrefix().c_str()) == 0) {
         return;
     }
     name.resize(name.size() - 2);
@@ -131,7 +130,7 @@ void HookedInitForFileRead(void* self, void* binding, uintptr_t priority, uintpt
     }
     if (!cur || !cur[0]) return g_OrigInitForFileRead(self, binding, priority, flag, fileName);
 
-    if (_strnicmp(cur, kOwnPrefix, kOwnPrefixLen) == 0) {
+    if (_strnicmp(cur, OwnPrefix().c_str(), kOwnPrefixLen) == 0) {
         const char* real = cur + kOwnPrefixLen;
         Log("[+] %s: its own file %s", cur, real);
         return g_OrigInitForFileRead(self, binding, priority, flag, real);
@@ -154,12 +153,18 @@ void HookedInitForFileRead(void* self, void* binding, uintptr_t priority, uintpt
 }
 
 void LoadStandInNow(void* rs, ResourceName* name) {
-    if (MenuShown() || t_inJitLoad || !g_BlockingLoad || GetCurrentThreadId() != g_mainThread) return;
+    if (MenuShown() || Tls().inJitLoad || !g_BlockingLoad || GetCurrentThreadId() != g_mainThread) return;
     const char* cur = BufStr_Get(name);
-    if (_strnicmp(cur, "models/items/dota_skins_slots/", 30) != 0) return;
+    if (!cur) return;
+    static const std::string kStandInPrefix = OBF_LIT("models/items/slot_proxy/");
+    // Also accept the v5 placeholder path so a hot-applied update works until
+    // Dota restarts and loads the new schema.
+    const bool standIn = _strnicmp(cur, kStandInPrefix.c_str(), kStandInPrefix.size()) == 0 ||
+                         OBF_STARTS_WITH_I(cur, "models/items/dota_skins_slots/");
+    if (!standIn) return;
     if (ResourceStatus(rs, name) == kResourceResident) return;
     {
-        ScopedBoolGuard jitGuard(t_inJitLoad);
+        ScopedBoolGuard jitGuard(Tls().inJitLoad);
         g_BlockingLoad(rs, name, 0);
     }
     Log("[%c] Stand-in %s loaded for the match",
@@ -180,18 +185,18 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
     if (isVmdl) LoadStandInNow(rs, name);
 
     if (isVmdl && (g_inMenu || g_preGame) && g_SetResourceName && g_BlockingLoad &&
-        !t_inJitLoad && GetCurrentThreadId() == g_mainThread && CurrentUiState() != kUiLoading) {
+        !Tls().inJitLoad && GetCurrentThreadId() == g_mainThread && CurrentUiState() != kUiLoading) {
         std::string path = Normalize(cur);
         if (path.size() > 2 && path.compare(path.size() - 2, 2, "_c") == 0) path.resize(path.size() - 2);
-        if (path.size() > 5 && path.compare(0, kOwnPrefixLen, kOwnPrefix) != 0 &&
+        if (path.size() > 5 && path.compare(0, kOwnPrefixLen, OwnPrefix().c_str()) != 0 &&
             path.compare(path.size() - 5, 5, ".vmdl") == 0 && QuickAsset(path)) {
             if (!ReadAsOther(path) && !HasCpuMeshUpgrade(path)) return g_OrigFindOrRegister(rs, name, flag);
-            std::string own = std::string(kOwnPrefix) + path;
+            std::string own = OwnPrefix() + path;
             ResourceName other;
             if (g_SetResourceName(&other, own.c_str())) {
                 void* binding = nullptr;
                 {
-                    ScopedBoolGuard jitGuard(t_inJitLoad);
+                    ScopedBoolGuard jitGuard(Tls().inJitLoad);
                     binding = g_BlockingLoad(rs, &other, 0);
                 }
                 if (binding && ResourceStatus(rs, &other) == kResourceResident) {
@@ -230,7 +235,7 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
         if ((menu || material) && FindReplacementFile(cur, repl) && IsResident(repl)) {
             std::string use = repl;
             if (isVmdl && HasCpuMeshUpgrade(repl)) {
-                std::string own = kOwnPrefix + repl;
+                std::string own = OwnPrefix() + repl;
                 if (ResourceResidentNow(own)) use = std::move(own);
             }
             ResourceName other;
@@ -238,11 +243,11 @@ void* HookedFindOrRegister(void* rs, ResourceName* name, uintptr_t flag) {
                 void* r = g_OrigFindOrRegister(rs, &other, flag);
                 if (r) { g_substituted.fetch_add(1, std::memory_order_relaxed); return r; }
             }
-        } else if (_strnicmp(cur, kOwnPrefix, kOwnPrefixLen) != 0 && !FindReplacementFile(cur, repl)) {
+        } else if (_strnicmp(cur, OwnPrefix().c_str(), kOwnPrefixLen) != 0 && !FindReplacementFile(cur, repl)) {
             std::string n = Normalize(cur);
-            std::string own = kOwnPrefix + n;
+            std::string own = OwnPrefix() + n;
             const bool wantOwn = (menu && ReadAsOther(n) && IsResident(own)) ||
-                                 (isVmdl && !t_inJitLoad && HasCpuMeshUpgrade(n) && ResourceResidentNow(own));
+                                 (isVmdl && !Tls().inJitLoad && HasCpuMeshUpgrade(n) && ResourceResidentNow(own));
             if (wantOwn) {
                 ResourceName other;
                 if (g_SetResourceName(&other, own.c_str())) {
@@ -296,7 +301,7 @@ bool IsSwappableResource(const char* name) {
 void QueuePreloads(const Rules& rules, const std::set<std::string>& extra) {
     {
         UniqueLock lock(g_preloadLock);
-        g_preloadQueue.insert(kNullParticle);
+        g_preloadQueue.insert(NullParticle());
         for (const auto& r : rules.replacements) {
             if (IsSwappableResource(r.second.c_str())) g_preloadQueue.insert(r.second);
         }
@@ -317,7 +322,7 @@ void QueuePreloads(const Rules& rules, const std::set<std::string>& extra) {
         SharedLock lock(g_loadedAsLock);
         for (const auto& l : g_loadedAs) {
             if (l.second != l.first && !rules.replacements.count(l.first)) {
-                own.push_back(kOwnPrefix + l.first);
+                own.push_back(OwnPrefix() + l.first);
             }
         }
     }
@@ -371,7 +376,7 @@ void RunPreloads(ULONGLONG budget) {
         if (!g_SetResourceName(&name, model.c_str())) continue;
         const bool loaded = (ResourceStatus(g_ResourceSystem, &name) == kResourceResident);
         if (!loaded) {
-            ScopedBoolGuard jitGuard(t_inJitLoad);
+            ScopedBoolGuard jitGuard(Tls().inJitLoad);
             g_BlockingLoad(g_ResourceSystem, &name, 0);
         }
         const bool ok = loaded || ResourceStatus(g_ResourceSystem, &name) == kResourceResident;
@@ -473,9 +478,12 @@ bool HasCpuMeshUpgrade(const std::string& model) {
 
 bool SetupMeshHooks(HMODULE ms) {
     if (!ms || g_meshCpuHooked) return g_meshCpuHooked != 0;
+    static std::atomic<int> installing{0};
+    if (installing.exchange(1, std::memory_order_acq_rel) != 0) return false;
     Section text{}, rdata{};
     if (!ModuleSection(ms, ".text", text) || !ModuleSection(ms, ".rdata", rdata)) {
         Log("[-] CPU mesh: meshsystem.dll sections not found");
+        installing.store(0, std::memory_order_release);
         return false;
     }
     uint8_t* ref = FindRipRef(text, FindString(rdata, "Bad KV3 data in control block for '%s': %s\n"));

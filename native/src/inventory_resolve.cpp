@@ -10,7 +10,7 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
     auto inText = [&](const uint8_t* p, size_t len = 1) { return InSection(text, p, len); };
     GetItemSchemaFn getItemSchema = nullptr;
 
-    HMODULE tier0 = GetModuleHandleA("tier0.dll");
+    HMODULE tier0 = GetModuleHandleA(OBF_LIT("tier0.dll").c_str());
     g_pMemAlloc = tier0 ? reinterpret_cast<void**>(GetProcAddress(tier0, "g_pMemAlloc")) : nullptr;
 
     g_econItemVtSo = FindVtableByRttiOffset(base, text, rdata, data, ".?AVCEconItem@@", 0);
@@ -332,8 +332,10 @@ void ResolveNativeInventory(const uint8_t* base, const Section& text, const Sect
         }
     }
 
-    if (subHooked && unsubHooked && maxHooked) {
+    if (subHooked && unsubHooked && maxHooked && sendWaitHooked) {
         g_nativeInvReady.store(1, std::memory_order_release);
+    } else if (!sendWaitHooked) {
+        Log("[-] Native inventory disabled: BYieldingSendMsgAndWaitForReply hook missing");
     }
     Log("[%c] Native inventory: firewall=%p sendWait=%d soc=%p sub=%d unsub=%d max=%d styleUnlock=%d/%d gemState=%d schema=%p",
         g_nativeInvReady ? '+' : '-', (void*)fnSend, sendWaitHooked ? 1 : 0, (void*)fnSerializeSoCache,

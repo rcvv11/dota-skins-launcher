@@ -4,17 +4,21 @@ use std::path::Path;
 
 /// The comment above our line; it is how the launcher recognises its own block.
 /// Plain ASCII on purpose: game configs are read as bytes, not UTF-8.
-pub const RING_MARK: &str = "// Dota Skins Launcher: emblem ring";
+pub const RING_MARK: &str = "// cfg-ring";
 /// Any comment starting with this is ours (older builds wrote a translated one).
-const RING_PREFIX: &str = "// Dota Skins Launcher:";
+const RING_PREFIX: &str = "// cfg-ring";
+const LEGACY_RING_PREFIX: &str = "// Dota Skins Launcher:";
 /// The command that makes the ring visible.
 pub const RING_LINE: &str = "r_draw_selected_ring 1";
 /// Writes or removes `cl_weather <type>` in `autoexec.cfg`.
-pub const WEATHER_MARK: &str = "// Dota Skins Launcher - weather";
+pub const WEATHER_MARK: &str = "// cfg-weather";
+const LEGACY_WEATHER_MARK: &str = "// Dota Skins Launcher - weather";
 /// Our river vial line: `dota_river_type <1..7>` turns on the chosen river look.
-pub const RIVER_MARK: &str = "// Dota Skins Launcher - river";
+pub const RIVER_MARK: &str = "// cfg-river";
+const LEGACY_RIVER_MARK: &str = "// Dota Skins Launcher - river";
 /// Toggles `dota_combine_models 0` when the preset contains `skip_model_combine` items.
-pub const COMBINE_MARK: &str = "// Dota Skins Launcher - model combine";
+pub const COMBINE_MARK: &str = "// cfg-combine";
+const LEGACY_COMBINE_MARK: &str = "// Dota Skins Launcher - model combine";
 pub const COMBINE_LINE: &str = "dota_combine_models 0";
 
 fn trim_ascii(mut s: &[u8]) -> &[u8] {
@@ -83,7 +87,9 @@ fn with_ring_bytes(bytes: &[u8], on: bool) -> Vec<u8> {
     let mut idx = 0;
     while idx < lines.len() {
         let trimmed = trim_ascii(lines[idx]);
-        if trimmed.starts_with(RING_PREFIX.as_bytes()) {
+        if trimmed.starts_with(RING_PREFIX.as_bytes())
+            || trimmed.starts_with(LEGACY_RING_PREFIX.as_bytes())
+        {
             if lines
                 .get(idx + 1)
                 .is_some_and(|l| trim_ascii(l) == RING_LINE.as_bytes())
@@ -239,6 +245,12 @@ pub fn apply_all(
     let mut edited = false;
     let changed = update_autoexec(game_dir, skip_if_missing, |raw| {
         let b = with_ring_bytes(raw, ring);
+        // Drop marker lines written by older builds (the game only runs the
+        // commands, but we do not want their old signatures left in the file).
+        let (b, legacy_w) = with_marked_bytes(&b, LEGACY_WEATHER_MARK, "cl_weather", false, None);
+        let (b, legacy_r) =
+            with_marked_bytes(&b, LEGACY_RIVER_MARK, "dota_river_type", false, None);
+        let (b, legacy_c) = with_marked_bytes(&b, LEGACY_COMBINE_MARK, COMBINE_LINE, true, None);
         let (b, weather_edit) = with_marked_bytes(
             &b,
             WEATHER_MARK,
@@ -260,7 +272,7 @@ pub fn apply_all(
             true,
             combine_off.then(|| COMBINE_LINE.to_string()),
         );
-        edited = weather_edit || river_edit || combine_edit;
+        edited = legacy_w || legacy_r || legacy_c || weather_edit || river_edit || combine_edit;
         b
     })?;
     Ok((changed, edited))
@@ -320,6 +332,38 @@ mod tests {
         let r = with_river("fps_max 144\n", Some(5));
         assert!(r.contains("dota_river_type 5"));
         assert_eq!(with_river(&r, None), "fps_max 144\n");
+    }
+
+    #[test]
+    fn legacy_launcher_markers_are_dropped_on_update() {
+        let old = "rate 80000\n// Dota Skins Launcher - weather\ncl_weather 3\n// Dota Skins Launcher - river\ndota_river_type 2\n// Dota Skins Launcher - model combine\ndota_combine_models 0\n";
+        let out = String::from_utf8(
+            with_marked_bytes(
+                &with_marked_bytes(
+                    &with_marked_bytes(
+                        old.as_bytes(),
+                        LEGACY_WEATHER_MARK,
+                        "cl_weather",
+                        false,
+                        None,
+                    )
+                    .0,
+                    LEGACY_RIVER_MARK,
+                    "dota_river_type",
+                    false,
+                    None,
+                )
+                .0,
+                LEGACY_COMBINE_MARK,
+                COMBINE_LINE,
+                true,
+                None,
+            )
+            .0,
+        )
+        .unwrap();
+        assert!(!out.contains("Dota Skins Launcher"));
+        assert_eq!(out, "rate 80000\n");
     }
 
     #[test]

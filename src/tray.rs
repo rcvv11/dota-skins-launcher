@@ -361,7 +361,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) 
 fn run_loop(ctx: egui::Context, out_hwnd: Arc<AtomicIsize>, shutdown_req: Arc<AtomicBool>) {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = win::wide("DotaSkinsLauncherTrayWnd");
+        let cls = win::wide("Win32TraySinkWnd");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,

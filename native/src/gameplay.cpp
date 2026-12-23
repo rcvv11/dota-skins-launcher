@@ -35,8 +35,8 @@ void ResolveMatGroups(const Section& text, const Section& rdata) {
             if (q == qMin) break;
         }
     }
-    if (HMODULE t0 = GetModuleHandleA("tier0.dll"))
-        g_MakeToken = GetProc<MakeTokenFn>(t0, "?Make@CUtlStringToken@@SA?AV1@PEBD@Z");
+    if (HMODULE t0 = GetModuleHandleA(OBF_LIT("tier0.dll").c_str()))
+        g_MakeToken = GetProc<MakeTokenFn>(t0, OBF_LIT("?Make@CUtlStringToken@@SA?AV1@PEBD@Z").c_str());
     bool ok = g_GroupChanged && g_MakeToken && g_groupOffset > 0 && g_groupOffset < 0x2000;
     if (!ok) g_GroupChanged = nullptr;
     Log("[%c] Style groups: handler %p, m_materialGroup +0x%X, token %p", ok ? '+' : '-', (void*)g_GroupChanged,
@@ -165,7 +165,7 @@ void MatGroupTick(bool force) {
             std::string quickGroup;
             bool quickOwned = false;
             if (hasQuickPicks) {
-                std::string clean = model.compare(0, 8, "dsl_own/") == 0 ? model.substr(8) : model;
+                std::string clean = model.compare(0, kOwnPrefixLen, OwnPrefix()) == 0 ? model.substr(kOwnPrefixLen) : model;
                 auto qi = quickGroups.find(clean);
                 if (qi != quickGroups.end()) {
                     quickOwned = true;

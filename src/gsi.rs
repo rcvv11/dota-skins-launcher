@@ -52,12 +52,21 @@ impl GameState {
     }
 }
 
-const CFG_NAME: &str = "gamestate_integration_dotaskins.cfg";
+const CFG_NAME: &str = "gamestate_integration_local.cfg";
+const LEGACY_CFG_NAME: &str = "gamestate_integration_dotaskins.cfg";
+
+fn cfg_text_for(name: &str) -> String {
+    format!(
+        "\"{name}\"\n{{\n\t\"uri\"\t\t\"http://127.0.0.1:{PORT}/\"\n\t\"timeout\"\t\"5.0\"\n\t\"buffer\"\t\"0.5\"\n\t\"throttle\"\t\"1.0\"\n\t\"heartbeat\"\t\"10.0\"\n\t\"data\"\n\t{{\n\t\t\"provider\"\t\"1\"\n\t\t\"map\"\t\t\"1\"\n\t}}\n}}\n"
+    )
+}
 
 fn cfg_text() -> String {
-    format!(
-        "\"Dota Skins Launcher\"\n{{\n\t\"uri\"\t\t\"http://127.0.0.1:{PORT}/\"\n\t\"timeout\"\t\"5.0\"\n\t\"buffer\"\t\"0.5\"\n\t\"throttle\"\t\"1.0\"\n\t\"heartbeat\"\t\"10.0\"\n\t\"data\"\n\t{{\n\t\t\"provider\"\t\"1\"\n\t\t\"map\"\t\t\"1\"\n\t}}\n}}\n"
-    )
+    cfg_text_for("Local Game State")
+}
+
+fn legacy_cfg_text() -> String {
+    cfg_text_for("Dota Skins Launcher")
 }
 
 /// Config cleanup remains available during a game update without pak01_dir.vpk.
@@ -75,6 +84,12 @@ pub fn config_game_dir(dota_exe: &str) -> Result<std::path::PathBuf, String> {
 
 fn cfg_path(game_dir: &Path) -> std::path::PathBuf {
     game_dir.join("cfg/gamestate_integration").join(CFG_NAME)
+}
+
+fn legacy_cfg_path(game_dir: &Path) -> std::path::PathBuf {
+    game_dir
+        .join("cfg/gamestate_integration")
+        .join(LEGACY_CFG_NAME)
 }
 
 /// A file at the expected path is not by itself evidence that we own it.
@@ -96,17 +111,32 @@ fn owns_cfg(path: &Path) -> Result<bool, String> {
     ))
 }
 
+fn remove_legacy_cfg(game_dir: &Path) {
+    let file = legacy_cfg_path(game_dir);
+    if let Ok(Some(meta)) = crate::apply::plain_metadata(&file) {
+        let text = legacy_cfg_text();
+        if meta.is_file()
+            && meta.len() == text.len() as u64
+            && std::fs::read(&file).is_ok_and(|b| b == text.as_bytes())
+        {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
 pub fn remove_cfg(game_dir: &Path) -> Result<(), String> {
     let file = cfg_path(game_dir);
     if owns_cfg(&file)? {
         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     }
+    remove_legacy_cfg(game_dir);
     Ok(())
 }
 
 pub fn install_cfg(game_dir: &Path) -> Result<bool, String> {
     let file = cfg_path(game_dir);
     if owns_cfg(&file)? {
+        remove_legacy_cfg(game_dir);
         return Ok(false);
     }
     let dir = game_dir.join("cfg/gamestate_integration");
@@ -116,6 +146,7 @@ pub fn install_cfg(game_dir: &Path) -> Result<bool, String> {
     out.write_all(cfg_text().as_bytes())
         .and_then(|_| out.sync_all())
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    remove_legacy_cfg(game_dir);
     Ok(true)
 }
 

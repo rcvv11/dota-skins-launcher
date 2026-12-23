@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
-#include <sstream>
 
 namespace dsl {
 
@@ -673,14 +672,11 @@ void CommitParsedConfig(ParsedConfig& c, const std::string& path) {
 bool LoadConfig(const std::string& path) {
     std::string content;
     if (!ReadFileUtf8(path, content)) return false;
-    std::istringstream file(content);
     ParsedConfig parsed;
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+    ForEachLine(content, [&](const std::string& line) {
+        if (line.empty() || line[0] == '#') return;
         DispatchConfigLine(parsed, line);
-    }
+    });
     CommitParsedConfig(parsed, path);
     return true;
 }

@@ -1,22 +1,69 @@
 #include "common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
-#include <cstdarg>
 #include <cstring>
-#include <random>
+#include <new>
 
 namespace dsl {
 
 HMODULE g_module = nullptr;
 std::string g_appDir;
-HANDLE g_shutdownEvent = nullptr;
 PurgeFn g_Purge = nullptr;
 
 namespace {
-SRWLOCK g_logLock = SRWLOCK_INIT;
-FILE* g_logFile = nullptr;
+DWORD g_flsSlot = FLS_OUT_OF_INDEXES;
+DWORD g_tlsSlot = TLS_OUT_OF_INDEXES;
+INIT_ONCE g_tlsOnce = INIT_ONCE_STATIC_INIT;
+
+VOID NTAPI DestroyThreadState(PVOID p) {
+    delete static_cast<ThreadLocalState*>(p);
+}
+
+BOOL CALLBACK InitTlsSlot(PINIT_ONCE, PVOID, PVOID*) {
+    g_flsSlot = FlsAlloc(DestroyThreadState);
+    if (g_flsSlot != FLS_OUT_OF_INDEXES) return TRUE;
+    g_tlsSlot = TlsAlloc();
+    return g_tlsSlot != TLS_OUT_OF_INDEXES;
+}
+
+ThreadLocalState& FallbackTls() {
+    static ThreadLocalState s_fallback;
+    return s_fallback;
+}
+
+uint8_t* g_manualImage = nullptr;
+uint32_t g_manualRsrcRva = 0;
+uint32_t g_manualRsrcSize = 0;
 }  // namespace
+
+ThreadLocalState& Tls() {
+    InitOnceExecuteOnce(&g_tlsOnce, InitTlsSlot, nullptr, nullptr);
+    if (g_flsSlot != FLS_OUT_OF_INDEXES) {
+        auto* state = static_cast<ThreadLocalState*>(FlsGetValue(g_flsSlot));
+        if (!state) {
+            state = new ThreadLocalState();
+            if (!FlsSetValue(g_flsSlot, state)) {
+                delete state;
+                return FallbackTls();
+            }
+        }
+        return *state;
+    }
+    if (g_tlsSlot != TLS_OUT_OF_INDEXES) {
+        auto* state = static_cast<ThreadLocalState*>(TlsGetValue(g_tlsSlot));
+        if (!state) {
+            state = new ThreadLocalState();
+            if (!TlsSetValue(g_tlsSlot, state)) {
+                delete state;
+                return FallbackTls();
+            }
+        }
+        return *state;
+    }
+    return FallbackTls();
+}
 
 std::wstring Utf8ToWide(std::string_view s) {
     if (s.empty()) return {};
@@ -62,52 +109,63 @@ bool MoveFileUtf8(const std::string& from, const std::string& to) {
     return MoveFileExW(wf.c_str(), wt.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
-void LogInit(const std::string& appDir) {
-    UniqueLock lock(g_logLock);
-    if (g_logFile) {
-        fflush(g_logFile);
-        fclose(g_logFile);
-        g_logFile = nullptr;
-    }
-    CreateDirectoryW(Utf8ToWide(appDir).c_str(), nullptr);
-    MoveFileUtf8(appDir + "model_swap.log", appDir + "model_swap.prev.log");
-    g_logFile = OpenFileUtf8(appDir + "model_swap.log", L"w");
-    if (g_logFile) {
-        // Small buffer for atomic per-line WriteFile calls; each Log() flushes immediately so abrupt exits keep logs.
-        setvbuf(g_logFile, nullptr, _IOFBF, 4096);
-    }
+std::string MakeDynamicScriptName(std::string_view tag, uint64_t id) {
+    std::string name = OBF_LIT(UI_SCRIPT_PFX "_");
+    name.append(tag.data(), tag.size());
+    name.push_back('_');
+    name += std::to_string(id);
+    name += OBF_LIT(".js");
+    return name;
 }
 
-void LogFlush() {
-    UniqueLock lock(g_logLock);
-    if (g_logFile) fflush(g_logFile);
+const std::string& OwnPrefix() {
+    static const std::string prefix = OBF_LIT(UI_RES_PFX);
+    return prefix;
 }
 
-void LogShutdown() {
-    UniqueLock lock(g_logLock);
-    if (g_logFile) {
-        fflush(g_logFile);
-        fclose(g_logFile);
-        g_logFile = nullptr;
-    }
+const std::string& HiddenModel() {
+    static const std::string model = OBF_LIT("models/development/invisiblebox.vmdl");
+    return model;
 }
 
-void Log(const char* fmt, ...) {
-    char buf[4096];
-    buf[0] = '\0';
-    va_list args;
-    va_start(args, fmt);
-    int written = vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-    if (written < 0) buf[0] = '\0';
+const std::string& NullParticle() {
+    static const std::string particle = OBF_LIT("particles/error/null.vpcf");
+    return particle;
+}
 
-    const ULONGLONG now = GetTickCount64();
+bool IsProtectedResource(const std::string& payload) {
+    static constexpr uint8_t kMagic[4] = {RES_MAGIC_0, RES_MAGIC_1, RES_MAGIC_2, RES_MAGIC_3};
+    return payload.size() >= 8 && memcmp(payload.data(), kMagic, 4) == 0;
+}
 
-    UniqueLock lock(g_logLock);
-    if (g_logFile) {
-        fprintf(g_logFile, "%llu %s\n", (unsigned long long)now, buf);
-        fflush(g_logFile);
+uint32_t ProtectedResourceSize(const std::string& payload) {
+    if (!IsProtectedResource(payload)) return 0;
+    uint32_t size = 0;
+    memcpy(&size, payload.data() + 4, sizeof(size));
+    return size;
+}
+
+bool DecodeProtectedResource(std::string& payload) {
+    if (!IsProtectedResource(payload)) return false;
+    uint32_t size = 0;
+    memcpy(&size, payload.data() + 4, sizeof(size));
+    if (static_cast<size_t>(size) != payload.size() - 8) {
+        SecureZeroMemory(payload.data(), payload.size());
+        payload.clear();
+        return false;
     }
+    uint32_t state = RES_XOR_SEED;
+    char* out = payload.data();
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(payload.data()) + 8;
+    for (size_t i = 0; i < size; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out[i] = static_cast<char>(in[i] ^ static_cast<uint8_t>(state & 0xFFu));
+    }
+    SecureZeroMemory(&state, sizeof(state));
+    payload.resize(size);
+    return true;
 }
 
 std::string Normalize(std::string p) {
@@ -189,6 +247,18 @@ bool IsPlausibleUserPtr(const void* p) {
     return a >= 0x10000ULL && a < 0x00007FFFFFFFFFFFULL;
 }
 
+bool IsReadableUserPtr(const void* p) {
+    if (!IsPlausibleUserPtr(p)) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+    const DWORD access = mbi.Protect & 0xFF;
+    return access == PAGE_READONLY || access == PAGE_READWRITE ||
+           access == PAGE_WRITECOPY || access == PAGE_EXECUTE_READ ||
+           access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
+}
+
 const char* SkipLogPrefix(const char* p) {
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '[') {
@@ -212,47 +282,38 @@ const char* SkipLogPrefix(const char* p) {
 }  // namespace
 
 std::string GenerateIpcPrefix() {
+    // Per-session 128-bit token from in-process entropy only: no crypto DLL load,
+    // no named object, no external API call that would show up in module loads.
     uint8_t bytes[16] = {};
-    bool ok = false;
-    using BCryptGenRandomFn = LONG(WINAPI*)(void*, uint8_t*, ULONG, ULONG);
-    HMODULE bcrypt = GetModuleHandleA("bcrypt.dll");
-    bool loadedBcrypt = false;
-    if (!bcrypt) {
-        bcrypt = LoadLibraryExA("bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        loadedBcrypt = (bcrypt != nullptr);
-    }
-    if (bcrypt) {
-        auto fn = GetProc<BCryptGenRandomFn>(bcrypt, "BCryptGenRandom");
-        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
-        if (fn && fn(nullptr, bytes, static_cast<ULONG>(sizeof(bytes)), 0x00000002u) == 0) {
-            ok = true;
-        }
-        if (loadedBcrypt) FreeLibrary(bcrypt);
-    }
-    if (!ok) {
-        std::random_device rd;
-        LARGE_INTEGER qpc{};
-        QueryPerformanceCounter(&qpc);
-        uint64_t s1 = static_cast<uint64_t>(qpc.QuadPart) ^
-                      (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
-                      static_cast<uint64_t>(GetCurrentThreadId());
-        uint64_t s2 = static_cast<uint64_t>(GetTickCount64()) ^
-                      reinterpret_cast<uintptr_t>(&bytes);
-        auto splitmix = [](uint64_t& x) -> uint64_t {
-            uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-            return z ^ (z >> 31);
-        };
-        uint64_t a = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ splitmix(s1);
-        uint64_t b = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ splitmix(s2);
-        memcpy(bytes, &a, 8);
-        memcpy(bytes + 8, &b, 8);
-    }
+    static std::atomic<uint64_t> counter{0};
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    const uint64_t tsc1 = __builtin_ia32_rdtsc();
+    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+    uint64_t s1 = static_cast<uint64_t>(qpc.QuadPart) ^
+                  (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                  static_cast<uint64_t>(GetCurrentThreadId()) ^
+                  reinterpret_cast<uintptr_t>(&bytes) ^
+                  (seq * 0x9E3779B97F4A7C15ULL);
+    auto splitmix = [](uint64_t& x) -> uint64_t {
+        uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    uint64_t a = splitmix(s1);
+    const uint64_t tsc2 = __builtin_ia32_rdtsc();
+    uint64_t s2 = tsc1 ^ (tsc2 << 13) ^ (tsc2 >> 7) ^
+                  static_cast<uint64_t>(GetTickCount64()) ^
+                  reinterpret_cast<uintptr_t>(&GenerateIpcPrefix) ^
+                  ((seq + 1) * 0xBF58476D1CE4E5B9ULL);
+    uint64_t b = splitmix(s2) ^ splitmix(s1);
+    memcpy(bytes, &a, 8);
+    memcpy(bytes + 8, &b, 8);
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(4 + sizeof(bytes) * 2 + 1);
-    out += "DSL_";
+    out += OBF_LIT(UI_IPC_PFX);
     for (uint8_t b : bytes) {
         out.push_back(kHex[b >> 4]);
         out.push_back(kHex[b & 0x0Fu]);
@@ -267,7 +328,7 @@ const std::string& SessionIpcPrefix() {
 }
 
 bool ExtractIpcCommand(const char* msg, std::string_view prefix, std::string_view& outCmd) {
-    if (!IsPlausibleUserPtr(msg) || prefix.empty()) return false;
+    if (!IsReadableUserPtr(msg) || prefix.empty()) return false;
     const char* p = SkipLogPrefix(msg);
     if (strncmp(p, prefix.data(), prefix.size()) != 0) return false;
     std::string_view cmd(p + prefix.size());
@@ -277,31 +338,94 @@ bool ExtractIpcCommand(const char* msg, std::string_view prefix, std::string_vie
 }
 
 bool MatchIpcFmt(const char* fmt, const void* arg1, std::string_view prefix, std::string_view& outCmd) {
-    if (!IsPlausibleUserPtr(fmt) || prefix.empty()) return false;
+    if (!IsReadableUserPtr(fmt) || prefix.empty()) return false;
     if (ExtractIpcCommand(fmt, prefix, outCmd)) return true;
     const char* p = SkipLogPrefix(fmt);
     if (p[0] != '%' || p[1] != 's') return false;
     p += 2;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (*p != '\0') return false;
+    if (!IsReadableUserPtr(arg1)) return false;
     return ExtractIpcCommand(static_cast<const char*>(arg1), prefix, outCmd);
 }
 
-HMODULE WaitForModule(const char* name, DWORD timeoutMs) {
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    while (true) {
-        if (HMODULE mod = GetModuleHandleA(name)) return mod;
-        if (GetTickCount64() >= deadline) return nullptr;
-        if (g_shutdownEvent) {
-            if (WaitForSingleObject(g_shutdownEvent, 100) == WAIT_OBJECT_0) return nullptr;
-        } else {
-            Sleep(100);
+void SetManualResourceDirectory(uint8_t* imageBase, uint32_t rva, uint32_t size) {
+    g_manualImage = imageBase;
+    g_manualRsrcRva = rva;
+    g_manualRsrcSize = size;
+}
+
+namespace {
+
+bool RsrcInBounds(size_t off, size_t len) {
+    return off <= g_manualRsrcSize && len <= g_manualRsrcSize - off;
+}
+
+// Finds an immediate child of a resource directory by integer ID.
+bool RsrcChild(const uint8_t* base, uint32_t dirOff, uint32_t id, uint32_t& outOff) {
+    if (!RsrcInBounds(dirOff, sizeof(IMAGE_RESOURCE_DIRECTORY))) return false;
+    const auto* dir = reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY*>(base + dirOff);
+    const uint32_t count = static_cast<uint32_t>(dir->NumberOfNamedEntries) + dir->NumberOfIdEntries;
+    const size_t entriesOff = static_cast<size_t>(dirOff) + sizeof(IMAGE_RESOURCE_DIRECTORY);
+    if (entriesOff > g_manualRsrcSize || count > (g_manualRsrcSize - entriesOff) / sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY)) {
+        return false;
+    }
+    const auto* entries = reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY_ENTRY*>(base + entriesOff);
+    for (uint32_t i = 0; i < count; i++) {
+        const bool isName = (entries[i].Name & 0x80000000u) != 0;
+        if (!isName && entries[i].Name == id) {
+            outOff = entries[i].OffsetToData;
+            return true;
         }
     }
+    return false;
 }
+
+// Returns the directory/data offset of the first child (language-independent).
+bool RsrcFirst(const uint8_t* base, uint32_t dirOff, uint32_t& outOff) {
+    if (!RsrcInBounds(dirOff, sizeof(IMAGE_RESOURCE_DIRECTORY))) return false;
+    const auto* dir = reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY*>(base + dirOff);
+    const uint32_t count = static_cast<uint32_t>(dir->NumberOfNamedEntries) + dir->NumberOfIdEntries;
+    const size_t entriesOff = static_cast<size_t>(dirOff) + sizeof(IMAGE_RESOURCE_DIRECTORY);
+    if (count == 0 || entriesOff > g_manualRsrcSize || sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY) > g_manualRsrcSize - entriesOff) {
+        return false;
+    }
+    const auto* entries = reinterpret_cast<const IMAGE_RESOURCE_DIRECTORY_ENTRY*>(base + entriesOff);
+    outOff = entries[0].OffsetToData;
+    return true;
+}
+
+std::string LoadManualResource(int resId) {
+    if (!g_manualImage || g_manualRsrcSize == 0 || resId < 0) return {};
+    const uint8_t* rbase = g_manualImage + g_manualRsrcRva;
+    uint32_t off = 0;
+    // Type (RT_RCDATA) -> resource ID -> language (first entry) -> data entry.
+    if (!RsrcChild(rbase, 0, static_cast<uint32_t>(10), off) || (off & 0x80000000u) == 0) return {};
+    off &= 0x7FFFFFFFu;
+    if (!RsrcChild(rbase, off, static_cast<uint32_t>(resId), off) || (off & 0x80000000u) == 0) return {};
+    off &= 0x7FFFFFFFu;
+    if (!RsrcFirst(rbase, off, off) || (off & 0x80000000u) != 0) return {};
+    off &= 0x7FFFFFFFu;
+    if (!RsrcInBounds(off, sizeof(IMAGE_RESOURCE_DATA_ENTRY))) return {};
+    const auto* data = reinterpret_cast<const IMAGE_RESOURCE_DATA_ENTRY*>(rbase + off);
+    const uint32_t dataRva = data->OffsetToData;
+    const uint32_t size = data->Size;
+    // Resource payloads live inside .rsrc; validate without unsigned underflow.
+    if (dataRva < g_manualRsrcRva) return {};
+    const uint32_t rel = dataRva - g_manualRsrcRva;
+    if (rel > g_manualRsrcSize || size > g_manualRsrcSize - rel) return {};
+    const char* ptr = reinterpret_cast<const char*>(g_manualImage + dataRva);
+    return std::string(ptr, size);
+}
+
+}  // namespace
 
 std::string LoadEmbeddedResource(HMODULE mod, int resId) {
     if (!mod) return {};
+    if (mod == g_module && g_manualImage) {
+        // Manually mapped images have their PE headers wiped; never fall through to FindResourceA.
+        return LoadManualResource(resId);
+    }
     HRSRC res = FindResourceA(mod, MAKEINTRESOURCEA(resId), RT_RCDATA);
     if (!res) return {};
     HGLOBAL mem = LoadResource(mod, res);

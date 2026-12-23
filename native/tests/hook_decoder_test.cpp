@@ -64,8 +64,14 @@ int RealChannelLogger(int channel, int severity, const char* fmt, ...) {
     return prefix + n;
 }
 
-int RealDirectLogger(int channel, int severity, uint32_t color, const char* msg) {
-    return snprintf(g_formatted, sizeof(g_formatted), "[%d:%d:%08X] %s", channel, severity, color, msg ? msg : "");
+int RealDirectLogger(int channel, int severity, const char* msg) {
+    return snprintf(g_formatted, sizeof(g_formatted), "[%d:%d] %s", channel, severity, msg ? msg : "");
+}
+
+int g_directForwarded = 0;
+int NoopDirectLogger(int, int, const char*) {
+    g_directForwarded++;
+    return 0;
 }
 
 }  // namespace
@@ -194,6 +200,9 @@ int main() {
                        reinterpret_cast<void*>(&HookedTargetAdd),
                        reinterpret_cast<void**>(&g_origTargetAdd)));
     EXPECT(g_origTargetAdd != nullptr);
+    // TargetAdd and HookedTargetAdd live in the same module (< 2 GB apart), so
+    // the prologue must be patched with a 5-byte E9 rel32 jump.
+    EXPECT(reinterpret_cast<const uint8_t*>(&TargetAdd)[0] == 0xE9);
     MEMORY_BASIC_INFORMATION mbi{};
     EXPECT(VirtualQuery(reinterpret_cast<void*>(g_origTargetAdd), &mbi, sizeof(mbi)) != 0);
     EXPECT(mbi.Protect == PAGE_EXECUTE_READ);
@@ -232,7 +241,9 @@ int main() {
         EXPECT(VirtualProtect(codePage, 4096, PAGE_EXECUTE_READ, &oldP) != 0);
         auto relocFn = reinterpret_cast<RelocFn>(codePage);
         EXPECT(relocFn() == 42);
-        EXPECT(InstallHook(codePage, reinterpret_cast<void*>(&HookedRelocTest),
+        // Force at least 14 stolen bytes so the E8 at +0x0C is inside the patch
+        // even when codePage happens to sit within +-2 GB of the callback.
+        EXPECT(InstallHook(codePage, 14, reinterpret_cast<void*>(&HookedRelocTest),
                            reinterpret_cast<void**>(&g_origRelocTest)));
         EXPECT(g_origRelocTest != nullptr);
         EXPECT(relocFn() == 142);
@@ -282,16 +293,28 @@ int main() {
     EXPECT(n > 0);
     EXPECT(strcmp(g_formatted, "[7:2] 3.75 42 99 tail") == 0);
 
-    // Live production DslHookedLogDirect test (channel, severity, color, msg).
+    // Live production DslHookedLogDirect test (channel, severity, msg) matching tier0 ABI.
     g_dslOrigLogDirect = reinterpret_cast<void*>(&RealDirectLogger);
-    using LogDirectFn = int (*)(int, int, uint32_t, const char*);
+    using LogDirectFn = int (*)(int, int, const char*);
     auto callDirect = reinterpret_cast<LogDirectFn>(&DslHookedLogDirect);
     const std::string directGtick = tok + "GTICK dash";
-    callDirect(1, 0, 0xFF00FF00u, directGtick.c_str());
+    callDirect(1, 0, directGtick.c_str());
     EXPECT(g_testIntercepted == 4 && g_lastInterceptedCmd == "GTICK dash");
-    n = callDirect(1, 0, 0xAABBCCDDu, "normal log");
+    n = callDirect(1, 0, "normal log");
     EXPECT(n > 0);
-    EXPECT(strcmp(g_formatted, "[1:0:AABBCCDD] normal log") == 0);
+    EXPECT(strcmp(g_formatted, "[1:0] normal log") == 0);
+
+    // Bogus/Color-like pointer in the direct slot must be rejected without a fault.
+    static_assert(sizeof(void*) == 8, "x64 test");
+    EXPECT(!DslTryInterceptDirect(reinterpret_cast<const char*>(static_cast<uintptr_t>(0xFFFFFFFFu))));
+    EXPECT(g_testIntercepted == 4);
+    // Even a 4-arg caller (Color in R8, string in R9) must forward untouched.
+    g_dslOrigLogDirect = reinterpret_cast<void*>(&NoopDirectLogger);
+    using LogDirectColorFn = int (*)(int, int, uint32_t, const char*);
+    auto callDirectColor = reinterpret_cast<LogDirectColorFn>(&DslHookedLogDirect);
+    callDirectColor(1, 0, 0xFFFFFFFFu, "normal color log");
+    EXPECT(g_directForwarded == 1);
+    EXPECT(g_testIntercepted == 4);
 
     if (g_failed) {
         fprintf(stderr, "%d native hook/decoder/SEH-thunk test(s) failed\n", g_failed);

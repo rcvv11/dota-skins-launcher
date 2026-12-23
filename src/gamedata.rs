@@ -209,7 +209,7 @@ pub fn load(game_dir: &Path) -> Result<Arc<GameData>, String> {
 }
 
 /// Reads the table in the background, so the first pick is fast too.
-/// If `dota_skins_schema` is already mounted and Dota is not running, also
+/// If `dota_local_pack` is already mounted and Dota is not running, also
 /// keeps its patched `items_game.txt` and `dota.signatures` in sync after Steam updates.
 pub fn warm_up(dota_exe: String) {
     std::thread::spawn(move || {

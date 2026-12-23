@@ -90,7 +90,7 @@ std::atomic<LONG> g_injected{0};
 
 // Lock ordering (non-recursive SRWLOCK):
 //   g_injectLock -> g_soNotifyLock -> g_typeCacheLock -> g_invLock
-// g_soNotifyLock is held exclusively (re-entrancy-guarded per thread via `t_inSoNotify`)
+// g_soNotifyLock is held exclusively (re-entrancy-guarded per thread via `Tls().inSoNotify`)
 // across g_SoUpdated, HookedSoCacheUnsubscribed, and the commit phase of InjectVirtualInventory
 // so virtual CEconItem pointers and soCache stay valid across SO callbacks and unsubscribes.
 // g_typeCacheLock is held exclusively across HookedSerializeSoCache, TypeCache writes, and
@@ -98,8 +98,6 @@ std::atomic<LONG> g_injected{0};
 SRWLOCK g_injectLock = SRWLOCK_INIT;
 SRWLOCK g_typeCacheLock = SRWLOCK_INIT;
 SRWLOCK g_soNotifyLock = SRWLOCK_INIT;
-thread_local int t_inSoNotify = 0;
-thread_local int t_inTypeCacheWrite = 0;
 
 void DestroyVirtualEconItem(uint8_t* item) {
     if (!item) return;
@@ -247,7 +245,7 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
     if (!inv || !g_FindTypeCache) return 0;
     void* soCache = ReadAt<void*>(inv, off::inventory::kInvSoCache);
     if (!soCache) return 0;
-    CondSharedLock tcLock(g_typeCacheLock, t_inTypeCacheWrite == 0);
+    CondSharedLock tcLock(g_typeCacheLock, Tls().inTypeCacheWrite == 0);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return 0;
     int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);
@@ -264,7 +262,7 @@ uint32_t FindDefInTypeCache(uint8_t* inv, uint64_t itemId) {
 
 void NotifyItemUpdated(uint8_t* inv, uint32_t def, uint8_t* item) {
     if (!inv || !item || !def || !g_SoUpdated) return;
-    CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
+    CondUniqueLock notifyLock(g_soNotifyLock, Tls().inSoNotify == 0);
     bool alive = false;
     {
         SharedLock lock(g_invLock);
@@ -274,7 +272,7 @@ void NotifyItemUpdated(uint8_t* inv, uint32_t def, uint8_t* item) {
         }
     }
     if (!alive) return;
-    ScopedDepth notifyDepth(t_inSoNotify);
+    ScopedDepth notifyDepth(Tls().inSoNotify);
     g_SoUpdated(inv, PtrAt(inv, off::inventory::kInvOwnerSoid), item, 4);
 }
 
@@ -560,15 +558,15 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
 
     void* tc = nullptr;
     {
-        CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
-        ScopedDepth notifyDepth(t_inSoNotify);
+        CondUniqueLock notifyLock(g_soNotifyLock, Tls().inSoNotify == 0);
+        ScopedDepth notifyDepth(Tls().inSoNotify);
         if (alreadySubscribed &&
             (ReadAt<uint8_t>(inv, off::inventory::kInvGotCache) == 0 ||
              ReadAt<void*>(inv, off::inventory::kInvSoCache) != soCache)) {
             return;
         }
         UniqueLock tcLock(g_typeCacheLock);
-        ScopedDepth tcDepth(t_inTypeCacheWrite);
+        ScopedDepth tcDepth(Tls().inTypeCacheWrite);
         tc = g_FindTypeCache(soCache, 1);
         if (tc) {
             int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);
@@ -665,8 +663,8 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
     size_t totalVirtual = 0;
     bool aborted = false;
     {
-        CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
-        ScopedDepth notifyDepth(t_inSoNotify);
+        CondUniqueLock notifyLock(g_soNotifyLock, Tls().inSoNotify == 0);
+        ScopedDepth notifyDepth(Tls().inSoNotify);
         if (alreadySubscribed &&
             (ReadAt<uint8_t>(inv, off::inventory::kInvGotCache) == 0 ||
              ReadAt<void*>(inv, off::inventory::kInvSoCache) != soCache)) {
@@ -675,7 +673,7 @@ void InjectVirtualInventory(uint8_t* inv, void* soCache, bool alreadySubscribed)
         } else {
             {
                 UniqueLock tcLock(g_typeCacheLock);
-                ScopedDepth tcDepth(t_inTypeCacheWrite);
+                ScopedDepth tcDepth(Tls().inTypeCacheWrite);
                 if (!created.empty()) {
                     tc = g_FindTypeCache(soCache, 1);
                     size_t startIdx = 0;
@@ -759,7 +757,7 @@ void VirtualInventorySyncGems(uint8_t* inv) {
     std::vector<std::pair<uint32_t, uint8_t*>> changed;
     {
         UniqueLock tcLock(g_typeCacheLock);
-        ScopedDepth tcDepth(t_inTypeCacheWrite);
+        ScopedDepth tcDepth(Tls().inTypeCacheWrite);
         UniqueLock lock(g_invLock);
         for (const auto& kv : g_virtualItems) {
             const uint32_t def = kv.first;
@@ -835,7 +833,7 @@ uint64_t HookedSerializeSoCache(void* self, void* outMsg, void* soCache) {
     if (!soCache || !g_FindTypeCache) return g_OrigSerializeSoCache(self, outMsg, soCache);
 
     UniqueLock tcLock(g_typeCacheLock);
-    ScopedDepth tcDepth(t_inTypeCacheWrite);
+    ScopedDepth tcDepth(Tls().inTypeCacheWrite);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return g_OrigSerializeSoCache(self, outMsg, soCache);
 
@@ -877,11 +875,11 @@ void HookedSoCacheSubscribed(void* inv, const void* soid, void* soCache) {
 void HookedSoCacheUnsubscribed(void* inv, const void* soid) {
     uint8_t* local = LocalPlayerInventory();
     if (local && inv == local && SameSoid(local, soid)) {
-        CondUniqueLock notifyLock(g_soNotifyLock, t_inSoNotify == 0);
-        ScopedDepth notifyDepth(t_inSoNotify);
+        CondUniqueLock notifyLock(g_soNotifyLock, Tls().inSoNotify == 0);
+        ScopedDepth notifyDepth(Tls().inSoNotify);
         {
-            CondUniqueLock tcLock(g_typeCacheLock, t_inTypeCacheWrite == 0);
-            ScopedDepth tcDepth(t_inTypeCacheWrite);
+            CondUniqueLock tcLock(g_typeCacheLock, Tls().inTypeCacheWrite == 0);
+            ScopedDepth tcDepth(Tls().inTypeCacheWrite);
             UniqueLock lock(g_invLock);
             g_virtualItems.clear();
             g_virtualMeta.clear();
@@ -959,9 +957,10 @@ void InventoryTick(int kind) {
                 InjectVirtualInventory(inv, soCache, true);
                 void* panel = g_loopPanels[kind].load(std::memory_order_acquire);
                 if (g_injected && g_uiEngine && panel && g_OrigRunScript) {
-                    ScopedBoolGuard scriptGuard(t_inOurScript);
-                    g_OrigRunScript(g_uiEngine, panel,
-                                    "$.DispatchEvent('DOTALoadoutChanged');", "dota_skins_inv_ready.js", 0);
+                    ScopedBoolGuard scriptGuard(Tls().inOurScript);
+                    const std::string readyScript = OBF_LIT("$.DispatchEvent('DOTALoadoutChanged');");
+                    const std::string readyName = OBF_LIT(UI_JSN("inv_ready.js"));
+                    g_OrigRunScript(g_uiEngine, panel, readyScript.c_str(), readyName.c_str(), 0);
                 }
             }
         }
@@ -994,7 +993,7 @@ int GetRealEquippedItemDef(int hero, int slot) {
     if (!inv) return 0;
     void* soCache = ReadAt<void*>(inv, off::inventory::kInvSoCache);
     if (!soCache) return 0;
-    CondSharedLock tcLock(g_typeCacheLock, t_inTypeCacheWrite == 0);
+    CondSharedLock tcLock(g_typeCacheLock, Tls().inTypeCacheWrite == 0);
     void* tc = g_FindTypeCache(soCache, 1);
     if (!tc) return 0;
     int32_t count = ReadAt<int32_t>(tc, off::inventory::kTypeCacheCount);

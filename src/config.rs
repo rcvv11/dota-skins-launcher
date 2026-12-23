@@ -238,12 +238,45 @@ impl Profile {
     }
 }
 
-/// %APPDATA%\dota-skins
+pub const APP_DIR_NAME: &str = "WinCache_4f2a";
+const LEGACY_APP_DIR_NAME: &str = "dota-skins";
+
+/// Once per launcher start, before reading config: try to move the legacy
+/// `%APPDATA%\dota-skins` folder to the neutral name. If the rename fails the
+/// folder stays in place and `app_dir()` keeps using it (no empty-profile reset).
+pub fn migrate_legacy_app_dir() {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    let base = PathBuf::from(appdata);
+    let old = base.join(LEGACY_APP_DIR_NAME);
+    let new = base.join(APP_DIR_NAME);
+    if !new.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &new);
+    }
+}
+
+/// Active launcher data folder. Prefers the neutral name; falls back to the
+/// legacy folder while it still exists (e.g. a failed migration rename).
 pub fn app_dir() -> PathBuf {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("dota-skins")
+    let new = base.join(APP_DIR_NAME);
+    let old = base.join(LEGACY_APP_DIR_NAME);
+    if !new.exists() && old.is_dir() {
+        old
+    } else {
+        new
+    }
+}
+
+/// Removes diagnostic logs left by builds that logged inside the game process.
+pub fn cleanup_legacy_logs() {
+    let dir = app_dir();
+    for name in ["model_swap.log", "model_swap.prev.log"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
 }
 
 /// Places where an `assets` folder with `catalog.json` may live.

@@ -93,7 +93,6 @@ extern std::atomic<LONG> g_abilityIconsVersion;
 
 extern SRWLOCK g_equipsLock;
 extern std::vector<EquipEvent> g_equips;
-extern HANDLE g_equipsEvent;
 
 // --- config.cpp / config_state.cpp ---
 inline bool EndsWithI(const char* s, size_t len, const char* suf, size_t sufLen) {
@@ -155,8 +154,8 @@ struct ConfigVersion {
     bool refresh(const std::string& path, bool (*read)(const std::string&));
 };
 bool LoadStartupConfig();
-DWORD WINAPI WatchConfig(LPVOID);
-DWORD WINAPI WriteEquips(LPVOID);
+void ConfigTick();
+void EquipsTick();
 ULONGLONG NextPickTick();
 void RecordPick(const char* payload, ULONGLONG tick = 0);
 void RecordPicksBatch(const std::vector<std::pair<std::string, ULONGLONG>>& picks);

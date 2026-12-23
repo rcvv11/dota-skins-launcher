@@ -150,11 +150,7 @@ impl Args {
 }
 
 fn default_cache_dir() -> PathBuf {
-    std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("dota-skins")
-        .join("cache")
+    crate::config::app_dir().join("cache")
 }
 
 /// Builds `catalog.json` inside `out` directly from Valve's public item schema.

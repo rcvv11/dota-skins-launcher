@@ -52,7 +52,13 @@ fn revert_preserves_original_paths_and_rejects_reserved_folders() {
     let info = f.game.join("dota/gameinfo.gi");
     let original = "SearchPaths\r\n{\r\n\tGame dota\r\n\tGame core\n\tGame other/\r\n}\r\nGame mods/test/ // dota-skins-launcher:overrides\r\n";
     fs::write(&info, original).unwrap();
-    for folder in ["dota", "core", "dota_skins_schema", "bin/win64"] {
+    for folder in [
+        "dota",
+        "core",
+        "dota_local_pack",
+        "dota_skins_schema",
+        "bin/win64",
+    ] {
         let dir = f.game.join(folder);
         assert!(mount::ensure(&f.exe, &dir).is_err());
         assert!(mount::uninstall(&f.exe, &dir).is_err());
@@ -198,6 +204,26 @@ fn schema_cleanup_preserves_unrelated_files_and_is_repeatable() {
 }
 
 #[test]
+fn schema_cleanup_handles_current_pack_folder() {
+    let f = Fixture::new();
+    let dir = f.game.join("dota_local_pack");
+    fs::create_dir(&dir).unwrap();
+    let keep = dir.join("keep.txt");
+    fs::write(&keep, b"keep").unwrap();
+    let pak = dir.join("pak01_dir.vpk");
+    let stamp = dir.join("stamp.txt");
+    crate::vpk::write_vpk(
+        &pak,
+        &[(crate::schema::SCHEMA_PATH.into(), b"test".to_vec())],
+    )
+    .unwrap();
+    fs::write(&stamp, format!("v6 {}", "a".repeat(64))).unwrap();
+    schema_mount::remove(&f.exe).unwrap();
+    assert!(!pak.exists() && !stamp.exists());
+    assert_eq!(fs::read(&keep).unwrap(), b"keep");
+}
+
+#[test]
 fn config_rollback_without_archive_preserves_custom_gsi() {
     let f = Fixture::new();
     let dir = f.game.join("dota");
@@ -206,7 +232,7 @@ fn config_rollback_without_archive_preserves_custom_gsi() {
     assert!(crate::gsi::install_cfg(&dir).unwrap());
     assert!(!crate::gsi::install_cfg(&dir).unwrap());
     crate::gsi::remove_cfg(&dir).unwrap();
-    let file = dir.join("cfg/gamestate_integration/gamestate_integration_dotaskins.cfg");
+    let file = dir.join("cfg/gamestate_integration/gamestate_integration_local.cfg");
     assert!(!file.exists());
     fs::write(&file, b"user edits").unwrap();
     assert!(crate::gsi::install_cfg(&dir).is_err());

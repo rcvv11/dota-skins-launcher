@@ -1,10 +1,10 @@
-/// Catalog-wide `(empty_slots, skip_model_combine)` entries for `dota_skins_schema`.
+/// Catalog-wide `(empty_slots, skip_model_combine)` entries for `dota_local_pack`.
 pub(crate) type SchemaLayout = (
     std::collections::HashSet<(String, String)>,
     Vec<(String, String)>,
 );
 
-/// Computes catalog-wide empty-slot stand-ins and `skip_model_combine` slots for `dota_skins_schema`.
+/// Computes catalog-wide empty-slot stand-ins and `skip_model_combine` slots for `dota_local_pack`.
 pub(crate) fn schema_layout(
     data: &crate::gamedata::GameData,
     catalog: &crate::catalog::Catalog,

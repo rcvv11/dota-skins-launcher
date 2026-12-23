@@ -21,27 +21,11 @@ struct PROCESSENTRY32W {
     szExeFile: [u16; 260],
 }
 
-#[repr(C)]
-struct MODULEENTRY32W {
-    dwSize: u32,
-    th32ModuleID: u32,
-    th32ProcessID: u32,
-    GlblcntUsage: u32,
-    ProccntUsage: u32,
-    modBaseAddr: *mut u8,
-    modBaseSize: u32,
-    hModule: isize,
-    szModule: [u16; 256],
-    szExePath: [u16; 260],
-}
-
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
     fn Process32FirstW(snap: isize, entry: *mut PROCESSENTRY32W) -> i32;
     fn Process32NextW(snap: isize, entry: *mut PROCESSENTRY32W) -> i32;
-    fn Module32FirstW(snap: isize, entry: *mut MODULEENTRY32W) -> i32;
-    fn Module32NextW(snap: isize, entry: *mut MODULEENTRY32W) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -336,9 +320,9 @@ extern "system" {
 /// Takes the launcher's named mutex for the life of the process. False when another
 static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-const INSTANCE_MUTEX_NAME: &str = "Local\\DotaSkinsLauncher";
-pub const TRAY_WINDOW_TITLE: &str = "DotaSkinsTray";
-pub const ACTIVATE_MESSAGE: &str = "DotaSkinsLauncherActivate";
+const INSTANCE_MUTEX_NAME: &str = "Local\\{5b2f9c1e-6d31-4a77-9e0f-2c8a1d4e7b63}";
+pub const TRAY_WINDOW_TITLE: &str = "Win32TraySink";
+pub const ACTIVATE_MESSAGE: &str = "Win32TraySinkActivate";
 
 pub fn register_window_message(name: &str) -> u32 {
     unsafe { RegisterWindowMessageW(wide(name).as_ptr()) }
@@ -778,60 +762,9 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
     }
 }
 
-/// Checks via a Toolhelp module snapshot whether `module_name` is loaded in `pid`.
-pub fn is_module_loaded(pid: u32, module_name: &str) -> bool {
-    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
-    const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
-    const ERROR_BAD_LENGTH: u32 = 24;
-    const INVALID_HANDLE_VALUE: isize = -1;
-    unsafe {
-        let mut snap = INVALID_HANDLE_VALUE;
-        for _ in 0..8 {
-            snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-            if snap != INVALID_HANDLE_VALUE {
-                break;
-            }
-            if GetLastError() != ERROR_BAD_LENGTH {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if snap == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut me: MODULEENTRY32W = std::mem::zeroed();
-        me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        let mut found = false;
-        if Module32FirstW(snap, &mut me) != 0 {
-            loop {
-                let len = me
-                    .szModule
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(me.szModule.len());
-                let name = String::from_utf16_lossy(&me.szModule[..len]);
-                if name.eq_ignore_ascii_case(module_name) {
-                    found = true;
-                    break;
-                }
-                if Module32NextW(snap, &mut me) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        found
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{quote_win_arg, utf16_until_nul, MODULEENTRY32W};
-
-    #[test]
-    fn module_entry_layout_matches_win64() {
-        assert_eq!(std::mem::size_of::<MODULEENTRY32W>(), 1080);
-    }
+    use super::{quote_win_arg, utf16_until_nul};
 
     #[test]
     fn utf16_until_nul_stops_at_nul_or_end() {

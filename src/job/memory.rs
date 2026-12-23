@@ -153,8 +153,8 @@ pub(super) fn apply_memory_extras(
 fn schema_failure(plan: &Plan, build: &mut JobBuild, e: String) -> Result<(), String> {
     if crate::schema_mount::is_mounted(&plan.dota_exe) {
         return Err(crate::trf!(
-            "Не удалось обновить таблицу предметов (dota_skins_schema): {e}",
-            "Failed to refresh the item table (dota_skins_schema): {e}"
+            "Не удалось обновить таблицу предметов (dota_local_pack): {e}",
+            "Failed to refresh the item table (dota_local_pack): {e}"
         ));
     }
     for pick in &plan.schema_picks {
@@ -226,8 +226,8 @@ pub(super) fn finish_memory_mode(
             crate::picks::trace(&format!("  deferred schema_mount::apply failed: {e}"));
             if crate::schema_mount::is_mounted(&plan.dota_exe) {
                 return Err(crate::trf!(
-                    "Не удалось обновить таблицу предметов (dota_skins_schema): {e}",
-                    "Failed to refresh the item table (dota_skins_schema): {e}"
+                    "Не удалось обновить таблицу предметов (dota_local_pack): {e}",
+                    "Failed to refresh the item table (dota_local_pack): {e}"
                 ));
             }
             msg.push_str(&crate::trf!(

@@ -91,7 +91,7 @@ void ReleaseCpuMeshBindings() {
 
 void* CpuMeshBinding(const std::string& model) {
     if (!g_SetResourceName || !g_BlockingLoad || !g_ResourceSystem) return nullptr;
-    std::string own = std::string(kOwnPrefix) + model;
+    std::string own = OwnPrefix() + model;
     ResourceName name;
     if (!g_SetResourceName(&name, own.c_str())) return nullptr;
     auto it = g_cpuMeshBindings.find(model);
@@ -107,7 +107,7 @@ void* CpuMeshBinding(const std::string& model) {
     if (rt != g_cpuMeshRetry.end() && now - rt->second < 5000) return nullptr;
     void* binding = nullptr;
     {
-        ScopedBoolGuard jitGuard(t_inJitLoad);
+        ScopedBoolGuard jitGuard(Tls().inJitLoad);
         binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     }
     if (!binding || ResourceStatus(g_ResourceSystem, &name) != kResourceResident || !ModelHasCpuMesh(binding)) {
@@ -130,12 +130,18 @@ const std::vector<ItemHost>& CurrentItemHosts() {
     return g_hosts;
 }
 
-DWORD WINAPI ResolveItemHosts(LPVOID) {
-    HMODULE cl = WaitForModule("client.dll", 120000);
+bool ResolveItemHosts() {
+    HMODULE cl = GetModuleHandleA(OBF_LIT("client.dll").c_str());
+    if (!cl) return false;
+    static std::atomic<int> attempt{0};
+    if (attempt.exchange(1, std::memory_order_acq_rel) != 0) {
+        return g_itemHostsReady.load(std::memory_order_acquire) != 0;
+    }
     Section text{}, rdata{}, data{};
-    if (!cl || !ModuleSection(cl, ".text", text) || !ModuleSection(cl, ".rdata", rdata) || !ModuleSection(cl, ".data", data)) {
+    if (!ModuleSection(cl, ".text", text) || !ModuleSection(cl, ".rdata", rdata) || !ModuleSection(cl, ".data", data)) {
         Log("[-] Item models: client.dll sections not found");
-        return 1;
+        attempt.store(0, std::memory_order_release);
+        return false;
     }
     ItemHostOffsets o;
     SchemaField want[] = {
@@ -217,10 +223,10 @@ DWORD WINAPI ResolveItemHosts(LPVOID) {
     // the function asserting "CSkeletonInstance::SetModel"
     g_SkeletonSetModel = (SkeletonSetModelFn)FunctionStart(FindRipRef(text, FindString(rdata, "CSkeletonInstance::SetModel")));
     Log("[%c] Live models: CSkeletonInstance::SetModel %p", g_SkeletonSetModel ? '+' : '-', (void*)g_SkeletonSetModel);
-    if (!ok) return 1;
+    if (!ok) return false;
     // Publish after all Resolve* calls have populated shared offsets and hooks.
     g_itemHostsReady.store(1, std::memory_order_release);
-    return 0;
+    return true;
 }
 
 // a scan at most every 200 ms (both loops tick)
@@ -319,11 +325,11 @@ void MaybeSendItemHosts(int kind) {
     if (!sendHosts && !sendGems) return;
     if (sendHosts) {
         g_itemHostsSent[kind] = js;
-        RunDynamicScript(panel, "hosts", "if (typeof DSLSetItemHosts === 'function') DSLSetItemHosts(" + js + ");");
+        RunDynamicScript(panel, "hosts", OBF_LIT("if (typeof " UI_ID(SetItemHosts) " === 'function') " UI_ID(SetItemHosts) "(") + js + OBF_LIT(");"));
     }
     if (sendGems) {
         g_entityGemsSent[kind] = gemsJs;
-        RunDynamicScript(panel, "entity_gems", "if (typeof DSLSetEntityGems === 'function') DSLSetEntityGems(" + gemsJs + ");");
+        RunDynamicScript(panel, "entity_gems", OBF_LIT("if (typeof " UI_ID(SetEntityGems) " === 'function') " UI_ID(SetEntityGems) "(") + gemsJs + OBF_LIT(");"));
     }
     InvalidateTickScan();
 }

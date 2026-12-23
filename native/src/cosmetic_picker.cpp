@@ -115,12 +115,12 @@ void HookedUpdateOwnedClasses(void* card) {
     if (!panel) return;
     if (!g_symDslVirtual) {
         uint16_t sym = 0;
-        g_MakePanoramaSymbol(&sym, "DSLVirtual");
+        g_MakePanoramaSymbol(&sym, OBF_LIT(UI_ID(Virtual)).c_str());
         g_symDslVirtual = sym;
     }
     if (!g_symOwned) {
         uint16_t sym = 0;
-        g_MakePanoramaSymbol(&sym, "Owned");
+        g_MakePanoramaSymbol(&sym, OBF_LIT("Owned").c_str());
         g_symOwned = sym;
     }
     int32_t setsCount = ReadAt<int32_t>(p, 0x1D0);
@@ -262,7 +262,7 @@ void ResolveCosmeticPicker(const Section& text, const Section& rdata) {
         0x80, 0xB9, 0xCD, 0x00, 0x00, 0x00, 0x00,
     };
     uint8_t* cardLoadout = nullptr;
-    uint8_t* lcRef = FindRipRef(text, FindString(rdata, "DOTALoadoutChanged"));
+    uint8_t* lcRef = FindRipRef(text, FindString(rdata, OBF_LIT("DOTALoadoutChanged").c_str()));
     uint8_t* lcEvtVar = nullptr;
     if (lcRef && inText(lcRef, 32 + 7)) {
         for (uint8_t* p = lcRef; p < lcRef + 32; p++) {

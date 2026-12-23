@@ -48,7 +48,7 @@ struct PersonaSlot {
 };
 struct PersonaTable { std::unordered_map<int, std::vector<PersonaSlot>> heroes; };
 static SRWLOCK g_personaTableLock = SRWLOCK_INIT;
-static std::shared_ptr<const PersonaTable> g_personaTable;
+static const PersonaTable* g_personaTable = nullptr;
 
 static bool ResolveLoadoutOverride(int hero, int slot, int wornDef, bool haveWornDef,
                                    void*& outView, int& outDef, int& outStyle, bool& outNeedsWornDef) {
@@ -77,7 +77,7 @@ static bool ResolveLoadoutOverride(int hero, int slot, int wornDef, bool haveWor
         }
     }
     SharedLock tableLock(g_personaTableLock);
-    const PersonaTable* t = g_personaTable.get();
+    const PersonaTable* t = g_personaTable;
     if (!t) return false;
     auto it = t->heroes.find(hero);
     if (it == t->heroes.end()) return false;
@@ -208,7 +208,7 @@ static bool ResolveOverrideStyleForDef(int heroId, int def, uint8_t& outStyle) {
         }
     }
     SharedLock tableLock(g_personaTableLock);
-    const PersonaTable* t = g_personaTable.get();
+    const PersonaTable* t = g_personaTable;
     if (!t) return false;
     auto it = t->heroes.find(heroId);
     if (it == t->heroes.end()) return false;
@@ -368,21 +368,23 @@ void MaybeSendQuick(int kind, bool refresh) {
     g_quickSent[kind] = g_quickVersion;
     if (g_quickHeroesSent[kind] != heroes) {
         g_quickHeroesSent[kind] = heroes;
-        RunDynamicScript(panel, "quick", "if (typeof DSLSetQuickHeroes === 'function') DSLSetQuickHeroes(" + heroes + ");");
+        RunDynamicScript(panel, "quick", OBF_LIT("if (typeof " UI_ID(SetQuickHeroes) " === 'function') " UI_ID(SetQuickHeroes) "(") + heroes + OBF_LIT(");"));
     }
     if (refresh) {
-        const char* refreshScript = rebuild
-            ? "$.Schedule(0, function () { if (typeof DSLClearGlows === 'function') DSLClearGlows(); if (typeof DSLRefresh === 'function') DSLRefresh(false); });"
-            : "$.Schedule(0, function () { if (typeof DSLClearGlows === 'function') DSLClearGlows(); if (typeof DSLRefresh === 'function') DSLRefresh(true); });";
-        const char* refreshName = rebuild ? "dota_skins_quick_refresh_hard.js" : "dota_skins_quick_refresh_soft.js";
-        ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, refreshScript, refreshName, 0);
+        const std::string refreshScript = rebuild
+            ? OBF_LIT("$.Schedule(0, function () { if (typeof " UI_ID(ClearGlows) " === 'function') " UI_ID(ClearGlows) "(); if (typeof " UI_ID(Refresh) " === 'function') " UI_ID(Refresh) "(false); });")
+            : OBF_LIT("$.Schedule(0, function () { if (typeof " UI_ID(ClearGlows) " === 'function') " UI_ID(ClearGlows) "(); if (typeof " UI_ID(Refresh) " === 'function') " UI_ID(Refresh) "(true); });");
+        const std::string refreshName = rebuild ? OBF_LIT(UI_JSN("quick_refresh_hard.js")) : OBF_LIT(UI_JSN("quick_refresh_soft.js"));
+        ScopedBoolGuard scriptGuard(Tls().inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, refreshScript.c_str(), refreshName.c_str(), 0);
     }
 }
 
 static bool ReconcileQuick(const std::vector<WearItem>& loadout, const PersonaTable* table, ULONGLONG appliedAt = 0,
-                           bool* outAcknowledged = nullptr) {
+                           bool* outAcknowledged = nullptr, bool* outDeferredClear = nullptr,
+                           bool* outOnlyPresetGlows = nullptr) {
     bool changed = false, acknowledged = false, timedOut = false;
+    if (outDeferredClear) *outDeferredClear = false;
     ULONGLONG now = GetTickCount64();
     {
         UniqueLock lock(g_quickLock);
@@ -411,7 +413,13 @@ static bool ReconcileQuick(const std::vector<WearItem>& loadout, const PersonaTa
     }
     if (changed) {
         InvalidateEquippedSetCache();
-        ClearQuickParticles(acknowledged && !timedOut);
+        const bool onlyPresetGlows = acknowledged && !timedOut;
+        if (outDeferredClear) {
+            *outDeferredClear = true;
+            if (outOnlyPresetGlows) *outOnlyPresetGlows = onlyPresetGlows;
+        } else {
+            ClearQuickParticles(onlyPresetGlows);
+        }
     }
     if (outAcknowledged) *outAcknowledged = acknowledged;
     if (acknowledged) g_refreshPending.store(0, std::memory_order_release);
@@ -587,7 +595,7 @@ void PersonaTick(int kind) {
     built = v;
     if (!g_inMenu) PreloadPersonaModels();
     const PersonaPresetSnapshot snap = SnapshotPersonaPreset();
-    auto table = std::make_shared<PersonaTable>();
+    std::unique_ptr<PersonaTable> table(new PersonaTable());
     const int personaType = SlotTypeOf("persona_selector");
     for (const auto& d : snap.activePersonas) {
         int slot = SlotIndexOf(d.hero, personaType);
@@ -649,16 +657,25 @@ void PersonaTick(int kind) {
             sent = on;
         }
     }
-    std::shared_ptr<const PersonaTable> oldTable;
+    std::unique_ptr<const PersonaTable> oldTable;
     {
         UniqueLock tableLock(g_personaTableLock);
-        oldTable = std::move(g_personaTable);
-        g_personaTable = table;
+        oldTable.reset(g_personaTable);
+        g_personaTable = table.release();
     }
     oldTable.reset();
     InvalidateEquippedSetCache();
     bool acknowledged = false;
-    ReconcileQuick(snap.allLoadout, table.get(), snap.appliedAt, &acknowledged);
+    bool clearQuick = false;
+    bool onlyPresetGlows = false;
+    {
+        // Keep the current published table alive while ReconcileQuick inspects it.
+        SharedLock tableKeep(g_personaTableLock);
+        ReconcileQuick(snap.allLoadout, g_personaTable, snap.appliedAt, &acknowledged, &clearQuick,
+                       &onlyPresetGlows);
+    }
+    // Engine particle teardown runs after g_personaTableLock is released.
+    if (clearQuick) ClearQuickParticles(onlyPresetGlows);
     bool quickPending = false;
     {
         SharedLock lock(g_quickLock);
@@ -683,20 +700,20 @@ void PersonaTick(int kind) {
     const bool wantClear = lookChanged || !acknowledged;
     const bool wantLoadout = lookChanged || globalChanged || (!acknowledged && !quickPending && (g_inMenu || g_preGame));
     if (wantClear || wantLoadout) {
-        const char* actionScript = nullptr;
-        const char* actionName = nullptr;
+        std::string actionScript;
+        std::string actionName;
         if (wantClear && wantLoadout) {
-            actionScript = "if (typeof DSLClearGlows === 'function') DSLClearGlows();$.DispatchEvent('DOTALoadoutChanged');";
-            actionName = "dota_skins_persona_clear_loadout.js";
+            actionScript = OBF_LIT("if (typeof " UI_ID(ClearGlows) " === 'function') " UI_ID(ClearGlows) "();$.DispatchEvent('DOTALoadoutChanged');");
+            actionName = OBF_LIT(UI_JSN("persona_clear_loadout.js"));
         } else if (wantClear) {
-            actionScript = "if (typeof DSLClearGlows === 'function') DSLClearGlows();";
-            actionName = "dota_skins_persona_clear.js";
+            actionScript = OBF_LIT("if (typeof " UI_ID(ClearGlows) " === 'function') " UI_ID(ClearGlows) "();");
+            actionName = OBF_LIT(UI_JSN("persona_clear.js"));
         } else {
-            actionScript = "$.DispatchEvent('DOTALoadoutChanged');";
-            actionName = "dota_skins_persona_loadout.js";
+            actionScript = OBF_LIT("$.DispatchEvent('DOTALoadoutChanged');");
+            actionName = OBF_LIT(UI_JSN("persona_loadout.js"));
         }
-        ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, actionScript, actionName, 0);
+        ScopedBoolGuard scriptGuard(Tls().inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, actionScript.c_str(), actionName.c_str(), 0);
     }
 }
 

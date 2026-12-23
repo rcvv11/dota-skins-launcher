@@ -11,6 +11,11 @@ void* g_dslOrigLogDirect = nullptr;
 }  // namespace dsl
 
 // Win64 SEH-annotated thunks preserving RCX..R9, XMM0..XMM3, and arbitrary stack varargs.
+// The unmangled tier0!LoggingSystem_LogDirect export (verified against the
+// installed Dota 2 tier0.dll) is 3-arg: (channel, severity, msg) in RCX/RDX/R8.
+// The 4-arg overloads that carry LoggingRareOptions_t/Color in R8 and the string
+// in R9 are mangled C++ symbols, and the launcher only hooks the plain export.
+// The generic logger takes (channel, severity, fmt, ...) in RCX/RDX/R8/R9.
 // Canonical prologues (.seh_stackalloc 0x68 + .seh_endprologue) and epilogues (addq $0x68, %rsp
 // immediately before ret / tail-jmp) keep RtlVirtualUnwind valid across C++ callbacks.
 __asm__(
@@ -101,7 +106,7 @@ __asm__(
     "movaps %xmm1, 0x30(%rsp)\n\t"
     "movaps %xmm2, 0x40(%rsp)\n\t"
     "movaps %xmm3, 0x50(%rsp)\n\t"
-    "movq %r9, %rcx\n\t"
+    "movq %r8, %rcx\n\t"
     "call DslTryInterceptDirect\n\t"
     "movaps 0x20(%rsp), %xmm0\n\t"
     "movaps 0x30(%rsp), %xmm1\n\t"

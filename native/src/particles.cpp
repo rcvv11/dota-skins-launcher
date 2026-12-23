@@ -47,7 +47,6 @@ std::atomic<LONG> g_particlesReady{0};
 struct QuickParticle { void* manager; int32_t index; EntityRef owner; std::string name; };
 std::vector<QuickParticle> g_quickParticles;
 
-thread_local bool t_inOurParticle = false;
 
 // CGameParticleManager::vtable+0x48 (binding-based particle creation).
 using CreateParticleByBindingFn = void (*)(void* mgr, int32_t idx, void* binding, ParticleDesc* desc);
@@ -68,7 +67,7 @@ LONG g_matchFxGemVersion = -1;
 // --- Strategy-phase resident .vpcf binding redirect table ---
 struct MatchBindingSwap {
     void* target = nullptr;
-    bool onlyMine = false;  // true for kNullParticle removals so another player's hero keeps its ambient
+    bool onlyMine = false;  // true for NullParticle() removals so another player's hero keeps its ambient
 };
 Locked<std::unordered_map<void*, MatchBindingSwap>> g_matchBindingSwaps;
 std::map<std::string, void*> g_matchParticleBindings;  // main thread only
@@ -80,7 +79,7 @@ ULONGLONG g_matchParticlesRetryAt = 0;
 
 void HookedCreateParticleByBinding(void* mgr, int32_t idx, void* binding, ParticleDesc* desc) {
     void* heldRepl = nullptr;
-    if (binding && !g_inMenu && !t_inOurParticle) {
+    if (binding && !g_inMenu && !Tls().inOurParticle) {
         heldRepl = MatchParticleBindingSwap(binding, desc ? desc->entity : nullptr);
         if (heldRepl) binding = heldRepl;
     }
@@ -185,7 +184,7 @@ void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
         {
             SharedLock lock(g_rulesLock);
             const std::string* replacement = RuleFor(*g_rules, name);
-            empty = replacement && *replacement == "particles/error/null.vpcf";
+            empty = replacement && *replacement == NullParticle();
         }
         bool glow = false;
         bool quickGlow = QuickAsset(name);
@@ -215,7 +214,7 @@ void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 return;
             }
             {
-                ScopedBoolGuard particleGuard(t_inOurParticle);
+                ScopedBoolGuard particleGuard(Tls().inOurParticle);
                 g_OrigCreateParticle(mgr, out, desc);
             }
             if (out && *out >= 0 && EntityRefCurrent(owner)) {
@@ -243,7 +242,7 @@ void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 mine = g_inMenu || index >= 0x4000 || IsLocalHeroNpc(holder, index);
             }
             if (mine && (empty || !g_inMenu)) {
-                if (CurrentUiState() == kUiLoading || (!g_inMenu && !g_blankWorldReady) || !ResourceResidentNow(kNullParticle)) {
+                if (CurrentUiState() == kUiLoading || (!g_inMenu && !g_blankWorldReady) || !ResourceResidentNow(NullParticle())) {
                     if (out) *out = -1;
                     return;
                 }
@@ -251,7 +250,7 @@ void HookedCreateParticle(void* mgr, int32_t* out, ParticleDesc* desc) {
                 if (told.Write()->Insert(name)) Log("[*] The game's own %s on your hero: made empty (%s)",
                     name.c_str(), empty ? "removed by the preset" : "ours shows");
                 ParticleDesc blank = *desc;
-                blank.name = kNullParticle;
+                blank.name = NullParticle().c_str();
                 g_OrigCreateParticle(mgr, out, &blank);
                 return;
             } else if (mine) {
@@ -286,7 +285,7 @@ int32_t CreateGlow(void* mgr, const std::string& fx, const ModelRef& host, const
     if (!ModelRefCurrent(host) || (parent.entity.ent && !ModelRefCurrent(parent))) return -1;
     int32_t out = -1;
     {
-        ScopedBoolGuard particleGuard(t_inOurParticle);
+        ScopedBoolGuard particleGuard(Tls().inOurParticle);
         g_CreateParticle(mgr, &out, &d);
     }
     if (out < 0) return -1;
@@ -428,7 +427,7 @@ void* MatchParticleBinding(const std::string& path, bool& loadedNew, bool& defer
     }
     void* binding = nullptr;
     {
-        ScopedBoolGuard jitGuard(t_inJitLoad);
+        ScopedBoolGuard jitGuard(Tls().inJitLoad);
         binding = g_BlockingLoad(g_ResourceSystem, &name, 0);
     }
     bool resident = binding && ResourceStatus(g_ResourceSystem, &name) == kResourceResident &&
@@ -566,7 +565,7 @@ void MatchGlowTick() {
     const std::vector<ItemHost> hosts = CurrentItemHosts();  // resource callbacks may trigger another scan
     void* mgr = g_ParticleMgr();
     if (!mgr) return;
-    g_blankWorldReady.store(LoadNow(kNullParticle) ? 1 : 0, std::memory_order_release);
+    g_blankWorldReady.store(LoadNow(NullParticle()) ? 1 : 0, std::memory_order_release);
     std::vector<GlowDef> defs;
     LONG version = 0;
     {
@@ -665,7 +664,7 @@ void ReleaseMatchParticleBindings() {
 
 // Returns a retained CResourceBinding* (caller releases via SafeDecrementRefCount) or nullptr.
 void* MatchParticleBindingSwap(void* binding, void* entity) {
-    if (!binding || g_inMenu || t_inOurParticle) return nullptr;
+    if (!binding || g_inMenu || Tls().inOurParticle) return nullptr;
     MatchBindingSwap swap{};
     void* retained = nullptr;
     {
@@ -724,7 +723,7 @@ void MatchParticlePreloadTick() {
             const std::string* to = RuleFor(*g_rules, orig);
             if (!to || to->empty()) continue;
             activeOrigs.insert(orig);
-            bool targetHasRule = (*to != kNullParticle) && (RuleFor(*g_rules, *to) != nullptr);
+            bool targetHasRule = (*to != NullParticle()) && (RuleFor(*g_rules, *to) != nullptr);
             bool accountRule = IsAccountRule(*g_rules, orig, to);
             desired.push_back({orig, *to, targetHasRule, accountRule});
         }
@@ -752,16 +751,16 @@ void MatchParticlePreloadTick() {
         void* origBinding = residentBindingOf(d.orig);
         if (!origBinding) continue;  // not resident yet; InitForFileRead will swap when loaded
         std::string loadPath = d.target;
-        if (d.target != kNullParticle && d.target.compare(0, kOwnPrefixLen, kOwnPrefix) != 0) {
+        if (d.target != NullParticle() && d.target.compare(0, kOwnPrefixLen, OwnPrefix()) != 0) {
             auto tHeld = loadedAs.find(d.target);
             bool targetStale = (tHeld != loadedAs.end() && tHeld->second != d.target);
-            if (targetStale || d.targetHasRule) loadPath = kOwnPrefix + d.target;
+            if (targetStale || d.targetHasRule) loadPath = OwnPrefix() + d.target;
         }
         bool loadedNew = false;
         void* replBinding = MatchParticleBinding(loadPath, loadedNew, deferred);
         if (loadedNew) loadedCount++;
         if (replBinding && replBinding != origBinding)
-            swaps[origBinding] = {replBinding, d.target == kNullParticle && d.isAccountRule};
+            swaps[origBinding] = {replBinding, d.target == NullParticle() && d.isAccountRule};
     }
 
     for (const auto& kv : loadedAs) {
@@ -770,7 +769,7 @@ void MatchParticlePreloadTick() {
         void* origBinding = residentBindingOf(kv.first);
         if (!origBinding) continue;
         bool loadedNew = false;
-        void* ownBinding = MatchParticleBinding(kOwnPrefix + kv.first, loadedNew, deferred);
+        void* ownBinding = MatchParticleBinding(OwnPrefix() + kv.first, loadedNew, deferred);
         if (loadedNew) loadedCount++;
         if (ownBinding && ownBinding != origBinding)
             swaps[origBinding] = {ownBinding, false};

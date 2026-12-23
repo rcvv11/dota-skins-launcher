@@ -217,7 +217,7 @@ void MaybeRefreshAbilityIcons(int kind) {
     g_abilityIconsRefreshedVer = abVer;
     g_abilityIconsRefreshedQuick = qVer;
     g_abilityIconsRefreshedPersona = pVer;
-    static const char kScript[] =
+    static const std::string kScript = OBF_LIT(
         "(function(){try{"
         "var r=$.GetContextPanel();while(r&&r.GetParent&&r.GetParent())r=r.GetParent();"
         "if(!r)return;"
@@ -229,10 +229,10 @@ void MaybeRefreshAbilityIcons(int kind) {
         "var n=p.GetChildCount?p.GetChildCount():0;"
         "for(var k=0;k<n;k++)stack.push(p.GetChild(k));"
         "}"
-        "}catch(e){}})();";
+        "}catch(e){}})();");
     {
-        ScopedBoolGuard scriptGuard(t_inOurScript);
-        g_OrigRunScript(g_uiEngine, panel, kScript, "dota_skins_abicons.js", 0);
+        ScopedBoolGuard scriptGuard(Tls().inOurScript);
+        g_OrigRunScript(g_uiEngine, panel, kScript.c_str(), OBF_LIT(UI_JSN("abicons.js")).c_str(), 0);
     }
 }
 

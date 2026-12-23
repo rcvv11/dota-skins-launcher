@@ -26,6 +26,7 @@ mod icons;
 mod inject;
 mod job;
 mod kv3;
+mod manual_map;
 mod math;
 mod mount;
 mod owned;
@@ -114,8 +115,10 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    config::migrate_legacy_app_dir();
     let initial_config = config::load_config();
     i18n::set(&initial_config.language);
+    config::cleanup_legacy_logs();
 
     if let Err(err) = update::cleanup_old_files() {
         rfd::MessageDialog::new()
@@ -139,7 +142,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "dota-skins-launcher",
+        "Dota Skins Launcher",
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::LauncherApp::new(

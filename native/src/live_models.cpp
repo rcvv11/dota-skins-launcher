@@ -78,7 +78,7 @@ const std::string* WearableModelFor(const Rules& rules, const uint8_t* ent) {
         g_personaShownNpcs.count(g_localNpc)) return nullptr;
     auto hero = rules.wearableModels.find(g_localNpc);
     if (hero == rules.wearableModels.end()) return nullptr;
-    thread_local std::unordered_map<const void*, bool> wearables;
+    auto& wearables = Tls().wearables;
     if (!IsA(ent, ".?AVC_DOTAWearableItem@@", wearables)) return nullptr;
     const uint8_t* definition = ent + g_attrManagerOffset + g_attrItemOffset + g_viewDefOffset;
     if (!PlausiblePtr(definition)) return nullptr;
@@ -151,7 +151,7 @@ void PreloadPersonaModels() {
 }
 
 bool IsLocalHeroNpc(const uint8_t* ent, int index) {
-    thread_local std::unordered_map<const void*, bool> npcs;
+    auto& npcs = Tls().npcs;
     if (!ent) return false;
     if (g_heroIndex > 0 && index == g_heroIndex) return true;
     if (g_localNpc.empty() || !IsA(ent, ".?AVC_DOTA_BaseNPC@@", npcs)) return false;
@@ -183,8 +183,8 @@ void LiveModelTick() {
     std::set<uint32_t> seen;
     std::vector<EntityRef> originals;  // bodies made with a persona's model: shown with their pieces
     std::vector<EntityRef> unhide;     // pieces merged into a body put on live since
-    thread_local std::unordered_map<const void*, bool> npcs;
-    thread_local std::unordered_map<const void*, bool> wearables;
+    auto& npcs = Tls().npcs;
+    auto& wearables = Tls().wearables;
     std::set<std::string> baseNoMerge;
     {
         SharedLock lock(g_personaLock);

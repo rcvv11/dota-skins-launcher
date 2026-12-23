@@ -22,7 +22,7 @@ pub struct Pick {
 /// item without a restart.
 pub fn placeholder(npc: &str, slot: &str) -> String {
     format!(
-        "models/items/dota_skins_slots/{}/{}.vmdl",
+        "models/items/slot_proxy/{}/{}.vmdl",
         npc.to_ascii_lowercase(),
         slot.to_ascii_lowercase()
     )

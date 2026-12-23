@@ -5,8 +5,7 @@
 namespace dsl {
 
 extern void* g_ResourceSystem;
-inline constexpr char kOwnPrefix[] = "dsl_own/";
-inline constexpr size_t kOwnPrefixLen = sizeof(kOwnPrefix) - 1;
+inline constexpr size_t kOwnPrefixLen = sizeof(UI_RES_PFX) - 1;
 
 // --- resources.cpp ---
 struct ResourceName {
@@ -42,7 +41,6 @@ extern std::atomic<DWORD> g_mainThread;
 extern BlockingLoadFn g_BlockingLoad;
 extern SetResourceNameFn g_SetResourceName;
 extern FindOrRegisterFn g_OrigFindOrRegister;
-extern thread_local bool t_inJitLoad;
 bool IsSwappableResource(const char* name);
 bool ResourceResidentNow(const std::string& resource);
 bool PreloadsDone();

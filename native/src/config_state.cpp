@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
 
 namespace dsl {
 
@@ -95,15 +94,15 @@ std::atomic<LONG> g_abilityIconsVersion{0};
 
 SRWLOCK g_equipsLock = SRWLOCK_INIT;
 std::vector<EquipEvent> g_equips;
-HANDLE g_equipsEvent = nullptr;
 
 namespace {
 
 Locked<std::set<std::string>> g_internedAbilityIcons;
 ULONGLONG g_quickRequestAfter = GetTickCount64();
 
-// Initialized before the watcher starts, then owned exclusively by the watcher.
-ConfigVersion catalogVersion, configVersion;
+// Owned exclusively by the hook-driven scheduler (ConfigTick), serialized by SchedulerTick.
+ConfigVersion catalogVersion, configVersion, requestsVersion;
+std::atomic<bool> g_equipsDirty{false};
 
 constexpr size_t kMaxEquipHistory = 64;
 
@@ -199,7 +198,7 @@ bool QuickAsset(const std::string& path) {
     if (!g_inMenu && !g_preGame) return false;
     SharedLock lock(g_quickLock);
     std::string_view sv(path);
-    ConsumePrefix(sv, "dsl_own/");
+    ConsumePrefix(sv, OwnPrefix());
     return g_quickAssets.count(std::string(sv)) > 0;
 }
 
@@ -223,17 +222,14 @@ void RebuildQuickAssets() {
 bool LoadQuickCatalog(const std::string& path) {
     std::string content;
     if (!ReadFileUtf8(path, content)) return false;
-    std::istringstream file(content);
     std::unordered_map<int, std::vector<QuickDef>> defs;
     std::unordered_map<int, std::set<std::string>> heroKeys;
     std::map<std::pair<int, int>, std::unordered_map<std::string, std::string>> abilityIcons;
     std::map<std::pair<int, std::string>, std::set<std::string>> slotAbilities;
 
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    ForEachLine(content, [&](const std::string& line) {
         auto f = Split(line, '|');
-        if (f.empty()) continue;
+        if (f.empty()) return;
         if (f[0] == "quickhero" && f.size() >= 3) {
             int hero = atoi(f[1].c_str());
             if (hero > 0 && !f[2].empty()) heroKeys[hero].insert(HeroKey(f[2]));
@@ -262,7 +258,7 @@ bool LoadQuickCatalog(const std::string& path) {
                 defs[d.def].push_back(std::move(d));
             }
         }
-    }
+    });
     if (defs.empty()) return false;
 
     const size_t defCount = defs.size();
@@ -284,29 +280,26 @@ bool LoadQuickRequests(const std::string& path) {
     std::string content;
     if (!ReadFileUtf8(path, content)) return false;
     static std::set<std::string> seenAtLast;
-    std::istringstream file(content);
     std::vector<QuickRequest> requests;
     ULONGLONG latest = g_quickRequestAfter;
     std::set<std::string> nextSeen = seenAtLast;
     const ULONGLONG now = GetTickCount64();
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    ForEachLine(content, [&](const std::string& line) {
         size_t bar = line.find('|');
-        if (bar == std::string::npos) continue;
+        if (bar == std::string::npos) return;
         ULONGLONG at = strtoull(line.c_str(), nullptr, 10);
-        if (at < g_quickRequestAfter || at > now || now - at >= 15000) continue;
+        if (at < g_quickRequestAfter || at > now || now - at >= 15000) return;
         std::string payload = line.substr(bar + 1);
-        if (at == g_quickRequestAfter && seenAtLast.count(payload) > 0) continue;
+        if (at == g_quickRequestAfter && seenAtLast.count(payload) > 0) return;
         if (at > latest) {
             latest = at;
             nextSeen.clear();
             nextSeen.insert(payload);
         } else if (at == latest) {
-            if (!nextSeen.insert(payload).second) continue;
+            if (!nextSeen.insert(payload).second) return;
         }
         requests.push_back({at, std::move(payload)});
-    }
+    });
     if (!requests.empty()) {
         UniqueLock lock(g_quickLock);
         g_quickRequests.insert(g_quickRequests.end(), requests.begin(), requests.end());
@@ -530,64 +523,31 @@ bool ConfigVersion::refresh(const std::string& path, bool (*read)(const std::str
     return true;
 }
 
+namespace {
+const std::string& CatalogFileName() {
+    static const std::string name = OBF_LIT("equip_catalog.cfg");
+    return name;
+}
+const std::string& RequestsFileName() {
+    static const std::string name = OBF_LIT("quick_picks.cfg");
+    return name;
+}
+const std::string& ConfigFileName() {
+    static const std::string name = OBF_LIT("model_swap.cfg");
+    return name;
+}
+}  // namespace
+
 bool LoadStartupConfig() {
-    catalogVersion.refresh(g_appDir + "equip_catalog.cfg", LoadQuickCatalog);
-    return configVersion.refresh(g_appDir + "model_swap.cfg", LoadConfig);
+    catalogVersion.refresh(g_appDir + CatalogFileName(), LoadQuickCatalog);
+    return configVersion.refresh(g_appDir + ConfigFileName(), LoadConfig);
 }
 
-DWORD WINAPI WatchConfig(LPVOID) {
-    const std::string cfg = g_appDir + "model_swap.cfg";
-    const std::string catalog = g_appDir + "equip_catalog.cfg";
-    const std::string requests = g_appDir + "quick_picks.cfg";
-
-    ConfigVersion requestsVersion;
-
-    std::wstring wideDir = Utf8ToWide(g_appDir);
-    auto openDirWatch = [&]() -> HANDLE {
-        return wideDir.empty() ? INVALID_HANDLE_VALUE
-                               : FindFirstChangeNotificationW(
-                                     wideDir.c_str(), FALSE,
-                                     FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
-    };
-    HANDLE dirWatch = openDirWatch();
-    ULONGLONG lastReopenAt = 0;
-
-    while (true) {
-        if (dirWatch != INVALID_HANDLE_VALUE && g_shutdownEvent) {
-            HANDLE handles[2] = {g_shutdownEvent, dirWatch};
-            DWORD w = WaitForMultipleObjects(2, handles, FALSE, 500);
-            if (w == WAIT_OBJECT_0) break;
-            if (w == WAIT_OBJECT_0 + 1) {
-                if (!FindNextChangeNotification(dirWatch)) {
-                    FindCloseChangeNotification(dirWatch);
-                    dirWatch = INVALID_HANDLE_VALUE;
-                    Sleep(250);
-                } else {
-                    Sleep(10);  // coalesce atomic temp-file rename
-                }
-            } else if (w == WAIT_FAILED) {
-                FindCloseChangeNotification(dirWatch);
-                dirWatch = INVALID_HANDLE_VALUE;
-                Sleep(250);
-            }
-        } else if (g_shutdownEvent) {
-            if (WaitForSingleObject(g_shutdownEvent, 100) == WAIT_OBJECT_0) break;
-            const ULONGLONG now = GetTickCount64();
-            if (!wideDir.empty() && now - lastReopenAt >= 3000) {
-                lastReopenAt = now;
-                dirWatch = openDirWatch();
-            }
-        } else {
-            Sleep(100);
-        }
-
-        catalogVersion.refresh(catalog, LoadQuickCatalog);
-        requestsVersion.refresh(requests, LoadQuickRequests);
-        configVersion.refresh(cfg, LoadConfig);
-    }
-
-    if (dirWatch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(dirWatch);
-    return 0;
+// Polled from SchedulerTick (no background thread or directory-watch handle).
+void ConfigTick() {
+    catalogVersion.refresh(g_appDir + CatalogFileName(), LoadQuickCatalog);
+    requestsVersion.refresh(g_appDir + RequestsFileName(), LoadQuickRequests);
+    configVersion.refresh(g_appDir + ConfigFileName(), LoadConfig);
 }
 
 ULONGLONG NextPickTick() {
@@ -606,7 +566,7 @@ void RecordPick(const char* payload, ULONGLONG tick) {
         UniqueLock lock(g_equipsLock);
         AppendPickLocked(payload, tick);
     }
-    if (g_equipsEvent) SetEvent(g_equipsEvent);
+    g_equipsDirty.store(true, std::memory_order_release);
 }
 
 void RecordPicksBatch(const std::vector<std::pair<std::string, ULONGLONG>>& picks) {
@@ -617,44 +577,32 @@ void RecordPicksBatch(const std::vector<std::pair<std::string, ULONGLONG>>& pick
             AppendPickLocked(payload.c_str(), tick);
         }
     }
-    if (g_equipsEvent) SetEvent(g_equipsEvent);
+    g_equipsDirty.store(true, std::memory_order_release);
 }
 
-// Event-driven writer: sleeps indefinitely on g_equipsEvent instead of busy-polling Sleep(30).
-DWORD WINAPI WriteEquips(LPVOID) {
-    const std::string path = g_appDir + "equips.txt";
+// Flushes equips.txt on the next scheduler tick after a pick (no dedicated thread).
+void EquipsTick() {
+    if (!g_equipsDirty.exchange(false, std::memory_order_acq_rel)) return;
+    const std::string path = g_appDir + OBF_LIT("equips.txt");
     const std::string tmp = path + ".tmp";
-
-    while (true) {
-        if (g_equipsEvent && g_shutdownEvent) {
-            HANDLE handles[2] = {g_shutdownEvent, g_equipsEvent};
-            DWORD w = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-            if (w == WAIT_OBJECT_0) break;
-            if (w == WAIT_FAILED) {
-                Sleep(250);
-                continue;
-            }
-        } else {
-            Sleep(100);
-        }
-
-        std::vector<EquipEvent> all;
-        {
-            SharedLock lock(g_equipsLock);
-            all = g_equips;
-        }
-        FILE* f = OpenFileUtf8(tmp, L"w");
-        if (!f) continue;
-        for (const auto& e : all) {
-            fprintf(f, "%llu|%u|%llu|%u|%s\n", e.tick, e.cls, e.from, e.def, e.labels.c_str());
-        }
-        fclose(f);
-        for (int attempt = 0; attempt < 5; attempt++) {
-            if (MoveFileUtf8(tmp, path)) break;
-            Sleep(10);
-        }
+    std::vector<EquipEvent> all;
+    {
+        SharedLock lock(g_equipsLock);
+        all = g_equips;
     }
-    return 0;
+    FILE* f = OpenFileUtf8(tmp, L"w");
+    if (!f) {
+        g_equipsDirty.store(true, std::memory_order_release);
+        return;
+    }
+    for (const auto& e : all) {
+        fprintf(f, "%llu|%u|%llu|%u|%s\n", e.tick, e.cls, e.from, e.def, e.labels.c_str());
+    }
+    fclose(f);
+    if (!MoveFileUtf8(tmp, path)) {
+        // Launcher may briefly hold the destination; retry on the next tick.
+        g_equipsDirty.store(true, std::memory_order_release);
+    }
 }
 
 }  // namespace dsl

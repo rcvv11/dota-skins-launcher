@@ -23,7 +23,6 @@ static LookupActivityFn g_LookupActivity = nullptr;
 static AddGestureFn g_AddGesture = nullptr;
 static AddGestureFn g_OrigAddGesture = nullptr;
 static std::atomic<bool> g_addGestureHooked{false};
-static thread_local bool t_inOurAddGesture = false;
 static uint32_t g_animStateOffset = 0;          // C_DOTA_BaseNPC -> CDOTAAnimState*
 static uint32_t g_selectSlot = 0;               // NPC vtable offset of the sequence choice
 static uint32_t g_modsCount = 0, g_modsData = 0; // NPC's activity modifiers (CUtlVector<CUtlSymbol>)
@@ -69,7 +68,7 @@ static bool IsTauntActivity(int activity) {
 
 static void HookedAddGesture(void* state, int slot, int activity, bool flag, int sequence,
                              float fadeIn, float fadeOut, float rate) {
-    if (!t_inOurAddGesture && !g_inMenu && state && g_suppressNativeTaunt && g_heroIndex > 0 && g_animStateOffset) {
+    if (!Tls().inOurAddGesture && !g_inMenu && state && g_suppressNativeTaunt && g_heroIndex > 0 && g_animStateOffset) {
         void* ent = EntityByIndex(g_heroIndex);
         void* heroState = ent ? ReadAt<void*>(ent, g_animStateOffset) : nullptr;
         if (state == heroState && (slot == kNativeTauntSlot || IsTauntActivity(activity))) {
@@ -149,7 +148,7 @@ static void RemoveAddedModifier() {
 void ResolveTaunts() {
     UniqueLock resolveLock(g_tauntResolveLock);
     if (g_tauntResolved.load(std::memory_order_acquire)) return;
-    HMODULE cl = GetModuleHandleA("client.dll");
+    HMODULE cl = GetModuleHandleA(OBF_LIT("client.dll").c_str());
     Section text{}, rdata{};
     if (!cl || !ModuleSection(cl, ".text", text) || !ModuleSection(cl, ".rdata", rdata)) {
         Log("[-] Taunts: client.dll sections not found");
@@ -223,8 +222,8 @@ void ResolveTaunts() {
         }
     }
     // the modifier symbol table: lea rcx,<table> right before a call to tier0's AddString
-    if (HMODULE t0 = GetModuleHandleA("tier0.dll"))
-        g_AddSymbol = GetProc<AddSymbolFn>(t0, "?AddString@CUtlSymbolTable@@QEAA?AVCUtlSymbol@@PEBDPEA_N@Z");
+    if (HMODULE t0 = GetModuleHandleA(OBF_LIT("tier0.dll").c_str()))
+        g_AddSymbol = GetProc<AddSymbolFn>(t0, OBF_LIT("?AddString@CUtlSymbolTable@@QEAA?AVCUtlSymbol@@PEBDPEA_N@Z").c_str());
     static const uint8_t kTab[] = {0x45, 0x33, 0xC9, 0x48, 0x8D, 0x54, 0x24, 0x24, 0x4C, 0x8B, 0xC6, 0x48, 0x8D, 0x0D};
     for (size_t i = 0; g_AddSymbol && i + sizeof(kTab) + 10 <= text.size; i++) {
         uint8_t* p = text.start + i;
@@ -578,7 +577,7 @@ void StartTaunt() {
 
     AddGestureFn callAdd = g_OrigAddGesture ? g_OrigAddGesture : g_AddGesture;
     {
-        ScopedBoolGuard gestureGuard(t_inOurAddGesture);
+        ScopedBoolGuard gestureGuard(Tls().inOurAddGesture);
         callAdd(state, kTauntSlot, activity, true, seq, 0.0f, 0.1f, 1.0f);
     }
 

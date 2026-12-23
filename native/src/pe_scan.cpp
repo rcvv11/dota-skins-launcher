@@ -390,8 +390,9 @@ std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut) {
         g_ih.skeleton < 0 || g_ih.modelState < 0 || g_ih.modelName < 0) {
         return {};
     }
-    thread_local std::unordered_map<const void*, bool> entities, skeletons;
-    thread_local std::unordered_map<const char*, std::pair<std::string, std::string>> modelCache;
+    auto& entities = Tls().entities;
+    auto& skeletons = Tls().skeletons;
+    auto& modelCache = Tls().modelCache;
     if (!IsA(ent, ".?AVC_BaseEntity@@", entities)) return {};
     const uint8_t* body = ReadAt<const uint8_t*>(ent, static_cast<size_t>(g_ih.body));
     if (!PlausiblePtr(body)) return {};
@@ -410,7 +411,7 @@ std::string ModelOf(const uint8_t* ent, const uint8_t** nodeOut) {
     std::string raw(name, strnlen(name, 260));
     std::string model = Normalize(raw);
     if (model.size() > 2 && model.compare(model.size() - 2, 2, "_c") == 0) model.resize(model.size() - 2);
-    if (model.compare(0, kOwnPrefixLen, kOwnPrefix) == 0) model.erase(0, kOwnPrefixLen);
+    if (model.compare(0, kOwnPrefixLen, OwnPrefix()) == 0) model.erase(0, kOwnPrefixLen);
     if (modelCache.size() >= 2048) modelCache.clear();
     modelCache[name] = {std::move(raw), model};
     return model;

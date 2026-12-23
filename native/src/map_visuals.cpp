@@ -132,9 +132,9 @@ void ResolveTerrainAndHud(const Section& text) {
         uint8_t* fn = FunctionStart(p);
         if (fn && InSection(text, fn, sizeof(kMapProlog)) && memcmp(fn, kMapProlog, sizeof(kMapProlog)) == 0) mapFn = fn;
     }
-    if (HMODULE t0 = GetModuleHandleA("tier0.dll")) {
-        g_BufSetLength = GetProc<BufSetLengthFn>(t0, "?SetLength@CBufferString@@QEAAPEADH_NPEAH@Z");
-        g_BufInsert = GetProc<BufInsertFn>(t0, "?Insert@CBufferString@@QEAAPEBDHPEBDH_N@Z");
+    if (HMODULE t0 = GetModuleHandleA(OBF_LIT("tier0.dll").c_str())) {
+        g_BufSetLength = GetProc<BufSetLengthFn>(t0, OBF_LIT("?SetLength@CBufferString@@QEAAPEADH_NPEAH@Z").c_str());
+        g_BufInsert = GetProc<BufInsertFn>(t0, OBF_LIT("?Insert@CBufferString@@QEAAPEBDHPEBDH_N@Z").c_str());
     }
     bool terrain = mapFn && g_BufSetLength && g_BufInsert &&
                    InstallHook(mapFn, (void*)&HookedMapOverride, (void**)&g_OrigMapOverride);
@@ -335,7 +335,7 @@ void WeatherTick() {
                 if (want > 0 && g_weatherFx && PlausiblePtr(g_weatherFx[want]) && g_SetResourceName && g_BlockingLoad && g_ResourceSystem) {
                     ResourceName name;
                     if (g_SetResourceName(&name, g_weatherFx[want])) {
-                        ScopedBoolGuard jitGuard(t_inJitLoad);
+                        ScopedBoolGuard jitGuard(Tls().inJitLoad);
                         g_BlockingLoad(g_ResourceSystem, &name, 0);
                     }
                 }
@@ -356,7 +356,7 @@ void WeatherTick() {
                 if (wantRiver > 0 && kRiverMats[wantRiver] && g_SetResourceName && g_BlockingLoad && g_ResourceSystem) {
                     ResourceName name;
                     if (g_SetResourceName(&name, kRiverMats[wantRiver])) {
-                        ScopedBoolGuard jitGuard(t_inJitLoad);
+                        ScopedBoolGuard jitGuard(Tls().inJitLoad);
                         g_BlockingLoad(g_ResourceSystem, &name, 0);
                     }
                 }

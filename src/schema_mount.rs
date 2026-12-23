@@ -1,15 +1,20 @@
-//! Mounts patched `items_game.txt` in `game/dota_skins_schema/pak01_dir.vpk` via `gameinfo_branchspecific.gi` and `dota.signatures`.
+//! Mounts patched `items_game.txt` in `game/dota_local_pack/pak01_dir.vpk` via `gameinfo_branchspecific.gi` and `dota.signatures`.
 
 use std::path::{Path, PathBuf};
 
 /// Our content folder, next to `dota` in `<Dota 2 beta>\game`.
-const FOLDER: &str = "dota_skins_schema";
+const FOLDER: &str = "dota_local_pack";
+/// Older builds used this folder name; still recognized for migration/removal.
+const LEGACY_FOLDER: &str = "dota_skins_schema";
 /// Written beside every line we add to a game file.
-const MARKER: &str = "dota-skins-launcher";
+const MARKER: &str = "local pack";
+/// Marker comment written by older builds.
+const LEGACY_MARKER: &str = "dota-skins-launcher";
 const SIG_PREFIX: &str = r"...\..\..\dota\gameinfo_branchspecific.gi~";
 
 struct Paths {
     folder: PathBuf,
+    legacy_folder: PathBuf,
     gameinfo: PathBuf,
     branch: PathBuf,
     signatures: PathBuf,
@@ -26,6 +31,7 @@ fn paths(dota_exe: &str) -> Result<Paths, String> {
         })?;
     Ok(Paths {
         folder: game.join(FOLDER),
+        legacy_folder: game.join(LEGACY_FOLDER),
         gameinfo: game.join("dota").join("gameinfo.gi"),
         branch: game.join("dota").join("gameinfo_branchspecific.gi"),
         signatures: game.join("bin").join("win64").join("dota.signatures"),
@@ -127,8 +133,33 @@ pub(crate) fn prepare(
             &p,
             Some((&old_branch, &new_branch)),
             Some((&old_sigs, &new_sigs)),
-        )
+        )?;
+        // Best-effort migration: drop the old folder once the branch no longer mounts it.
+        if schema_files_owned(&p.legacy_folder).unwrap_or(false) {
+            let _ = cleanup_owned_folder(&p.legacy_folder);
+        }
+        Ok(())
     })
+}
+
+fn cleanup_owned_folder(folder: &Path) -> Result<(), String> {
+    for name in ["pak01_dir.vpk", "stamp.txt"] {
+        let file = folder.join(name);
+        if let Err(e) = std::fs::remove_file(&file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("{}: {e}", file.display()));
+            }
+        }
+    }
+    if let Err(e) = std::fs::remove_dir(folder) {
+        if !matches!(
+            e.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+        ) {
+            return Err(format!("{}: {e}", folder.display()));
+        }
+    }
+    Ok(())
 }
 
 struct StagedSchema {
@@ -241,12 +272,20 @@ pub fn loaded_current(dota_exe: &str) -> bool {
     !current.is_empty() && current == loaded
 }
 
+/// Whether one of our exact `// marker` comment lines is present in a game file.
+fn has_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == format!("// {MARKER}") || trimmed == format!("// {LEGACY_MARKER}")
+    })
+}
+
 /// Whether our schema folder is currently registered in `gameinfo_branchspecific.gi`.
 pub fn is_mounted(dota_exe: &str) -> bool {
     paths(dota_exe)
         .ok()
         .and_then(|p| read_latin1(&p.branch).ok())
-        .is_some_and(|b| b.contains(MARKER))
+        .is_some_and(|b| has_marker(&b))
 }
 
 /// Deterministic SHA-256 fingerprint of the patched table inputs: slots, merge flags, and `items_game.txt`.
@@ -281,7 +320,7 @@ fn content_stamp(
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    format!("v5 {hex}")
+    format!("v6 {hex}")
 }
 
 /// Old builds wrote a version stamp and a very specific archive, without a
@@ -316,7 +355,7 @@ fn schema_files_owned(folder: &Path) -> Result<bool, String> {
             .strip_prefix('v')
             .and_then(|rest| rest.split_once(' '))
             .is_some_and(|(ver, hex)| {
-                matches!(ver, "1" | "2" | "3" | "4" | "5")
+                matches!(ver, "1" | "2" | "3" | "4" | "5" | "6")
                     && hex.len() == 64
                     && hex.bytes().all(|b| b.is_ascii_hexdigit())
             });
@@ -337,7 +376,8 @@ fn schema_files_owned(folder: &Path) -> Result<bool, String> {
             }
             if (entry.dir, entry.name, entry.ext) == ("scripts/items", "items_game", "txt") {
                 table = true;
-            } else if !entry.dir.starts_with("models/items/dota_skins_slots/")
+            } else if !(entry.dir.starts_with("models/items/slot_proxy/")
+                || entry.dir.starts_with("models/items/dota_skins_slots/"))
                 || entry.ext != "vmdl_c"
             {
                 return Err(unverified());
@@ -404,6 +444,7 @@ pub(crate) struct Removal {
     branch: Option<String>,
     sigs: Option<String>,
     owned: bool,
+    legacy_owned: bool,
     clean_branch: Option<String>,
     clean_sigs: Option<String>,
 }
@@ -413,12 +454,10 @@ pub(crate) fn prepare_removal(dota_exe: &str) -> Result<Removal, String> {
     let branch = read_optional(&p.branch)?;
     let sigs = read_optional(&p.signatures)?;
     let owned = schema_files_owned(&p.folder)?;
-    let mounted = branch.as_deref().is_some_and(|text| text.contains(MARKER));
+    let legacy_owned = schema_files_owned(&p.legacy_folder)?;
+    let mounted = branch.as_deref().is_some_and(has_marker);
     let clean_branch = branch.as_deref().filter(|_| mounted).map(strip_branch);
-    if clean_branch
-        .as_deref()
-        .is_some_and(|text| text.contains(MARKER))
-    {
+    if clean_branch.as_deref().is_some_and(has_marker) {
         return Err(crate::trf!(
             "Не удалось снять изменения в {}",
             "Could not revert {}",
@@ -427,13 +466,17 @@ pub(crate) fn prepare_removal(dota_exe: &str) -> Result<Removal, String> {
     }
     let clean_sigs = sigs
         .as_deref()
-        .filter(|text| (mounted || owned) && text.lines().any(|line| line.starts_with(SIG_PREFIX)))
+        .filter(|text| {
+            (mounted || owned || legacy_owned)
+                && text.lines().any(|line| line.starts_with(SIG_PREFIX))
+        })
         .map(strip_signatures);
     Ok(Removal {
         paths: p,
         branch,
         sigs,
         owned,
+        legacy_owned,
         clean_branch,
         clean_sigs,
     })
@@ -445,6 +488,7 @@ impl Removal {
         if read_optional(&p.branch)? != self.branch
             || read_optional(&p.signatures)? != self.sigs
             || schema_files_owned(&p.folder)? != self.owned
+            || schema_files_owned(&p.legacy_folder)? != self.legacy_owned
         {
             return Err(crate::tr!(
                 "Файлы схемы изменились. Повторите операцию.",
@@ -462,24 +506,13 @@ impl Removal {
     /// The schema has already been unmounted. A locked obsolete file is a
     /// retryable cleanup problem and cannot invalidate the active preset.
     pub(crate) fn cleanup(self) -> Result<(), String> {
-        if !self.owned || !schema_files_owned(&self.paths.folder)? {
-            return Ok(());
-        }
-        let folder = self.paths.folder;
-        for name in ["pak01_dir.vpk", "stamp.txt"] {
-            let file = folder.join(name);
-            if let Err(e) = std::fs::remove_file(&file) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("{}: {e}", file.display()));
-                }
-            }
-        }
-        if let Err(e) = std::fs::remove_dir(&folder) {
-            if !matches!(
-                e.kind(),
-                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
-            ) {
-                return Err(format!("{}: {e}", folder.display()));
+        let p = &self.paths;
+        for (folder, owned) in [
+            (&p.folder, self.owned),
+            (&p.legacy_folder, self.legacy_owned),
+        ] {
+            if owned && schema_files_owned(folder)? {
+                cleanup_owned_folder(folder)?;
             }
         }
         Ok(())
@@ -596,22 +629,36 @@ fn strip_branch(branch: &str) -> String {
     } else {
         "\n"
     };
-    let lead_crlf = format!("\t\t// {MARKER}\r\n");
-    let lead_lf = format!("\t\t// {MARKER}\n");
-    let Some(start) = branch.find(&lead_crlf).or_else(|| branch.find(&lead_lf)) else {
-        return branch.to_string();
-    };
-    let Some(sp) = branch[start..].find("SearchPaths").map(|o| start + o) else {
-        return branch.to_string();
-    };
-    let Some((_, close)) = block_end(branch, sp) else {
-        return branch.to_string();
-    };
-    let rest = branch[close + 1..].trim_start_matches(['\r', '\n', ' ', '\t']);
-    format!(
-        "{}{eol}\t{rest}",
-        branch[..start].trim_end_matches(['\r', '\n', ' ', '\t'])
-    )
+    let mut text = branch.to_string();
+    loop {
+        let mut found = None;
+        for marker in [MARKER, LEGACY_MARKER] {
+            for tail in ["\r\n", "\n"] {
+                let lead = format!("\t\t// {marker}{tail}");
+                if let Some(pos) = text.find(&lead) {
+                    found = Some(pos);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some(start) = found else {
+            return text;
+        };
+        let Some(sp) = text[start..].find("SearchPaths").map(|o| start + o) else {
+            return text;
+        };
+        let Some((_, close)) = block_end(&text, sp) else {
+            return text;
+        };
+        let rest = text[close + 1..].trim_start_matches(['\r', '\n', ' ', '\t']);
+        text = format!(
+            "{}{eol}\t{rest}",
+            text[..start].trim_end_matches(['\r', '\n', ' ', '\t'])
+        );
+    }
 }
 
 /// The signature list without our lines (they come after the DIGEST line,
@@ -796,6 +843,14 @@ mod tests {
         let mounted_crlf = insert_block(&branch_crlf, &patched_block).unwrap();
         assert!(mounted_crlf.contains("\r\n"));
         assert_eq!(strip_branch(&mounted_crlf), branch_crlf);
+
+        // Legacy markers/folders are recognized by exact comment line only.
+        let legacy = format!(
+            "\"GameInfo\"\n{{\n\tFileSystem\n\t{{\n\t\t// {LEGACY_MARKER}\n\t\tSearchPaths\n\t\t{{\n\t\t\tGame\t\t\t\t{LEGACY_FOLDER}\t\t// {LEGACY_MARKER}\n\t\t\tMod\t\t\t\t{LEGACY_FOLDER}\t\t// {LEGACY_MARKER}\n\t\t}}\n\t}}\n}}\n"
+        );
+        assert!(has_marker(&legacy));
+        assert!(!has_marker(&strip_branch(&legacy)));
+        assert!(!has_marker("// something mentions local pack in prose\n"));
     }
 
     #[test]

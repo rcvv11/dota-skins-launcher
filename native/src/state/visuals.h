@@ -5,7 +5,7 @@
 namespace dsl {
 
 // --- item_hosts.cpp / particles.cpp / live_models.cpp / attack_fx.cpp ---
-DWORD WINAPI ResolveItemHosts(LPVOID);
+bool ResolveItemHosts();
 void RefreshItemHosts(bool force = false);
 void MaybeSendItemHosts(int kind);
 void ClearQuickParticles(bool onlyPresetGlows = false);

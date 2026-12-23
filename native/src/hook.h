@@ -30,7 +30,4 @@ bool InstallHook(uint8_t* target, void* hook, void** original);
 // Overload allowing a caller-supplied minimum length hint (still rounded up to whole instructions).
 bool InstallHook(uint8_t* target, size_t minStolen, void* hook, void** original);
 
-// Patches a single IAT import slot in `mod`.
-bool PatchImport(HMODULE mod, const char* dll, const char* name, void* hook, void** orig);
-
 }  // namespace dsl

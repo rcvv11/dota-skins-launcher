@@ -272,19 +272,62 @@ void TestCommonHelpers() {
     EXPECT(dsl::ReadAt<uint64_t>(rawBuf, 3) == val64);
 }
 
+void TestObfuscationAndProtectedResource() {
+    EXPECT(OBF_LIT("alpha") == "alpha");
+    EXPECT(OBF_LIT("bravo") == "bravo");
+    EXPECT(OBF_LIT("") == "");
+    EXPECT(OBF_EQ("bravo", 5, "bravo"));
+    EXPECT(!OBF_EQ("bravx", 5, "bravo"));
+    EXPECT(!OBF_EQ("bravo", 4, "bravo"));
+    EXPECT(dsl::MakeDynamicScriptName("tag", 7) == std::string(UI_SCRIPT_PFX) + "_tag_7.js");
+    EXPECT(dsl::OwnPrefix() == UI_RES_PFX);
+    EXPECT(dsl::HiddenModel() == "models/development/invisiblebox.vmdl");
+    EXPECT(dsl::NullParticle() == "particles/error/null.vpcf");
+
+    const std::string plain = "protected panorama payload";
+    std::string envelope;
+    const uint8_t magic[4] = {RES_MAGIC_0, RES_MAGIC_1, RES_MAGIC_2, RES_MAGIC_3};
+    envelope.append(reinterpret_cast<const char*>(magic), sizeof(magic));
+    const uint32_t size = static_cast<uint32_t>(plain.size());
+    envelope.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    uint32_t state = RES_XOR_SEED;
+    for (unsigned char c : plain) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        envelope.push_back(static_cast<char>(c ^ static_cast<uint8_t>(state & 0xFFu)));
+    }
+    EXPECT(dsl::IsProtectedResource(envelope));
+    EXPECT(dsl::ProtectedResourceSize(envelope) == plain.size());
+    std::string decoded = envelope;
+    EXPECT(dsl::DecodeProtectedResource(decoded));
+    EXPECT(decoded == plain);
+
+    std::string badSize = envelope;
+    badSize.pop_back();
+    EXPECT(!dsl::DecodeProtectedResource(badSize));
+    EXPECT(badSize.empty());
+    std::string raw = plain;
+    EXPECT(!dsl::IsProtectedResource(raw));
+    EXPECT(dsl::ProtectedResourceSize(raw) == 0);
+    EXPECT(!dsl::DecodeProtectedResource(raw));
+}
+
 void TestIpcTokenMatching() {
     const std::string p1 = dsl::GenerateIpcPrefix();
     const std::string p2 = dsl::GenerateIpcPrefix();
-    EXPECT(p1.size() == 37);  // "DSL_" + 32 hex + "_"
-    EXPECT(p1.compare(0, 4, "DSL_") == 0 && p1.back() == '_');
+    const std::string ipcPfx = UI_IPC_PFX;
+    const size_t ipcLen = ipcPfx.size() + 32 + 1;
+    EXPECT(p1.size() == ipcLen);
+    EXPECT(p1.compare(0, ipcPfx.size(), ipcPfx) == 0 && p1.back() == '_');
     EXPECT(p1 != p2);
-    for (size_t i = 4; i < 36; i++) {
+    for (size_t i = ipcPfx.size(); i < ipcPfx.size() + 32; i++) {
         char c = p1[i];
         EXPECT((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
     }
 
     const std::string& tok = dsl::SessionIpcPrefix();
-    EXPECT(tok.size() == 37 && tok == dsl::SessionIpcPrefix());
+    EXPECT(tok.size() == ipcLen && tok == dsl::SessionIpcPrefix());
 
     std::string_view cmd;
     // Valid direct commands (plain, leading space, logger tag, trailing CRLF).
@@ -317,7 +360,13 @@ void TestIpcTokenMatching() {
     EXPECT(!dsl::MatchIpcFmt("%s %s\n", validMenu.c_str(), tok, cmd));
     EXPECT(!dsl::MatchIpcFmt("%d", reinterpret_cast<const void*>(42), tok, cmd));
     EXPECT(!dsl::MatchIpcFmt("%s", reinterpret_cast<const void*>(0x123), tok, cmd));
+    // Unmapped address inside user-space range must be rejected without crashing.
+    EXPECT(!dsl::MatchIpcFmt("%s", reinterpret_cast<const void*>(0x12345678ULL), tok, cmd));
     EXPECT(!dsl::ExtractIpcCommand(nullptr, tok, cmd));
+    EXPECT(!dsl::ExtractIpcCommand(reinterpret_cast<const char*>(0x12345678ULL), tok, cmd));
+    // Color-like value (e.g. 0xFFFFFFFF) in the wrong ABI slot must be rejected.
+    EXPECT(!dsl::ExtractIpcCommand(reinterpret_cast<const char*>(static_cast<uintptr_t>(0xFFFFFFFFu)), tok, cmd));
+    EXPECT(!dsl::MatchIpcFmt(reinterpret_cast<const char*>(0x12345678ULL), nullptr, tok, cmd));
 }
 
 void TestSrwLockGuards() {
@@ -863,6 +912,81 @@ void TestFilterEquipAndBytesVirtualId() {
     EXPECT(decoded.size() == 2 && decoded[0].itemId == 999111222ull && decoded[1].itemId == 888777666ull);
 }
 
+void TestManualResourceAndTls() {
+    // Build a synthetic image with zeroed PE headers and a .rsrc tree at RVA 0x100.
+    constexpr uint32_t kRsrcRva = 0x100;
+    constexpr uint32_t kRsrcSize = 0x100;
+    std::vector<uint8_t> img(kRsrcRva + kRsrcSize, 0);
+    uint8_t* rsrc = img.data() + kRsrcRva;
+
+    auto writeDir = [&](uint32_t off, uint32_t id, uint32_t target) {
+        IMAGE_RESOURCE_DIRECTORY dir{};
+        dir.NumberOfIdEntries = 1;
+        memcpy(rsrc + off, &dir, sizeof(dir));
+        IMAGE_RESOURCE_DIRECTORY_ENTRY ent{};
+        ent.Name = id;
+        ent.OffsetToData = target;
+        memcpy(rsrc + off + sizeof(dir), &ent, sizeof(ent));
+    };
+
+    // Level 0 (type = RT_RCDATA = 10) -> 0x20, Level 1 (id = 101) -> 0x40, Level 2 (lang = 1033) -> data @ 0x60.
+    writeDir(0x00, 10u, 0x80000000u | 0x20u);
+    writeDir(0x20, 101u, 0x80000000u | 0x40u);
+    writeDir(0x40, 1033u, 0x60u);
+
+    const char payload[] = "console.log('manual-ok');";
+    const uint32_t payloadLen = static_cast<uint32_t>(sizeof(payload) - 1);
+    memcpy(rsrc + 0x80, payload, payloadLen);
+
+    IMAGE_RESOURCE_DATA_ENTRY dataEnt{};
+    dataEnt.OffsetToData = kRsrcRva + 0x80;
+    dataEnt.Size = payloadLen;
+    memcpy(rsrc + 0x60, &dataEnt, sizeof(dataEnt));
+
+    HMODULE fakeMod = reinterpret_cast<HMODULE>(img.data());
+    HMODULE prevMod = dsl::g_module;
+    dsl::g_module = fakeMod;
+    dsl::SetManualResourceDirectory(img.data(), kRsrcRva, kRsrcSize);
+
+    // Valid manual resource loads cleanly even with zeroed PE headers.
+    EXPECT(dsl::LoadEmbeddedResource(fakeMod, 101) == payload);
+    // Missing ID returns empty without falling through to FindResourceA on zeroed headers.
+    EXPECT(dsl::LoadEmbeddedResource(fakeMod, 999).empty());
+
+    // Regression: dataRva past end of .rsrc must NOT underflow and read out of bounds.
+    dataEnt.OffsetToData = kRsrcRva + kRsrcSize + 0x20;
+    dataEnt.Size = 8;
+    memcpy(rsrc + 0x60, &dataEnt, sizeof(dataEnt));
+    EXPECT(dsl::LoadEmbeddedResource(fakeMod, 101).empty());
+
+    // dataRva before .rsrc and size overflowing .rsrc end must also be rejected.
+    dataEnt.OffsetToData = kRsrcRva - 4;
+    dataEnt.Size = 4;
+    memcpy(rsrc + 0x60, &dataEnt, sizeof(dataEnt));
+    EXPECT(dsl::LoadEmbeddedResource(fakeMod, 101).empty());
+
+    dataEnt.OffsetToData = kRsrcRva + kRsrcSize - 4;
+    dataEnt.Size = 8;
+    memcpy(rsrc + 0x60, &dataEnt, sizeof(dataEnt));
+    EXPECT(dsl::LoadEmbeddedResource(fakeMod, 101).empty());
+
+    dsl::SetManualResourceDirectory(nullptr, 0, 0);
+    dsl::g_module = prevMod;
+
+    // FLS-backed Tls() persists on the same thread and isolates across threads.
+    auto& mainTls = dsl::Tls();
+    mainTls.inOurScript = true;
+    EXPECT(dsl::Tls().inOurScript);
+    bool childSawClean = false;
+    std::thread([&]() {
+        childSawClean = !dsl::Tls().inOurScript;
+        dsl::Tls().inOurScript = true;
+    }).join();
+    EXPECT(childSawClean);
+    EXPECT(dsl::Tls().inOurScript);
+    mainTls.inOurScript = false;
+}
+
 }  // namespace
 
 int main() {
@@ -871,7 +995,9 @@ int main() {
     TestGcPacketFramingFirewall();
     TestEquipDecoders();
     TestFilterEquipAndBytesVirtualId();
+    TestManualResourceAndTls();
     TestCommonHelpers();
+    TestObfuscationAndProtectedResource();
     TestIpcTokenMatching();
     TestSrwLockGuards();
     TestLockedGuard();

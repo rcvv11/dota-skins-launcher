@@ -312,14 +312,13 @@ impl LauncherApp {
         };
         let profile = self.active_profile();
         format!(
-            "Dota Skins Launcher v{}\n\
+            "Launcher v{}\n\
              Mode: {}\n\
              Dota path valid: {}\n\
              changer.dll found: {}\n\
              Resource reader: native\n\
              Catalog items: {} (build: {})\n\
              Active preset items: {}, styles: {}, gems: {}, ability_fx: {}\n\
-             \n--- model_swap.log (last 25) ---\n{}\n\
              \n--- launcher.log (last 25) ---\n{}\n",
             crate::update::CURRENT_VERSION,
             if self.config.memory_swap {
@@ -335,7 +334,6 @@ impl LauncherApp {
             profile.styles.len(),
             profile.gems.len(),
             profile.ability_effects.len(),
-            tail("model_swap.log", 25),
             tail("launcher.log", 25),
         )
     }
