@@ -95,15 +95,20 @@ impl LauncherApp {
         self.discard_dialog(ctx);
     }
 
-    /// The folder and switch to file mode are a single transaction. A rejected
-    /// candidate never becomes a later autosave or a background job's config.
-    pub(super) fn save_file_mode(&mut self) {
+    /// The folder, mount method, and switch to file mode are a single transaction. A
+    /// rejected candidate never becomes a later autosave or a background job's config.
+    pub(super) fn save_file_mode(&mut self, target_mount: Option<config::FileMountMode>) {
         let mut candidate = self.config.clone();
         candidate.memory_swap = false;
+        if let Some(m) = target_mount {
+            candidate.file_mount = m;
+        }
         candidate.mod_dir.clone_from(&self.persist.mod_dir_draft);
         let now = config::resolve_mod_dir(&candidate);
         let save = || config::save_config(&candidate).map_err(String::from);
-        let remount = !candidate.dota_path.is_empty()
+        let uses_gameinfo = candidate.file_mount == config::FileMountMode::GameInfo;
+        let remount = uses_gameinfo
+            && !candidate.dota_path.is_empty()
             && (now != self.persist.mounted_mod_dir || self.config.memory_swap);
         let result = if remount {
             let Some(_guard) = self.game_file_guard() else {
@@ -122,10 +127,15 @@ impl LauncherApp {
             Ok(()) => {
                 if remount {
                     self.persist.mounted_mod_dir = now;
+                } else if !uses_gameinfo {
+                    self.persist.mounted_mod_dir.clear();
                 }
                 self.config = candidate;
                 self.persist.store.set_config(self.config.clone());
                 self.persist.saves = ConfigSaves::default();
+                self.runtime
+                    .fs_probe
+                    .refresh_lang_pak(&self.config.dota_path);
                 self.set_status(
                     StatusKind::Ok,
                     crate::tr!("Настройки сохранены.", "Settings saved."),

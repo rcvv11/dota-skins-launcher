@@ -391,6 +391,58 @@ pub(crate) fn has_header(path: &Path) -> bool {
         && parse_vpk_header(&head, path).is_ok()
 }
 
+fn normalized_entry_path(e: &RawVpkEntry<'_>) -> String {
+    let dir = e.dir.trim().replace('\\', "/");
+    let dir = dir.trim_matches('/');
+    let name = e.name.trim().replace('\\', "/");
+    let name = name.trim_matches('/');
+    let ext = e.ext.trim();
+    let mut full = String::with_capacity(dir.len() + name.len() + ext.len() + 2);
+    if !dir.is_empty() {
+        let mut prev_slash = false;
+        for ch in dir.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    full.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                full.push(ch);
+                prev_slash = false;
+            }
+        }
+        full.push('/');
+    }
+    full.push_str(name);
+    if !ext.is_empty() {
+        full.push('.');
+        full.push_str(ext);
+    }
+    full.make_ascii_lowercase();
+    full
+}
+
+/// Checks whether a VPK directory tree contains `wanted` (lowercased `/` path)
+/// without reading external archive payloads, stopping as soon as it matches.
+pub(crate) fn has_entry(path: &Path, wanted: &str) -> bool {
+    let want = wanted
+        .trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let Ok((_, _, tree)) = open_vpk_tree(path) else {
+        return false;
+    };
+    const FOUND_SENTINEL: &str = "\0found";
+    let res = walk_vpk_tree(&tree, |e| {
+        if normalized_entry_path(&e) == want {
+            return Err(FOUND_SENTINEL.to_string());
+        }
+        Ok(())
+    });
+    matches!(res, Err(ref msg) if msg == FOUND_SENTINEL)
+}
+
 pub(crate) fn index_stem(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     let suffix = "_dir.vpk";

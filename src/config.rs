@@ -21,20 +21,34 @@ pub fn next_profile_id() -> u64 {
     NEXT_PROFILE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileMountMode {
+    /// Mount via `game/dota_<AudioLanguage>/pakNN_dir.vpk` + `boot.vcfg` without editing `gameinfo.gi`.
+    #[default]
+    LanguageFolder,
+    /// Legacy/custom folder mounted via `game/dota/gameinfo.gi`.
+    GameInfo,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
     /// Full path to dota2.exe
     pub dota_path: String,
-    /// Folder where override files are written (relative to Dota install or absolute).
+    /// Folder where override files are written in `GameInfo` mode (relative to Dota install or absolute).
     pub mod_dir: String,
     /// Extra launch arguments, e.g. "-novid -console"
     pub launch_args: String,
-    /// Pack preset files into pak01_dir.vpk instead of loose files.
+    /// Pack preset files into pak01_dir.vpk instead of loose files (`GameInfo` mode).
     pub pack_vpk: bool,
     /// Apply presets in memory (changer.dll injected into dota2.exe), the
     /// default; `false` = file mode, override files in the game folder.
     pub memory_swap: bool,
+    /// How file mode mounts its override pack (`LanguageFolder` avoids editing `gameinfo.gi`).
+    pub file_mount: FileMountMode,
+    /// Explicit Dota voice folder override (`"russian"`, `"schinese"`, `"koreana"`), or empty for auto.
+    pub lang_folder: String,
     /// Index of the selected preset.
     pub active_profile: usize,
     /// Interface language: "ru", "en" or empty = as Windows (i18n.rs).
@@ -61,6 +75,8 @@ impl Default for Config {
             launch_args: "-novid".to_string(),
             pack_vpk: true,
             memory_swap: true,
+            file_mount: FileMountMode::LanguageFolder,
+            lang_folder: String::new(),
             active_profile: 0,
             language: String::new(),
             ui_hero: String::new(),

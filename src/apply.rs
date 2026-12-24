@@ -119,6 +119,10 @@ fn install_with_report(plan: &Install) -> Result<(usize, Option<String>), String
 // indexes have a separate size limit and are dropped between archives.
 const METADATA_BUDGET: usize = 256 * 1024 * 1024;
 
+pub(crate) fn collect_sources(plan: &Install) -> Result<Vec<(String, crate::vpk::Source)>, String> {
+    sources(plan, METADATA_BUDGET)
+}
+
 fn sources(plan: &Install, budget: usize) -> Result<Vec<(String, crate::vpk::Source)>, String> {
     use crate::vpk::{self, Source};
     let mut by_path = std::collections::HashMap::new();

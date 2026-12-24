@@ -1,6 +1,6 @@
 //! Validate, stage, then switch the selected file preset and its mount.
 use super::{prepare_dota_for_apply, skipped_note, JobBuild, JobEffects, Plan, Restart};
-use crate::{apply, dota, gsi, vpk};
+use crate::{apply, config::FileMountMode, dota, gamelang, gsi, lang_pak, vpk};
 
 fn prepare_files(
     exe: &str,
@@ -43,28 +43,112 @@ pub(super) fn run_file_mode(
         let cache = crate::config::app_dir().join("cache").join("item_files");
         let (extra, missed) = crate::extract::extract(&reqs, game_dir, &cache)?;
         skipped.extend(missed);
-        install.files.extend(extra);
+
+        // Place catalog/extracted files BEFORE user-attached custom mods/VPKs so
+        // last-mapping-wins in `apply::collect_sources` never lets stock self-reqs
+        // overwrite a user's custom hero body mod.
+        let mut combined = extra;
+        combined.extend(install.files);
+        install.files = combined;
     }
 
     step(crate::tr!("Применяю пресет…", "Applying the preset…"));
-    let (mount, stage, schema) = prepare_files(&plan.dota_exe, &install)?;
-    prepare_dota_for_apply(plan, was_running, step)?;
-    let (written, cleanup_warning) = stage
-        .publish_with(|| mount.commit_with(|| schema.detach()).map(|_| ()))
-        .map_err(|e| {
-            if was_running && plan.restart == Restart::No {
-                crate::trf!(
-                    "{e} (возможно, файлы заняты игрой, нужен перезапуск)",
-                    "{e} (the game may be holding the files, a restart is needed)"
-                )
-            } else {
-                e
-            }
-        })?;
+    let (written, mount_note) = match plan.file_mount {
+        FileMountMode::LanguageFolder => {
+            let mut pak_install = install.clone();
+            pak_install.pack_vpk = true;
+            let sources = apply::collect_sources(&pak_install)?;
+            let pak_entries: Vec<(String, lang_pak::PakData)> = sources
+                .into_iter()
+                .map(|(name, src)| (name, lang_pak::PakData::Source(src)))
+                .collect();
 
-    effects.mount = Some((plan.dota_exe.clone(), install.mod_dir.clone()));
-    effects.warnings.extend(cleanup_warning);
-    effects.warnings.extend(schema.cleanup().err());
+            let resolved = gamelang::resolve(&plan.dota_exe, &plan.lang_folder, &plan.launch_args);
+            // Stage the complete VPK BEFORE closing Dota or modifying `boot.vcfg`.
+            let staged =
+                lang_pak::stage(&plan.dota_exe, &resolved.folder, pak_entries, &install.ids)?;
+            prepare_dota_for_apply(plan, was_running, step)?;
+
+            let (state, count, cleanup_warnings) = staged.commit().map_err(|e| {
+                if was_running && plan.restart == Restart::No {
+                    crate::trf!(
+                        "{e} (возможно, файлы заняты игрой, нужен перезапуск)",
+                        "{e} (the game may be holding the files, a restart is needed)"
+                    )
+                } else {
+                    e
+                }
+            })?;
+            effects.warnings.extend(cleanup_warnings);
+
+            if resolved.needs_boot_update {
+                gamelang::ensure_boot_audio_lang(&plan.dota_exe, &resolved.folder)?;
+            }
+            if resolved.steam_blocks_mount {
+                effects.warnings.push(
+                    crate::tr!(
+                        "В параметрах запуска задан конфликтующий флаг -language — Dota не смонтирует dota_<lang>; уберите этот флаг или выберите совпадающую папку",
+                        "Launch options contain a conflicting -language flag — Dota will not mount dota_<lang>; remove that flag or pick the matching folder"
+                    )
+                    .to_string(),
+                );
+            }
+
+            // Cleanly detach any previous gameinfo.gi / schema_mount entries so Valve files stay untouched.
+            let mut unmount_ok = true;
+            if let Some(root) = crate::mount::game_root(&plan.dota_exe) {
+                if root.join("game").join("dota").join("gameinfo.gi").is_file() {
+                    let uninstall_res =
+                        match crate::mount::uninstall(&plan.dota_exe, &install.mod_dir) {
+                            Ok(m) => Ok(m),
+                            Err(e) => match crate::mount::default_mod_dir(&plan.dota_exe) {
+                                Some(default_dir) if default_dir != install.mod_dir => {
+                                    crate::mount::uninstall(&plan.dota_exe, &default_dir)
+                                }
+                                _ => Err(e),
+                            },
+                        };
+                    if let Err(e) = uninstall_res {
+                        unmount_ok = false;
+                        effects.warnings.push(e);
+                    }
+                }
+            }
+            if let Err(e) = crate::schema_mount::remove(&plan.dota_exe) {
+                effects.warnings.push(e);
+            }
+            if unmount_ok {
+                effects.mount = Some((plan.dota_exe.clone(), std::path::PathBuf::new()));
+            }
+            let note = format!(" (dota_{}/pak{:02}_dir.vpk)", state.lang, state.slot);
+            (count, note)
+        }
+        FileMountMode::GameInfo => {
+            let (mount, stage, schema) = prepare_files(&plan.dota_exe, &install)?;
+            prepare_dota_for_apply(plan, was_running, step)?;
+            let (written, cleanup_warning) = stage
+                .publish_with(|| mount.commit_with(|| schema.detach()).map(|_| ()))
+                .map_err(|e| {
+                    if was_running && plan.restart == Restart::No {
+                        crate::trf!(
+                            "{e} (возможно, файлы заняты игрой, нужен перезапуск)",
+                            "{e} (the game may be holding the files, a restart is needed)"
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+
+            effects.mount = Some((plan.dota_exe.clone(), install.mod_dir.clone()));
+            effects.warnings.extend(cleanup_warning);
+            effects.warnings.extend(schema.cleanup().err());
+            if let Err(e) = lang_pak::remove_all_owned(&plan.dota_exe) {
+                effects.warnings.push(e);
+            }
+            (written, String::new())
+        }
+    };
+
     if let Some(game_dir) = vpk::game_dir_from_exe(&plan.dota_exe) {
         // The emblem effect replaces the selection ring, which is off by default.
         if let Err(e) =
@@ -78,8 +162,8 @@ pub(super) fn run_file_mode(
     }
 
     let mut summary = crate::trf!(
-        "Пресет применён: предметов {}, файлов {written}",
-        "Preset applied: items {}, files {written}",
+        "Пресет применён: предметов {}, файлов {written}{mount_note}",
+        "Preset applied: items {}, files {written}{mount_note}",
         install.ids.len()
     );
     if let Some(note) = skipped_note(&skipped) {
@@ -157,5 +241,87 @@ mod tests {
             fs::read(plan.mod_dir.join("models/item.bin")).unwrap(),
             b"item"
         );
+    }
+
+    #[test]
+    fn language_folder_mode_mounts_without_editing_gameinfo_and_supports_off_toggle() {
+        let f = Fixture::new();
+        let info = f.game.join("dota/gameinfo.gi");
+        let original_gi = "SearchPaths\n{\n\tGame\t\t\t\tdota\n}\n";
+        fs::write(&info, original_gi).unwrap();
+        let branch = f.game.join("dota/gameinfo_branchspecific.gi");
+        fs::write(&branch, "\"GameInfo\" {}\n").unwrap();
+        vpk::write_vpk(
+            &f.game.join("dota/pak01_dir.vpk"),
+            &[("dummy.txt".into(), vec![1])],
+        )
+        .unwrap();
+
+        let install = f.plan();
+        let plan = Plan {
+            apply_tick: 0,
+            install: install.clone(),
+            overrides: Vec::new(),
+            schema_picks: Vec::new(),
+            unsupported: Vec::new(),
+            general: Vec::new(),
+            hero_items: Vec::new(),
+            emblem: None,
+            dota_exe: f.exe.clone(),
+            launch_args: String::new(),
+            restart: Restart::No,
+            memory_swap: false,
+            file_mount: FileMountMode::LanguageFolder,
+            lang_folder: String::new(),
+            owned: Default::default(),
+            gems: Vec::new(),
+            kinetic_gems: Vec::new(),
+            kinetic_item_gems: Vec::new(),
+            ethereal_gems: Vec::new(),
+            menu_only: Default::default(),
+            ability_effects: Vec::new(),
+            catalog: std::sync::Arc::new(crate::catalog::Catalog::default()),
+        };
+
+        let mut effects = JobEffects::default();
+        let msg = run_file_mode(
+            &plan,
+            None,
+            false,
+            &|_| {},
+            JobBuild::from_plan(&plan),
+            &mut effects,
+        )
+        .unwrap();
+        assert!(msg.contains("dota_russian/pak02_dir.vpk"), "msg={msg}");
+
+        // gameinfo.gi must remain byte-for-byte untouched!
+        assert_eq!(fs::read_to_string(&info).unwrap(), original_gi);
+
+        // boot.vcfg must have AudioLanguage = russian.
+        let boot_cfg = fs::read_to_string(f.game.join("dota/cfg/boot.vcfg")).unwrap();
+        assert_eq!(
+            gamelang::parse_boot_vcfg(&boot_cfg).0.as_deref(),
+            Some("russian")
+        );
+
+        // Published VPK must contain the payload + our ownership manifest.
+        let pak = f.game.join("dota_russian/pak02_dir.vpk");
+        assert!(pak.is_file());
+        let entries = vpk::read_all(&pak).unwrap();
+        assert!(entries
+            .iter()
+            .any(|(p, data)| p == "models/item.bin" && data == b"item"));
+        assert!(entries.iter().any(|(p, _)| p == lang_pak::MANIFEST_ENTRY));
+
+        // .off toggle disables and re-enables without rebuilding.
+        let off = lang_pak::set_enabled_unchecked(&f.exe, false).unwrap();
+        assert!(!off.enabled);
+        assert!(!pak.exists());
+        assert!(f.game.join("dota_russian/pak02_dir.vpk.off").is_file());
+
+        let on = lang_pak::set_enabled_unchecked(&f.exe, true).unwrap();
+        assert!(on.enabled);
+        assert!(pak.is_file());
     }
 }

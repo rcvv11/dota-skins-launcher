@@ -135,6 +135,7 @@ impl LauncherApp {
     pub(super) fn side_panel(&mut self, ctx: &egui::Context) {
         let mut want_apply = false;
         let mut want_launch = false;
+        let mut want_toggle_off = false;
         let selected_count = self.active_profile().skins.len();
         let running = self.running();
         let busy = self.runtime.busy();
@@ -164,6 +165,9 @@ impl LauncherApp {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let memory = self.config.memory_swap;
                         let dll_found = self.runtime.fs_probe.dll_found;
+                        let lang_pak = self.runtime.fs_probe.lang_pak.clone();
+                        let uses_lang_folder =
+                            !memory && self.config.file_mount == config::FileMountMode::LanguageFolder;
                         // Subtle mode pill showing active swap mode; clicking opens Settings.
                         let (mode_icon, mode_text, mode_color) = if memory {
                             if dll_found {
@@ -171,14 +175,72 @@ impl LauncherApp {
                             } else {
                                 (Icon::Warning, crate::tr!("changer.dll не найдена", "changer.dll missing"), theme::DANGER)
                             }
+                        } else if uses_lang_folder {
+                            match &lang_pak {
+                                Some(lp) if !lp.enabled => (
+                                    Icon::Folder,
+                                    crate::tr!("Файловый · ВЫКЛ (.off)", "File mode · OFF (.off)"),
+                                    theme::WARN,
+                                ),
+                                Some(_) => (
+                                    Icon::Folder,
+                                    crate::tr!("Файловый · dota_lang", "File mode · dota_lang"),
+                                    theme::EQUIPPED,
+                                ),
+                                None => (
+                                    Icon::Folder,
+                                    crate::tr!("Файловый режим", "File mode"),
+                                    theme::TEXT_DIM,
+                                ),
+                            }
                         } else {
-                            (Icon::Folder, crate::tr!("Файловый режим", "File mode"), theme::TEXT_DIM)
+                            (Icon::Folder, crate::tr!("Файловый (gameinfo)", "File mode (gameinfo)"), theme::TEXT_DIM)
                         };
                         if mode_pill(ui, full_w, mode_icon, mode_text, mode_color)
                             .on_hover_text(crate::tr!("Открыть настройки режима подмены", "Open swap mode settings"))
                             .clicked()
                         {
                             self.view = View::Settings;
+                        }
+                        // Quick .off master toggle when a language-folder pak is installed.
+                        if uses_lang_folder {
+                            if let Some(lp) = &lang_pak {
+                                let (toggle_label, toggle_hint) = if lp.enabled {
+                                    (
+                                        crate::tr!("Оверрайды: ВКЛ", "Overrides: ON"),
+                                        crate::trf!(
+                                            "Мгновенно отключить dota_{}/pak{:02}_dir.vpk (переименует в .off без удаления и пересборки)",
+                                            "Instantly disable dota_{}/pak{:02}_dir.vpk (renames to .off without deleting or rebuilding)",
+                                            lp.lang,
+                                            lp.slot
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        crate::tr!("Оверрайды: ВЫКЛ (.off)", "Overrides: OFF (.off)"),
+                                        crate::trf!(
+                                            "Вернуть оверрайды обратно (переименует dota_{}/pak{:02}_dir.vpk.off в .vpk)",
+                                            "Re-enable overrides (renames dota_{}/pak{:02}_dir.vpk.off back to .vpk)",
+                                            lp.lang,
+                                            lp.slot
+                                        ),
+                                    )
+                                };
+                                let toggle_kind = if lp.enabled { Kind::Secondary } else { Kind::Primary };
+                                if theme::button(
+                                    ui,
+                                    Some(if lp.enabled { Icon::Check } else { Icon::Revert }),
+                                    toggle_label,
+                                    egui::vec2(full_w, 32.0),
+                                    toggle_kind,
+                                )
+                                .on_hover_text(toggle_hint)
+                                .clicked()
+                                    && !busy
+                                {
+                                    want_toggle_off = true;
+                                }
+                            }
                         }
                         // In memory mode the preset is applied by launching, so
                         // there is no separate apply button.
@@ -259,6 +321,9 @@ impl LauncherApp {
                     });
             });
 
+        if want_toggle_off {
+            self.toggle_file_overrides();
+        }
         if want_apply {
             self.request_apply(ctx);
         }

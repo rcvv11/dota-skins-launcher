@@ -180,7 +180,12 @@ impl LauncherApp {
 
     pub(super) fn refresh_fs_probes(&mut self, ctx: &egui::Context) {
         let had_dota = self.runtime.fs_probe.has_dota;
-        self.runtime.fs_probe.refresh(&self.config.dota_path);
+        self.runtime.fs_probe.refresh(
+            &self.config.dota_path,
+            &self.config.lang_folder,
+            &self.config.launch_args,
+            self.config.memory_swap,
+        );
         if had_dota != self.runtime.fs_probe.has_dota
             && self.persist.applied_dota_path == self.config.dota_path
         {

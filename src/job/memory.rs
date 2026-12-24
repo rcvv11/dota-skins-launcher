@@ -303,13 +303,30 @@ fn run_in_memory(
         ));
     }
     // Files left by the file mode would apply on top of the table.
-    if let Err(e) = crate::mount::uninstall(&plan.dota_exe, &plan.install.mod_dir) {
+    // If `config.mod_dir` holds an outdated absolute path outside `game/`, fall back
+    // to uninstalling `default_mod_dir` instead of blocking memory-mode launches.
+    let uninstall_res = match crate::mount::uninstall(&plan.dota_exe, &plan.install.mod_dir) {
+        Ok(msg) => Ok(msg),
+        Err(e) => match crate::mount::default_mod_dir(&plan.dota_exe) {
+            Some(default_dir) if default_dir != plan.install.mod_dir => {
+                crate::mount::uninstall(&plan.dota_exe, &default_dir)
+            }
+            _ => Err(e),
+        },
+    };
+    if let Err(e) = uninstall_res {
         mem_skipped.push(crate::extract::Skip::new(
             crate::tr!("Файловые оверрайды", "File overrides"),
             e,
         ));
     } else {
         effects.mount = Some((plan.dota_exe.clone(), Default::default()));
+    }
+    if let Err(e) = crate::lang_pak::remove_all_owned(&plan.dota_exe) {
+        mem_skipped.push(crate::extract::Skip::new(
+            crate::tr!("Языковой пак", "Language pak"),
+            e,
+        ));
     }
 
     if let Some(game_dir) = vpk::game_dir_from_exe(&plan.dota_exe) {

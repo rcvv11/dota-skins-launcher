@@ -397,19 +397,36 @@ impl LauncherApp {
         };
         let gsi_error = vpk::game_dir_from_exe(&self.config.dota_path)
             .and_then(|dir| gsi::install_cfg(&dir).err());
-        // Steam may rewrite gameinfo.gi on update; re-check before launching.
-        let mod_dir = config::resolve_mod_dir(&self.config);
-        match crate::mount::ensure(&self.config.dota_path, &mod_dir) {
-            Ok(_) => self.persist.mounted_mod_dir = mod_dir,
-            Err(e) => {
-                self.set_status(
-                    StatusKind::Error,
-                    crate::trf!(
-                        "Монтирование оверрайдов: {e}",
-                        "Mounting the overrides: {e}"
-                    ),
-                );
-                return;
+        match self.config.file_mount {
+            config::FileMountMode::LanguageFolder => {
+                if let Some(lp) = crate::lang_pak::active_state(&self.config.dota_path) {
+                    if lp.enabled {
+                        if let Err(e) = crate::gamelang::ensure_boot_audio_lang(
+                            &self.config.dota_path,
+                            &lp.lang,
+                        ) {
+                            self.set_status(StatusKind::Error, e);
+                            return;
+                        }
+                    }
+                }
+            }
+            config::FileMountMode::GameInfo => {
+                // Steam may rewrite gameinfo.gi on update; re-check before launching.
+                let mod_dir = config::resolve_mod_dir(&self.config);
+                match crate::mount::ensure(&self.config.dota_path, &mod_dir) {
+                    Ok(_) => self.persist.mounted_mod_dir = mod_dir,
+                    Err(e) => {
+                        self.set_status(
+                            StatusKind::Error,
+                            crate::trf!(
+                                "Монтирование оверрайдов: {e}",
+                                "Mounting the overrides: {e}"
+                            ),
+                        );
+                        return;
+                    }
+                }
             }
         }
         let args = gsi::with_launch_flag(&self.config.launch_args);
@@ -483,9 +500,62 @@ impl LauncherApp {
         }
         if finished {
             self.runtime.job = None;
+            self.runtime
+                .fs_probe
+                .refresh_lang_pak(&self.config.dota_path);
             if hide {
                 crate::tray::set_window_hidden(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+    }
+
+    /// Instantly enables or disables applied language-folder overrides by renaming
+    /// `pakNN_dir.vpk` <-> `pakNN_dir.vpk.off` without deleting or rebuilding.
+    pub(super) fn toggle_file_overrides(&mut self) {
+        let Some(_guard) = self.game_file_guard() else {
+            return;
+        };
+        let Some(current) = crate::lang_pak::active_state(&self.config.dota_path) else {
+            self.runtime.fs_probe.lang_pak = None;
+            self.set_status(
+                StatusKind::Warn,
+                crate::tr!(
+                    "Файловый пресет ещё не применён.",
+                    "File preset has not been applied yet."
+                ),
+            );
+            return;
+        };
+        let want_enable = !current.enabled;
+        match crate::lang_pak::set_enabled(&self.config.dota_path, want_enable) {
+            Ok(updated) => {
+                let msg = if updated.enabled {
+                    crate::trf!(
+                        "Оверрайды включены (dota_{}/pak{:02}_dir.vpk)",
+                        "Overrides enabled (dota_{}/pak{:02}_dir.vpk)",
+                        updated.lang,
+                        updated.slot
+                    )
+                } else {
+                    crate::trf!(
+                        "Оверрайды отключены (dota_{}/pak{:02}_dir.vpk.off)",
+                        "Overrides disabled (dota_{}/pak{:02}_dir.vpk.off)",
+                        updated.lang,
+                        updated.slot
+                    )
+                };
+                self.runtime.fs_probe.lang_pak = Some(updated);
+                self.runtime
+                    .fs_probe
+                    .refresh_lang_pak(&self.config.dota_path);
+                self.set_status(StatusKind::Ok, msg);
+            }
+            Err(e) => {
+                self.runtime
+                    .fs_probe
+                    .refresh_lang_pak(&self.config.dota_path);
+                self.set_status(StatusKind::Warn, e);
             }
         }
     }
@@ -512,10 +582,23 @@ impl LauncherApp {
             if let Err(e) = crate::schema_mount::remove(&dota) {
                 errors.push(e);
             }
-            match crate::mount::uninstall(&dota, &mod_dir) {
+            if let Err(e) = crate::lang_pak::remove_all_owned(&dota) {
+                errors.push(e);
+            }
+            let uninstall_res = match crate::mount::uninstall(&dota, &mod_dir) {
+                Ok(m) => Ok(m),
+                Err(e) => match crate::mount::default_mod_dir(&dota) {
+                    Some(default_dir) if default_dir != mod_dir => {
+                        crate::mount::uninstall(&dota, &default_dir)
+                    }
+                    _ => Err(e),
+                },
+            };
+            match uninstall_res {
                 Ok(_) => self.persist.mounted_mod_dir.clear(),
                 Err(e) => errors.push(e),
             }
+            self.runtime.fs_probe.refresh_lang_pak(&dota);
         } else {
             errors.push(crate::tr!("Не указан путь к Dota 2", "Dota 2 path is missing").into());
         }

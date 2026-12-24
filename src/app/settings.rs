@@ -311,6 +311,18 @@ impl LauncherApp {
             all[start..].join("\n")
         };
         let profile = self.active_profile();
+        let file_mode_desc = match self.config.file_mount {
+            config::FileMountMode::LanguageFolder => match &self.runtime.fs_probe.lang_pak {
+                Some(lp) => format!(
+                    "files/lang_folder (dota_{}/pak{:02}_dir.vpk{})",
+                    lp.lang,
+                    lp.slot,
+                    if lp.enabled { "" } else { ".off" }
+                ),
+                None => "files/lang_folder (none)".to_string(),
+            },
+            config::FileMountMode::GameInfo => "files/gameinfo".to_string(),
+        };
         format!(
             "Launcher v{}\n\
              Mode: {}\n\
@@ -322,9 +334,9 @@ impl LauncherApp {
              \n--- launcher.log (last 25) ---\n{}\n",
             crate::update::CURRENT_VERSION,
             if self.config.memory_swap {
-                "memory"
+                "memory".to_string()
             } else {
-                "files"
+                file_mode_desc
             },
             std::path::Path::new(&self.config.dota_path).is_file(),
             crate::inject::find_dll().is_some(),
@@ -346,12 +358,17 @@ impl LauncherApp {
         let mut lang_changed = false;
         let mut save = false;
         let mut remount = false;
+        let mut target_mount: Option<config::FileMountMode> = None;
         let mut switch_to_memory = false;
+        let mut toggle_off = false;
         let mut browse_dota = false;
         let mut browse_mod_dir = false;
         self.refresh_fs_probes(ctx);
         let dota_valid = self.runtime.fs_probe.dota_valid;
         let dll_found = self.runtime.fs_probe.dll_found;
+        let lang_pak = self.runtime.fs_probe.lang_pak.clone();
+        let lang_res = self.runtime.fs_probe.lang_res.clone();
+        let busy = self.runtime.busy();
         let catalog_len = self.catalog.skins.len();
         let active_items = self.active_profile().skins.len();
 
@@ -452,8 +469,8 @@ impl LauncherApp {
                                         Icon::Folder,
                                         crate::tr!("Файловый режим (VPK)", "File mode (VPK)"),
                                         crate::tr!(
-                                            "Без DLL: папка оверрайдов и gameinfo.gi, работают свои файлы",
-                                            "No DLL: overrides folder via gameinfo.gi, supports custom files"
+                                            "Без DLL и правки gameinfo.gi: dota_<lang>/pakNN_dir.vpk, стили, частицы, пустые слоты",
+                                            "No DLL or gameinfo.gi edits: dota_<lang>/pakNN_dir.vpk, styles, particles, empty slots"
                                         ),
                                         !self.config.memory_swap,
                                     )
@@ -490,27 +507,141 @@ impl LauncherApp {
                                         crate::tr!("Пока открыт лаунчер. Предмет кладётся в активный пресет вместо предмета того же слота.", "While the launcher is open. The item goes into the active preset in place of the item of the same slot."),
                                     );
                                 } else {
-                                    field_label(ui, crate::tr!("Папка оверрайдов", "Overrides folder"));
-                                    ui.horizontal(|ui| {
-                                        let w = (ui.available_width() - theme::CONTROL_H - 8.0).max(160.0);
-                                        if theme::input(ui, &mut self.persist.mod_dir_draft, crate::tr!("пусто = <dota>\\game\\dota_skins", "empty = <dota>\\game\\dota_skins"), w, None, false)
-                                            .lost_focus()
-                                        {
-                                            remount = true;
-                                        }
-                                        if theme::button(ui, Some(Icon::Folder), "", egui::vec2(theme::CONTROL_H, 0.0), Kind::Secondary)
-                                            .on_hover_text(crate::tr!("Выбрать папку оверрайдов…", "Choose overrides folder…"))
-                                            .clicked()
-                                        {
-                                            browse_mod_dir = true;
+                                    field_label(ui, crate::tr!("Способ монтирования", "Mount method"));
+                                    let mount_label = |m: config::FileMountMode| match m {
+                                        config::FileMountMode::LanguageFolder => crate::tr!(
+                                            "Языковая папка dota_<lang> (рекомендуется, без правки gameinfo.gi)",
+                                            "Language folder dota_<lang> (recommended, no gameinfo.gi edits)"
+                                        ),
+                                        config::FileMountMode::GameInfo => crate::tr!(
+                                            "Своя папка через gameinfo.gi (для свободных файлов)",
+                                            "Custom folder via gameinfo.gi (for loose files)"
+                                        ),
+                                    };
+                                    let mut mount_mode = self.config.file_mount;
+                                    theme::combo(ui, "file_mount_mode", mount_label(mount_mode), ui.available_width(), |ui| {
+                                        for m in [config::FileMountMode::LanguageFolder, config::FileMountMode::GameInfo] {
+                                            ui.selectable_value(&mut mount_mode, m, mount_label(m));
                                         }
                                     });
-                                    ui.add_space(4.0);
-                                    if theme::toggle(ui, &mut self.config.pack_vpk, crate::tr!("Собирать в pak01_dir.vpk", "Pack into pak01_dir.vpk"))
-                                        .on_hover_text(crate::tr!("Иначе файлы копируются в папку оверрайдов как есть", "Otherwise files are copied into the overrides folder as they are"))
-                                        .changed()
-                                    {
-                                        save = true;
+                                    if mount_mode != self.config.file_mount {
+                                        target_mount = Some(mount_mode);
+                                        remount = true;
+                                    }
+                                    ui.add_space(8.0);
+
+                                    if self.config.file_mount == config::FileMountMode::LanguageFolder {
+                                        field_label(ui, crate::tr!("Языковая папка (boot.vcfg)", "Language folder (boot.vcfg)"));
+                                        let mut chosen_lang = self.config.lang_folder.clone();
+                                        theme::combo(
+                                            ui,
+                                            "file_lang_folder",
+                                            crate::gamelang::folder_label(&chosen_lang),
+                                            320.0,
+                                            |ui| {
+                                                for code in ["", "russian", "schinese", "koreana"] {
+                                                    ui.selectable_value(
+                                                        &mut chosen_lang,
+                                                        code.to_string(),
+                                                        crate::gamelang::folder_label(code),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if chosen_lang != self.config.lang_folder {
+                                            self.config.lang_folder = chosen_lang;
+                                            save = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if dota_valid {
+                                            if let Some(lp) = &lang_pak {
+                                                ui.horizontal(|ui| {
+                                                    let (text, color) = if lp.enabled {
+                                                        (
+                                                            crate::trf!(
+                                                                "Активен: dota_{}/pak{:02}_dir.vpk",
+                                                                "Active: dota_{}/pak{:02}_dir.vpk",
+                                                                lp.lang,
+                                                                lp.slot
+                                                            ),
+                                                            theme::EQUIPPED,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            crate::trf!(
+                                                                "Отключён: dota_{}/pak{:02}_dir.vpk.off",
+                                                                "Disabled: dota_{}/pak{:02}_dir.vpk.off",
+                                                                lp.lang,
+                                                                lp.slot
+                                                            ),
+                                                            theme::WARN,
+                                                        )
+                                                    };
+                                                    status_line(ui, &text, color);
+                                                    ui.add_space(8.0);
+                                                    let btn = if lp.enabled {
+                                                        crate::tr!("Выключить (.off)", "Disable (.off)")
+                                                    } else {
+                                                        crate::tr!("Включить", "Enable")
+                                                    };
+                                                    if theme::button(
+                                                        ui,
+                                                        None,
+                                                        btn,
+                                                        egui::Vec2::ZERO,
+                                                        Kind::Secondary,
+                                                    )
+                                                    .clicked()
+                                                        && !busy
+                                                    {
+                                                        toggle_off = true;
+                                                    }
+                                                });
+                                            } else if let Some(resolved) = &lang_res {
+                                                let hint = crate::trf!(
+                                                    "Пресет будет собран в game\\dota_{}\\pakNN_dir.vpk (без правки gameinfo.gi)",
+                                                    "Preset will be packed into game\\dota_{}\\pakNN_dir.vpk (no gameinfo.gi edits)",
+                                                    resolved.folder
+                                                );
+                                                status_line(ui, &hint, theme::TEXT_DIM);
+                                            }
+                                            if lang_res
+                                                .as_ref()
+                                                .is_some_and(|r| r.steam_blocks_mount)
+                                            {
+                                                status_line(
+                                                    ui,
+                                                    crate::tr!(
+                                                        "Внимание: в параметрах запуска задан конфликтующий флаг -language — Dota не смонтирует dota_<lang>",
+                                                        "Warning: launch options contain a conflicting -language flag — Dota will not mount dota_<lang>"
+                                                    ),
+                                                    theme::WARN,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        field_label(ui, crate::tr!("Папка оверрайдов", "Overrides folder"));
+                                        ui.horizontal(|ui| {
+                                            let w = (ui.available_width() - theme::CONTROL_H - 8.0).max(160.0);
+                                            if theme::input(ui, &mut self.persist.mod_dir_draft, crate::tr!("пусто = <dota>\\game\\dota_skins", "empty = <dota>\\game\\dota_skins"), w, None, false)
+                                                .lost_focus()
+                                            {
+                                                remount = true;
+                                            }
+                                            if theme::button(ui, Some(Icon::Folder), "", egui::vec2(theme::CONTROL_H, 0.0), Kind::Secondary)
+                                                .on_hover_text(crate::tr!("Выбрать папку оверрайдов…", "Choose overrides folder…"))
+                                                .clicked()
+                                            {
+                                                browse_mod_dir = true;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        if theme::toggle(ui, &mut self.config.pack_vpk, crate::tr!("Собирать в pak01_dir.vpk", "Pack into pak01_dir.vpk"))
+                                            .on_hover_text(crate::tr!("Иначе файлы копируются в папку оверрайдов как есть", "Otherwise files are copied into the overrides folder as they are"))
+                                            .changed()
+                                        {
+                                            save = true;
+                                        }
                                     }
                                 }
                             },
@@ -633,9 +764,12 @@ impl LauncherApp {
                 remount = true;
             }
         }
+        if toggle_off {
+            self.toggle_file_overrides();
+        }
         if remount && !switch_to_memory {
-            // a new overrides folder is mounted in place of the old one
-            self.save_file_mode();
+            // a new overrides folder or mount mode is transacted atomically
+            self.save_file_mode(target_mount);
         } else if save {
             self.autosave_config();
         }

@@ -27,6 +27,10 @@ pub struct Plan {
     /// stand-in models still mount a patched `items_game.txt` via `schema_mount.rs`
     /// (`game/dota_local_pack/pak01_dir.vpk`, `gameinfo_branchspecific.gi`, `dota.signatures`).
     pub memory_swap: bool,
+    /// File mode mount strategy (`LanguageFolder` = `dota_<lang>/pakNN_dir.vpk`, `GameInfo` = legacy `mod_dir`).
+    pub file_mount: crate::config::FileMountMode,
+    /// Explicit voice folder override (`""` = auto-detect from `boot.vcfg` / Steam `-language`).
+    pub lang_folder: String,
     /// The items the account wears (owned.rs): their files take the preset's too.
     pub owned: std::collections::HashSet<u32>,
     /// The prismatic gems picked per item (gems.rs): the item and the colour's name.
@@ -100,6 +104,8 @@ impl Plan {
             launch_args: config.launch_args.clone(),
             restart,
             memory_swap: config.memory_swap,
+            file_mount: config.file_mount,
+            lang_folder: config.lang_folder.clone(),
             owned,
             gems: crate::gems::chosen(catalog, &profile.gems),
             kinetic_gems: crate::gems::chosen_kinetics(&chosen, &profile.kinetic_gems),

@@ -414,6 +414,7 @@ mod tests {
         let cfg = crate::config::Config {
             dota_path: f.exe.clone(),
             memory_swap: false,
+            file_mount: crate::config::FileMountMode::GameInfo,
             ..Default::default()
         };
         let info = f.game.join("dota/gameinfo.gi");

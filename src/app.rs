@@ -106,8 +106,10 @@ impl LauncherApp {
         let gsi_error = game_dir
             .as_deref()
             .and_then(|dir| gsi::install_cfg(dir).err());
-        // Make sure the override folder is actually mounted by the game.
+        // Make sure the override folder is actually mounted by the game (GameInfo mode only).
         let mod_dir = config::resolve_mod_dir(&config);
+        let uses_gameinfo =
+            !config.memory_swap && config.file_mount == config::FileMountMode::GameInfo;
         let mount_result = if let Err(e) = &recovery {
             Err(e.clone())
         } else if config.memory_swap {
@@ -116,10 +118,16 @@ impl LauncherApp {
                 "memory mode, the overrides folder is not used"
             )
             .to_string())
+        } else if !uses_gameinfo {
+            Ok(crate::tr!(
+                "языковая папка dota_<lang>, gameinfo.gi не изменяется",
+                "language folder dota_<lang>, gameinfo.gi is not modified"
+            )
+            .to_string())
         } else {
             crate::mount::ensure(&config.dota_path, &mod_dir)
         };
-        let mounted_mod_dir = if !config.memory_swap && mount_result.is_ok() {
+        let mounted_mod_dir = if uses_gameinfo && mount_result.is_ok() {
             mod_dir
         } else {
             PathBuf::new()
@@ -211,7 +219,14 @@ impl LauncherApp {
 
         let tray = Some(crate::tray::Tray::start(cc.egui_ctx.clone()));
 
-        let fs_probe = FsProbeCache::new(config.dota_path.clone(), initial_has_dota);
+        let fs_probe = FsProbeCache::new(
+            cc.egui_ctx.clone(),
+            config.dota_path.clone(),
+            config.lang_folder.clone(),
+            config.launch_args.clone(),
+            config.memory_swap,
+            initial_has_dota,
+        );
         let initial_rarities = (0, present_rarities(&catalog));
 
         let applied_dota_path = config.dota_path.clone();

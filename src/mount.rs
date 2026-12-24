@@ -341,8 +341,17 @@ pub fn recover(dota_exe: &str, mod_dir: &Path) -> Result<(), String> {
 pub(crate) fn recover_startup(cfg: &crate::config::Config) -> Result<(), String> {
     let dir = crate::config::resolve_mod_dir(cfg);
     let exe = &cfg.dota_path;
-    if cfg.memory_swap || exe.is_empty() || dir.file_name().is_none() {
-        return recover(exe, &dir);
+    if cfg.memory_swap
+        || cfg.file_mount != crate::config::FileMountMode::GameInfo
+        || exe.is_empty()
+        || dir.file_name().is_none()
+    {
+        // Only recover an orphaned stage/backup when `dir` actually resides inside `game/`;
+        // a stale external `mod_dir` from another drive must not break Memory or LanguageFolder mode.
+        if !exe.is_empty() && dir.file_name().is_some() && rel_folder(exe, &dir).is_ok() {
+            return crate::apply::recover(&dir);
+        }
+        return Ok(());
     }
     rel_folder(exe, &dir)?;
     crate::apply::recover_with(&dir, || {
