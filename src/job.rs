@@ -8,6 +8,7 @@ use eframe::egui;
 use crate::{apply, dota, gsi, vpk};
 
 mod effects;
+mod file_patches;
 mod files;
 mod layout;
 mod memory;
@@ -15,6 +16,7 @@ mod plan;
 use effects::{
     apply_emblem, apply_item_effects, apply_kinetic_gems, filter_invalid_swaps, populate_hero_map,
 };
+use file_patches::FilePatchPlan;
 use files::run_file_mode;
 pub(crate) use layout::schema_layout;
 use layout::SchemaLayout;
@@ -104,6 +106,8 @@ struct JobBuild {
     install: apply::Install,
     reqs: Vec<crate::extract::Req>,
     glow_lines: Vec<String>,
+    file_glows: Vec<crate::visuals::Glow>,
+    file_patches: FilePatchPlan,
     empty_slots: usize,
     weather: Option<u32>,
     river: Option<u32>,
@@ -121,6 +125,8 @@ impl JobBuild {
             // Item models first: the first override of a file wins.
             reqs: plan.overrides.clone(),
             glow_lines: Vec::new(),
+            file_glows: Vec::new(),
+            file_patches: FilePatchPlan::default(),
             empty_slots: 0,
             weather: None,
             river: None,
@@ -185,6 +191,8 @@ fn run(plan: &Plan, step: &dyn Fn(&str), effects: &mut JobEffects) -> Result<Str
         }
         if plan.memory_swap {
             apply_memory_extras(plan, &data_arc, game_dir, was_running, &mut build);
+        } else {
+            build.file_patches = file_patches::build_file_patch_plan(plan, data, &mut build);
         }
         // Weather and river vials: no file to swap, the game turns them on via convars.
         build.weather = plan.general.iter().find_map(|g| data.index.weather_type(g));

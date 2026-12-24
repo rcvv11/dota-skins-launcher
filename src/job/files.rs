@@ -30,6 +30,7 @@ pub(super) fn run_file_mode(
         reqs,
         mut skipped,
         mut install,
+        file_patches,
         weather,
         river,
         ..
@@ -44,6 +45,24 @@ pub(super) fn run_file_mode(
         let (extra, missed) = crate::extract::extract(&reqs, game_dir, &cache)?;
         skipped.extend(missed);
 
+        if !file_patches.is_empty() && !extra.is_empty() {
+            step(crate::tr!(
+                "Патчу модели, стили и эффекты (.vmdl_c)…",
+                "Patching models, styles, and effects (.vmdl_c)…"
+            ));
+            let patched = super::file_patches::apply_file_patches(
+                game_dir,
+                &extra,
+                &file_patches,
+                &mut skipped,
+            )?;
+            for (dst, cached_path) in &extra {
+                if let Some(bytes) = patched.get(&dst.to_ascii_lowercase()) {
+                    crate::config::atomic_write(cached_path, bytes)
+                        .map_err(|e| format!("{}: {e}", cached_path.display()))?;
+                }
+            }
+        }
         // Place catalog/extracted files BEFORE user-attached custom mods/VPKs so
         // last-mapping-wins in `apply::collect_sources` never lets stock self-reqs
         // overwrite a user's custom hero body mod.

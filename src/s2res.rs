@@ -284,6 +284,7 @@ use kv3_v0::read_v0_value;
 mod kv3_reader;
 use kv3_reader::*;
 mod kv3_bin;
+pub(crate) use kv3_bin::extract_kv3_blocks as extract_kv3_blocks_pub;
 use kv3_bin::*;
 mod snapshot;
 pub use snapshot::parse_vsnap_native;

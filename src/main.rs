@@ -38,6 +38,7 @@ mod preview_fx;
 mod profile_ops;
 mod quick_equip;
 mod s2model;
+mod s2patch;
 mod s2res;
 mod s2wardrobe;
 mod schema;

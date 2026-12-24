@@ -118,9 +118,11 @@ pub(super) fn apply_item_effects(
         &plan.owned,
     );
     reqs.extend(hero_reqs);
-    append_hero_glow_lines(plan, data, game_dir, &glows, reqs, &mut build.glow_lines);
     if plan.memory_swap {
+        append_hero_glow_lines(plan, data, game_dir, &glows, reqs, &mut build.glow_lines);
         append_memory_item_lines(plan, data, &mut build.glow_lines);
+    } else {
+        build.file_glows.extend(glows);
     }
     apply_material_groups(plan, data, game_dir, step, reqs, &mut build.glow_lines);
     apply_general_overrides(
@@ -262,6 +264,8 @@ fn apply_material_groups(
             }
         }
     }
+    // In file mode, material-group styles are baked directly into `.vmdl_c` by `s2patch::model_skin`,
+    // avoiding global `.vmat` overwrites that leak onto unrelated models.
     let vmat_wanted: Vec<_> = if plan.memory_swap {
         wanted
             .iter()
@@ -271,7 +275,7 @@ fn apply_material_groups(
             .cloned()
             .collect()
     } else {
-        wanted.clone()
+        Vec::new()
     };
     if !vmat_wanted.is_empty() {
         step(crate::tr!(

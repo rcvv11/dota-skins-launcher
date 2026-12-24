@@ -3,7 +3,7 @@ use super::*;
 /// Splits concatenated uncompressed binary blobs using `block_count` `u32` lengths
 /// stored in `tail` (skipping optional `0xFFEEDD00` trailer / padding), decompressing
 /// LZ4 frames if `lz4_src` is provided.
-pub(super) fn extract_kv3_blocks(
+pub(crate) fn extract_kv3_blocks(
     tail: &[u8],
     block_count: usize,
     block_total_uncomp: usize,

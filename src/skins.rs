@@ -143,8 +143,11 @@ pub fn wanted<'a>(table: &Table, items: &'a [HeroItem]) -> Vec<(&'a HeroItem, St
             if skin == 0 {
                 return Vec::new();
             }
-            // The item's own model and any hero body/entity models it overrides.
+            // The item's own model, style-specific model_player, and any hero body/entity models it overrides.
             let mut models: Vec<String> = h.model.iter().map(|m| m.trim().to_string()).collect();
+            if let Some(sm) = table.style_model(&h.item) {
+                models.push(sm.trim().to_string());
+            }
             for m in table.modifiers(&h.item).unwrap_or_default() {
                 if m.kind == "entity_model" {
                     models.extend(m.modifier.map(|p| p.trim().to_string()));

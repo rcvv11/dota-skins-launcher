@@ -261,6 +261,14 @@ impl<'a> Kv3Reader<'a> {
                 };
                 Some(Kv3::Num(v as f64))
             }
+            22 => {
+                let v = if use_aux {
+                    self.aux.as_mut()?.byte()? as i8
+                } else {
+                    self.main.byte()? as i8
+                };
+                Some(Kv3::Num(v as f64))
+            }
             23 => {
                 let v = if use_aux {
                     self.aux.as_mut()?.byte()?

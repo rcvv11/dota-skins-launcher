@@ -70,6 +70,8 @@ pub struct Modifier {
     pub skin: Option<u32>,
     /// An `arcana_level` modifier's level (`"level"`).
     pub level: Option<u32>,
+    /// A `bodygroup_visibility` modifier's choice index (`"value"`).
+    pub value: Option<u32>,
     /// A particle's `"spawn_in_loadout_only"`: 1 the menu's (loadout) models only, 2 the
     /// game only (Razor's arcana: its `_game` effects next to the loadout ones).
     pub loadout: Option<u32>,
@@ -394,6 +396,60 @@ impl Table {
         Some(mods)
     }
 
+    /// Bodygroup choices declared by an item (`bodygroup_visibility` / `bodygroup` modifiers):
+    /// returns `(optional_target_vmdl, bodygroup_name, choice_index)`.
+    pub fn bodygroup_choices(&self, item: &ItemRef) -> Vec<(Option<String>, String, u32)> {
+        let mut out = Vec::new();
+        let Some(mods) = self.modifiers(item) else {
+            return out;
+        };
+        for m in mods {
+            if m.kind == "bodygroup_visibility" {
+                let Some(group) = m
+                    .modifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let target = m
+                    .asset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.ends_with(".vmdl"))
+                    .map(str::to_string);
+                let choice = m.value.or(m.level).unwrap_or(1);
+                out.push((target, group.to_string(), choice));
+            } else if m.kind == "bodygroup" {
+                let asset = m.asset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if let Some(a) = asset.filter(|s| s.ends_with(".vmdl")) {
+                    if let Some(group) = m
+                        .modifier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let choice = m.value.or(m.level).unwrap_or(1);
+                        out.push((Some(a.to_string()), group.to_string(), choice));
+                    }
+                } else if let Some(group) = asset {
+                    let choice = m
+                        .value
+                        .or_else(|| {
+                            m.modifier
+                                .as_deref()
+                                .and_then(|v| v.trim().parse::<u32>().ok())
+                        })
+                        .or(m.level)
+                        .unwrap_or(1);
+                    out.push((None, group.to_string(), choice));
+                }
+            }
+        }
+        out
+    }
+
     /// Every `asset_modifier` in the `visuals` of the block at `block`.
     fn modifiers_in(&self, block: (usize, usize)) -> Vec<Modifier> {
         let text: &[u8] = &self.text;
@@ -415,6 +471,7 @@ impl Table {
                     style: scalar(body, b"style").and_then(|v| v.trim().parse().ok()),
                     skin: scalar(body, b"skin").and_then(|v| v.trim().parse().ok()),
                     level: scalar(body, b"level").and_then(|v| v.trim().parse().ok()),
+                    value: scalar(body, b"value").and_then(|v| v.trim().parse().ok()),
                     loadout: scalar(body, b"spawn_in_loadout_only")
                         .and_then(|v| v.trim().parse().ok()),
                     control_point: scalar(body, b"control_point_number")
@@ -530,5 +587,44 @@ mod tests {
             style: 0,
         };
         assert_eq!(table.visual_skin(&item), Some(2));
+    }
+
+    #[test]
+    fn bodygroup_visibility_parses_asset_target_modifier_group_and_value_choice() {
+        let raw = br#""items_game"
+{
+	"items"
+	{
+		"42"
+		{
+			"name"		"Tide Piece"
+			"visuals"
+			{
+				"asset_modifier0"
+				{
+					"type"		"bodygroup_visibility"
+					"asset"		"models/items/tidehunter/tidehunter_arcana/tidehunter_arcana.vmdl"
+					"modifier"	"arm_l"
+					"value"		"1"
+				}
+			}
+		}
+	}
+}
+"#;
+        let table = Table::new(std::sync::Arc::from(raw.as_slice()));
+        let item = ItemRef {
+            name: "Tide Piece".into(),
+            index: Some(42),
+            style: 0,
+        };
+        assert_eq!(
+            table.bodygroup_choices(&item),
+            vec![(
+                Some("models/items/tidehunter/tidehunter_arcana/tidehunter_arcana.vmdl".into()),
+                "arm_l".into(),
+                1
+            )]
+        );
     }
 }
