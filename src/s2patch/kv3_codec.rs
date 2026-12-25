@@ -113,7 +113,6 @@ impl Kv3Node {
         Self { flag: 0, val }
     }
 
-    #[cfg(test)]
     pub fn flagged(flag: u8, val: Kv3Val) -> Self {
         Self { flag, val }
     }
@@ -122,17 +121,14 @@ impl Kv3Node {
         Self::plain(Kv3Val::Str(s.into()))
     }
 
-    #[cfg(test)]
     pub fn resource(s: impl Into<String>) -> Self {
         Self::flagged(FLAG_RESOURCE, Kv3Val::Str(s.into()))
     }
 
-    #[cfg(test)]
     pub fn i32(v: i32) -> Self {
         Self::plain(Kv3Val::Int32(v))
     }
 
-    #[cfg(test)]
     pub fn u32(v: u32) -> Self {
         Self::plain(Kv3Val::UInt32(v))
     }
@@ -155,7 +151,10 @@ impl Kv3Node {
         Self::plain(Kv3Val::Obj(entries))
     }
 
-    #[cfg(test)]
+    pub fn arr(items: Vec<Kv3Node>) -> Self {
+        Self::plain(Kv3Val::Arr(items))
+    }
+
     pub fn typed_arr(elem_ty: u8, elem_flag: u8, items: Vec<Kv3Node>) -> Self {
         Self::plain(Kv3Val::TypedArr {
             elem_ty,
@@ -276,6 +275,19 @@ impl Kv3Node {
             Kv3Val::Int32(v) if value <= i32::MAX as u64 => *v = value as i32,
             Kv3Val::Int32(v) if value == u64::MAX => *v = -1,
             _ => self.val = Kv3Val::UInt64(value),
+        }
+    }
+
+    /// Sets an integer value while preserving this node's existing integer storage width if possible.
+    pub fn set_i32_preserving_type(&mut self, value: i32) {
+        match &mut self.val {
+            Kv3Val::Int32(v) => *v = value,
+            Kv3Val::UInt32(v) => *v = value as u32,
+            Kv3Val::Int16(v) => *v = value as i16,
+            Kv3Val::UInt16(v) => *v = value as u16,
+            Kv3Val::Int64(v) => *v = i64::from(value),
+            Kv3Val::UInt64(v) => *v = value as u64,
+            _ => self.val = Kv3Val::Int32(value),
         }
     }
 

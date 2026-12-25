@@ -396,6 +396,54 @@ impl Table {
         Some(mods)
     }
 
+    /// Additional wearable `.vmdl` paths declared by an item (`asset_modifier` with
+    /// `"type" "additional_wearable"` or top-level `"additional_wearable"` scalar).
+    pub fn additional_wearables(&self, item: &ItemRef) -> Vec<String> {
+        let Some(block) = self.find(item) else {
+            return Vec::new();
+        };
+        self.additional_wearables_in_block(block, Some(item.style))
+    }
+
+    /// Additional wearable `.vmdl` paths declared by a hero slot's `default_item`.
+    pub fn default_additional_wearables(&self, npc: &str, slot: &str) -> Vec<String> {
+        let Some(block) = self.default_item(npc, slot) else {
+            return Vec::new();
+        };
+        self.additional_wearables_in_block(block, Some(0))
+    }
+
+    fn additional_wearables_in_block(
+        &self,
+        block: (usize, usize),
+        style: Option<u32>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let (open, close) = block;
+        if let Some(m) = scalar(&self.text[open..=close], b"additional_wearable") {
+            let trimmed = m.trim();
+            if trimmed.ends_with(".vmdl") {
+                out.push(trimmed.to_string());
+            }
+        }
+        for m in self.modifiers_in(block) {
+            if let Some(s) = style {
+                if m.style.is_some_and(|ms| ms != s) {
+                    continue;
+                }
+            }
+            if m.kind == "additional_wearable" {
+                let cand = m.asset.as_deref().or(m.modifier.as_deref());
+                if let Some(p) = cand.map(str::trim).filter(|p| p.ends_with(".vmdl")) {
+                    if !out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Bodygroup choices declared by an item (`bodygroup_visibility` / `bodygroup` modifiers):
     /// returns `(optional_target_vmdl, bodygroup_name, choice_index)`.
     pub fn bodygroup_choices(&self, item: &ItemRef) -> Vec<(Option<String>, String, u32)> {

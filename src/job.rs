@@ -143,21 +143,11 @@ fn run(plan: &Plan, step: &dyn Fn(&str), effects: &mut JobEffects) -> Result<Str
     let was_running = dota::is_running();
 
     let mut build = JobBuild::from_plan(plan);
-    if !plan.memory_swap {
-        for pick in &plan.schema_picks {
-            build.skipped.push(crate::extract::Skip::new(
-                &pick.name,
-                crate::tr!(
-                    "пустой слот, файла для подмены нет",
-                    "empty slot, no file to replace"
-                ),
-            ));
-        }
-    }
     // memory mode: always, the item table with the stand-ins is mounted from
     // Dota's start whatever the preset
     let needs_table = !plan.general.is_empty()
         || !plan.hero_items.is_empty()
+        || !plan.schema_picks.is_empty()
         || !plan.ability_effects.is_empty()
         || !plan.kinetic_gems.is_empty()
         || !plan.ethereal_gems.is_empty()

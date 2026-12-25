@@ -1,6 +1,7 @@
 //! Builds and applies Source 2 binary `.vmdl_c` patches (`src/s2patch/`) for file mode:
 //! styles (`model_skin`), bodygroups (`bodygroup_visibility` / `arcana_level`),
-//! and ambient effects (`particle_create`).
+//! ambient effects (`particle_create`), empty-slot & `additional_wearable` mesh merges,
+//! activity-modifier promotion, and online `ASEQ` sequence alignment.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -8,13 +9,26 @@ use std::path::{Path, PathBuf};
 use super::{JobBuild, Plan};
 use crate::extract::{compiled_path, Req, Skip};
 use crate::gamedata::GameData;
+use crate::s2patch::model_sequences::ActivityModSpec;
 use crate::s2patch::{self, ModelPatchSpec};
+
+#[derive(Clone, Debug)]
+struct PendingWearable {
+    item_name: String,
+    src_vmdl_c: String,
+    style_skin: u32,
+    bodygroups: Vec<(String, u32)>,
+    ambient_particles: Vec<String>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct PendingModelPatch {
     style_skin: u32,
     bodygroups: Vec<(String, u32)>,
     ambient_particles: Vec<String>,
+    activity_modifiers: Vec<ActivityModSpec>,
+    align_to_stock_dst: bool,
+    merge_wearables: Vec<PendingWearable>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,8 +52,8 @@ fn active_reqs(reqs: &[Req]) -> Vec<Req> {
 }
 
 /// Computes per-output-`.vmdl_c` binary patches for file mode and injects any
-/// necessary self-override `Req`s (e.g. hero body models hosting styles, bodygroups,
-/// or ambient particles).
+/// necessary self-override `Req`s (e.g. hero body models hosting merged empty-slot
+/// wearables, bodygroups, styles, ambient particles, or promoted activity modifiers).
 pub(super) fn build_file_patch_plan(
     plan: &Plan,
     data: &GameData,
@@ -60,6 +74,12 @@ pub(super) fn build_file_patch_plan(
             .map(|m| compiled_path(m).to_ascii_lowercase())
             .filter(|m| m.ends_with(".vmdl_c"))
     };
+
+    // Map hero_item name -> metadata for quick lookup when resolving schema_picks & glows.
+    let mut hero_item_by_name: HashMap<&str, &crate::visuals::HeroItem> = HashMap::new();
+    for h in &plan.hero_items {
+        hero_item_by_name.entry(h.item.name.as_str()).or_insert(h);
+    }
 
     let model_swaps = crate::visuals::model_swaps(index, &plan.hero_items);
     let winning = active_reqs(&build.reqs);
@@ -217,10 +237,110 @@ pub(super) fn build_file_patch_plan(
         }
     }
 
-    // 3. Collect unplaced ambient particles (`particle_create` glows) onto every
-    // matching `.vmdl_c` dst (including owned donor siblings).
+    // 3. Determine which `plan.schema_picks` will actually be merged into a hero body,
+    // filtering out `menu_only` classic items (suppressed when a persona is active) and
+    // persona slots already satisfied by `persona_defaults` swaps in `build.reqs`.
+    struct PlannedMerge {
+        item_name: String,
+        body_dst: String,
+        src_c: String,
+        style_skin: u32,
+        bodygroups: Vec<(String, u32)>,
+    }
+    let mut mergeable_pick_names: HashSet<String> = HashSet::new();
+    let mut resolved_schema_picks: HashSet<String> = HashSet::new();
+    let mut planned_merges: Vec<PlannedMerge> = Vec::new();
+    for pick in &plan.schema_picks {
+        if plan.menu_only.contains(&pick.name) {
+            resolved_schema_picks.insert(pick.name.clone());
+            continue;
+        }
+        // Persona slots swapped via `persona_defaults` already have a `Req` in `build.reqs`.
+        if winning
+            .iter()
+            .any(|r| r.id == pick.name && r.dst.ends_with(".vmdl_c"))
+        {
+            resolved_schema_picks.insert(pick.name.clone());
+            continue;
+        }
+        let raw_model = pick.model.trim();
+        let npc = npcs.get(&crate::schema::norm(&pick.hero));
+        let body_dst = npc.and_then(|n| hero_body_dst(n));
+        if !crate::schema::wearable_slot_any(&pick.slot) || !raw_model.ends_with(".vmdl") {
+            build.skipped.push(Skip::new(
+                &pick.name,
+                crate::tr!(
+                    "пустой слот, файла для подмены нет",
+                    "empty slot, no file to replace"
+                ),
+            ));
+            continue;
+        }
+        let Some(body_dst) = body_dst else {
+            build.skipped.push(Skip::new(
+                &pick.name,
+                crate::tr!(
+                    "пустой слот: не найдена модель тела героя",
+                    "empty slot: hero body model not found"
+                ),
+            ));
+            continue;
+        };
+
+        // Resolve style_model and model_swaps (e.g. Arcana refits) before computing `src_c`.
+        let mut effective_model = raw_model.to_string();
+        if let Some(hi) = hero_item_by_name.get(pick.name.as_str()) {
+            if let Some(sm) = index.style_model(&hi.item) {
+                if sm.trim().ends_with(".vmdl") {
+                    effective_model = sm.trim().to_string();
+                }
+            }
+        }
+        let mut src_c = compiled_path(&effective_model).to_ascii_lowercase();
+        if let Some(swapped) = model_swaps.get(&src_c) {
+            src_c = swapped.to_ascii_lowercase();
+            effective_model = src_c.strip_suffix("_c").unwrap_or(&src_c).to_string();
+        }
+
+        let style_skin = wanted_skins.get(&src_c).copied().unwrap_or(0);
+        let mut bodygroups = Vec::new();
+        if let Some(&lvl) = arcana_levels.get(&effective_model.to_ascii_lowercase()) {
+            bodygroups.push(("arcana".to_string(), lvl));
+        }
+        if let Some(hi) = hero_item_by_name.get(pick.name.as_str()) {
+            for (target_vmdl, group, choice) in index.bodygroup_choices(&hi.item) {
+                let applies = target_vmdl
+                    .as_deref()
+                    .is_none_or(|t| compiled_path(t).eq_ignore_ascii_case(&src_c));
+                if applies {
+                    bodygroups.push((group, choice));
+                }
+            }
+        }
+        mergeable_pick_names.insert(pick.name.clone());
+        resolved_schema_picks.insert(pick.name.clone());
+        planned_merges.push(PlannedMerge {
+            item_name: pick.name.clone(),
+            body_dst,
+            src_c,
+            style_skin,
+            bodygroups,
+        });
+    }
+
+    // 4. Collect unplaced ambient particles (`particle_create` glows).
+    // Only divert glows to `empty_slot_glows` for picks that will actually be merged;
+    // for all other items, patch EVERY matching `.vmdl_c` dst (including owned donor siblings).
+    let mut empty_slot_glows: HashMap<String, Vec<String>> = HashMap::new();
     for g in &build.file_glows {
         if g.place == 1 {
+            continue;
+        }
+        if mergeable_pick_names.contains(&g.item) {
+            push_unique(
+                empty_slot_glows.entry(g.item.clone()).or_default(),
+                &g.particle,
+            );
             continue;
         }
         let mut targets = find_item_model_dsts(&winning, &g.item, g.model.as_deref());
@@ -236,21 +356,190 @@ pub(super) fn build_file_patch_plan(
         }
     }
 
+    // Finalize planned empty-slot merges now that `empty_slot_glows` is populated.
+    for PlannedMerge {
+        item_name,
+        body_dst,
+        src_c,
+        style_skin,
+        bodygroups,
+    } in planned_merges
+    {
+        let ambient_particles = empty_slot_glows
+            .get(&item_name)
+            .cloned()
+            .unwrap_or_default();
+        ensure_self_req(&mut build.reqs, &item_name, &body_dst);
+        let entry = out.patches.entry(body_dst).or_default();
+        if !entry.merge_wearables.iter().any(|w| w.src_vmdl_c == src_c) {
+            entry.merge_wearables.push(PendingWearable {
+                item_name,
+                src_vmdl_c: src_c,
+                style_skin,
+                bodygroups,
+                ambient_particles,
+            });
+        }
+    }
+    build
+        .skipped
+        .retain(|s| !resolved_schema_picks.contains(&s.name));
+
+    // 5. `additional_wearable` modifiers: if the slot's default item already spawns an
+    // `additional_wearable`, swap it cleanly via `Req` (or skip if identical) instead of
+    // duplicating it on the hero body; otherwise merge into the hero body.
+    for h in &plan.hero_items {
+        let extra = index.additional_wearables(&h.item);
+        if extra.is_empty() {
+            continue;
+        }
+        let skin = index
+            .visual_skin(&h.item)
+            .filter(|&s| s > 0)
+            .unwrap_or(h.item.style);
+        let raw_bg = index.bodygroup_choices(&h.item);
+        for hero in &h.heroes {
+            let Some(npc) = npcs.get(&crate::schema::norm(hero)) else {
+                continue;
+            };
+            let default_extras = index.default_additional_wearables(npc, &h.slot);
+            for (idx_w, add_model) in extra.iter().enumerate() {
+                let src_c = compiled_path(add_model).to_ascii_lowercase();
+                if default_extras
+                    .iter()
+                    .any(|d| compiled_path(d).eq_ignore_ascii_case(&src_c))
+                {
+                    continue;
+                }
+                let bg: Vec<(String, u32)> = raw_bg
+                    .iter()
+                    .filter(|(t, _, _)| {
+                        t.as_deref()
+                            .is_none_or(|m| compiled_path(m).eq_ignore_ascii_case(&src_c))
+                    })
+                    .map(|(_, g, c)| (g.clone(), *c))
+                    .collect();
+                if let Some(def_extra) = default_extras.get(idx_w) {
+                    let dst_c = compiled_path(def_extra).to_ascii_lowercase();
+                    if !build
+                        .reqs
+                        .iter()
+                        .any(|r| r.dst.eq_ignore_ascii_case(&dst_c))
+                    {
+                        build.reqs.push(Req {
+                            id: h.item.name.clone(),
+                            src: src_c,
+                            dst: dst_c.clone(),
+                        });
+                    }
+                    if skin > 0 || !bg.is_empty() {
+                        let entry = out.patches.entry(dst_c).or_default();
+                        if skin > 0 && entry.style_skin == 0 {
+                            entry.style_skin = skin;
+                        }
+                        for (g, c) in &bg {
+                            push_bodygroup(entry, g, *c);
+                        }
+                    }
+                    continue;
+                }
+                let Some(body_dst) = hero_body_dst(npc) else {
+                    continue;
+                };
+                ensure_self_req(&mut build.reqs, &h.item.name, &body_dst);
+                let entry = out.patches.entry(body_dst).or_default();
+                if !entry.merge_wearables.iter().any(|w| w.src_vmdl_c == src_c) {
+                    entry.merge_wearables.push(PendingWearable {
+                        item_name: h.item.name.clone(),
+                        src_vmdl_c: src_c,
+                        style_skin: skin,
+                        bodygroups: bg,
+                        ambient_particles: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Item & kinetic-gem `activity` modifiers -> promote in hero body `ASEQ` / `ANIM`,
+    // preserving optional `ACT_*` activity scoping from `m.asset`.
+    let mut hero_actmods: HashMap<String, Vec<ActivityModSpec>> = HashMap::new();
+    for h in &plan.hero_items {
+        let Some(mods) = index.modifiers(&h.item) else {
+            continue;
+        };
+        let acts: Vec<ActivityModSpec> = mods
+            .into_iter()
+            .filter(|m| m.kind == "activity")
+            .filter_map(|m| {
+                let name = m.modifier?.trim().to_string();
+                (!name.is_empty()).then(|| ActivityModSpec::scoped(m.asset.as_deref(), name))
+            })
+            .collect();
+        if acts.is_empty() {
+            continue;
+        }
+        for hero in &h.heroes {
+            if let Some(npc) = npcs.get(&crate::schema::norm(hero)) {
+                let list = hero_actmods.entry(npc.clone()).or_default();
+                for a in &acts {
+                    push_unique_actmod(list, a);
+                }
+            }
+        }
+    }
+    if !plan.kinetic_gems.is_empty() {
+        for line in crate::gems::kinetic_actmod_lines(data, &plan.kinetic_gems) {
+            let mut parts = line.splitn(3, '|');
+            if let (Some("actmod"), Some(npc), Some(act)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let spec = ActivityModSpec::unscoped(act.trim());
+                push_unique_actmod(hero_actmods.entry(npc.to_string()).or_default(), &spec);
+            }
+        }
+    }
+    for (npc, acts) in hero_actmods {
+        if let Some(body_dst) = hero_body_dst(&npc) {
+            ensure_self_req(&mut build.reqs, &npc, &body_dst);
+            let entry = out.patches.entry(body_dst).or_default();
+            for a in &acts {
+                push_unique_actmod(&mut entry.activity_modifiers, a);
+            }
+        }
+    }
+
+    // 7. Online `ASEQ` alignment whenever a hero body model is replaced by a different model.
+    for r in &winning {
+        if r.dst.ends_with(".vmdl_c")
+            && !r.src.eq_ignore_ascii_case(&r.dst)
+            && all_hero_bodies.contains(&r.dst.to_ascii_lowercase())
+        {
+            out.patches
+                .entry(r.dst.to_ascii_lowercase())
+                .or_default()
+                .align_to_stock_dst = true;
+        }
+    }
+
     out
 }
 
 /// Applies all planned binary `.vmdl_c` patches to the extracted files, returning
 /// a map of `lowercased_dst -> patched_bytes`.
 pub(super) fn apply_file_patches(
-    _game_dir: &Path,
+    game_dir: &Path,
     extracted: &[(String, PathBuf)],
     patch_plan: &FilePatchPlan,
-    _skipped: &mut [Skip],
+    skipped: &mut Vec<Skip>,
 ) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut patched = HashMap::new();
     if patch_plan.is_empty() {
         return Ok(patched);
     }
+
+    let pak_path = game_dir.join("pak01_dir.vpk");
+    let mut pak = crate::s2res::PakIndex::open(&pak_path)?;
 
     for (dst, cached_path) in extracted {
         let key = dst.to_ascii_lowercase();
@@ -259,12 +548,59 @@ pub(super) fn apply_file_patches(
         };
         let raw =
             std::fs::read(cached_path).map_err(|e| format!("{}: {e}", cached_path.display()))?;
+
+        let stock_model_for_seq_align = if pending.align_to_stock_dst {
+            pak.read(&key)
+        } else {
+            None
+        };
+
+        let mut merged_wearables = Vec::with_capacity(pending.merge_wearables.len());
+        let mut merge_names = Vec::with_capacity(pending.merge_wearables.len());
+        for w in &pending.merge_wearables {
+            let Some(wear_raw) = pak.read(&w.src_vmdl_c) else {
+                skipped.push(Skip::new(
+                    &w.item_name,
+                    crate::trf!(
+                        "{} нет в pak01_dir.vpk",
+                        "{} is not in pak01_dir.vpk",
+                        w.src_vmdl_c
+                    ),
+                ));
+                continue;
+            };
+            let wear_spec = ModelPatchSpec {
+                style_skin: w.style_skin,
+                bodygroups: w.bodygroups.clone(),
+                ambient_particles: w.ambient_particles.clone(),
+                ..Default::default()
+            };
+            let final_wear = s2patch::patch_vmdl(&wear_raw, &wear_spec).unwrap_or(wear_raw);
+            merged_wearables.push(final_wear);
+            merge_names.push(w.item_name.clone());
+        }
+
         let spec = ModelPatchSpec {
             style_skin: pending.style_skin,
             bodygroups: pending.bodygroups.clone(),
             ambient_particles: pending.ambient_particles.clone(),
+            activity_modifiers: pending.activity_modifiers.clone(),
+            stock_model_for_seq_align,
+            merged_wearables,
         };
-        if let Some(bytes) = s2patch::patch_vmdl(&raw, &spec) {
+        let outcome = s2patch::patch_vmdl_detailed(&raw, &spec);
+        for failed_idx in outcome.failed_merges {
+            if let Some(name) = merge_names.get(failed_idx) {
+                skipped.push(Skip::new(
+                    name,
+                    crate::tr!(
+                        "не удалось объединить модель предмета с моделью героя в файловом режиме",
+                        "could not merge item model into hero body in file mode"
+                    ),
+                ));
+            }
+        }
+        if let Some(bytes) = outcome.bytes {
             patched.insert(key, bytes);
         }
     }
@@ -318,6 +654,17 @@ fn push_unique(list: &mut Vec<String>, value: &str) {
     let trimmed = value.trim();
     if !trimmed.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
         list.push(trimmed.to_string());
+    }
+}
+
+fn push_unique_actmod(list: &mut Vec<ActivityModSpec>, spec: &ActivityModSpec) {
+    if spec.modifier.trim().is_empty() {
+        return;
+    }
+    if !list.iter().any(|x| {
+        x.scoped_activity == spec.scoped_activity && x.modifier.eq_ignore_ascii_case(&spec.modifier)
+    }) {
+        list.push(spec.clone());
     }
 }
 
