@@ -74,6 +74,12 @@ pub(crate) use ownership::{check_mod_ownership, metadata as plain_metadata};
 
 /// Human-readable item list kept for compatibility with older installations.
 const MANIFEST: &str = "installed.txt";
+
+/// Returns `true` when `mod_dir` actually contains an active launcher preset
+/// (manifest or ownership index), distinguishing installed presets from empty folders.
+pub(crate) fn has_installed_files(mod_dir: &Path) -> bool {
+    mod_dir.join(ownership::INDEX).is_file() || mod_dir.join(MANIFEST).is_file()
+}
 const PAK_NAME: &str = "pak01_dir.vpk";
 
 /// Everything needed to install a preset, detached from the catalog so it can

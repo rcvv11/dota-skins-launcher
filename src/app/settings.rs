@@ -323,10 +323,20 @@ impl LauncherApp {
             },
             config::FileMountMode::GameInfo => "files/gameinfo".to_string(),
         };
+        let steam_ver = self
+            .runtime
+            .patch
+            .steam_inf
+            .as_ref()
+            .map(crate::patch_watch::SteamInf::display_label)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(unknown)".to_string());
         format!(
             "Launcher v{}\n\
              Mode: {}\n\
              Dota path valid: {}\n\
+             Dota steam.inf: {}\n\
+             Patch-affected custom mods: {}\n\
              changer.dll found: {}\n\
              Resource reader: native\n\
              Catalog items: {} (build: {})\n\
@@ -339,6 +349,8 @@ impl LauncherApp {
                 file_mode_desc
             },
             std::path::Path::new(&self.config.dota_path).is_file(),
+            steam_ver,
+            self.runtime.patch.impact.affected_count(),
             crate::inject::find_dll().is_some(),
             self.catalog.skins.len(),
             self.config.catalog_build,
@@ -361,6 +373,9 @@ impl LauncherApp {
         let mut target_mount: Option<config::FileMountMode> = None;
         let mut switch_to_memory = false;
         let mut toggle_off = false;
+        let mut check_patch_now = false;
+        let mut ack_item: Option<String> = None;
+        let mut ack_all = false;
         let mut browse_dota = false;
         let mut browse_mod_dir = false;
         self.refresh_fs_probes(ctx);
@@ -368,6 +383,10 @@ impl LauncherApp {
         let dll_found = self.runtime.fs_probe.dll_found;
         let lang_pak = self.runtime.fs_probe.lang_pak.clone();
         let lang_res = self.runtime.fs_probe.lang_res.clone();
+        let patch_steam = self.runtime.patch.steam_inf.clone();
+        let patch_repair = self.runtime.patch.last_repair.clone();
+        let patch_impact = self.runtime.patch.impact.clone();
+        let patch_checking = self.runtime.patch.checking;
         let busy = self.runtime.busy();
         let catalog_len = self.catalog.skins.len();
         let active_items = self.active_profile().skins.len();
@@ -727,6 +746,185 @@ impl LauncherApp {
 
                         theme::section_ex(
                             ui,
+                            Some(Icon::Info),
+                            crate::tr!("Патчи Dota 2 и влияние на моды", "Dota 2 Patches & Update Impact"),
+                            crate::tr!(
+                                "Отслеживает steam.inf и dota.signatures, автоматически чинит слетевшие пути после патчей Steam и проверяет CRC файлов Valve для ваших модов",
+                                "Monitors steam.inf and dota.signatures, auto-repairs mounts after Steam updates, and compares Valve pak01 CRCs for your custom mods"
+                            ),
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let ver_text = patch_steam
+                                        .as_ref()
+                                        .map(crate::patch_watch::SteamInf::display_label)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| crate::tr!("версия неизвестна", "version unknown").to_string());
+                                    theme::badge(ui, &format!("Dota {ver_text}"), theme::TEXT_DIM, false);
+
+                                    if dota_valid {
+                                        let (repair_label, repair_color) = match &patch_repair {
+                                            crate::patch_watch::RepairStatus::Healthy => (
+                                                crate::tr!("Подписи и пути в порядке", "Signatures & mounts OK"),
+                                                theme::EQUIPPED,
+                                            ),
+                                            crate::patch_watch::RepairStatus::Repaired(_) => (
+                                                crate::tr!("Автопочинка выполнена", "Auto-repaired"),
+                                                theme::EQUIPPED,
+                                            ),
+                                            crate::patch_watch::RepairStatus::DeferredBusy => (
+                                                crate::tr!("Отложено (идёт игра / обновление)", "Deferred (game / update busy)"),
+                                                theme::WARN,
+                                            ),
+                                            crate::patch_watch::RepairStatus::Failed(_) => (
+                                                crate::tr!("Ошибка автопочинки", "Auto-repair failed"),
+                                                theme::DANGER,
+                                            ),
+                                        };
+                                        theme::badge(ui, repair_label, repair_color, true);
+                                    }
+
+                                    if patch_impact.checked_items > 0 {
+                                        theme::badge(
+                                            ui,
+                                            &crate::trf!(
+                                                "Своих модов: {} ({} ф.)",
+                                                "Custom mods: {} ({} files)",
+                                                patch_impact.checked_items,
+                                                patch_impact.checked_paths
+                                            ),
+                                            if patch_impact.affected.is_empty() {
+                                                theme::TEXT_DIM
+                                            } else {
+                                                theme::WARN
+                                            },
+                                            !patch_impact.affected.is_empty(),
+                                        );
+                                    }
+                                });
+                                if let crate::patch_watch::RepairStatus::Repaired(msg) = &patch_repair {
+                                    ui.add_space(4.0);
+                                    status_line(ui, msg, theme::EQUIPPED);
+                                } else if let crate::patch_watch::RepairStatus::Failed(err) = &patch_repair {
+                                    ui.add_space(4.0);
+                                    status_line(ui, err, theme::DANGER);
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let btn_label = if patch_checking {
+                                        crate::tr!("Проверка…", "Checking…")
+                                    } else {
+                                        crate::tr!("Проверить сейчас", "Check now")
+                                    };
+                                    if theme::button(ui, Some(Icon::Search), btn_label, egui::Vec2::ZERO, Kind::Secondary)
+                                        .clicked()
+                                        && !patch_checking
+                                    {
+                                        check_patch_now = true;
+                                    }
+                                    if !patch_impact.affected.is_empty()
+                                        && theme::button(
+                                            ui,
+                                            Some(Icon::Check),
+                                            crate::tr!("Пометить все актуальными", "Mark all up to date"),
+                                            egui::Vec2::ZERO,
+                                            Kind::Secondary,
+                                        )
+                                        .clicked()
+                                    {
+                                        ack_all = true;
+                                    }
+                                });
+
+                                if patch_impact.affected.is_empty() {
+                                    if patch_impact.checked_items > 0 {
+                                        ui.add_space(6.0);
+                                        status_line(
+                                            ui,
+                                            crate::tr!(
+                                                "Все прикреплённые пользовательские моды совпадают с актуальной версией pak01_dir.vpk",
+                                                "All attached custom mods match the current pak01_dir.vpk baseline"
+                                            ),
+                                            theme::EQUIPPED,
+                                        );
+                                    }
+                                } else {
+                                    ui.add_space(8.0);
+                                    for (id, impact) in &patch_impact.affected {
+                                        let item_name = self
+                                            .catalog
+                                            .get(id)
+                                            .map(|s| s.name.as_str())
+                                            .unwrap_or(id.as_str());
+                                        let hover_paths: String = impact
+                                            .changed_files
+                                            .iter()
+                                            .take(12)
+                                            .map(|c| c.path.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        egui::Frame::none()
+                                            .fill(theme::WARN.gamma_multiply(0.08))
+                                            .rounding(Rounding::same(theme::R_SM))
+                                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{item_name} — {}",
+                                                                crate::trf!(
+                                                                    "до патча v{} (изменено ф.: {})",
+                                                                    "before v{} ({} changed)",
+                                                                    if impact.recorded_version.is_empty() { "?" } else { &impact.recorded_version },
+                                                                    impact.changed_files.len()
+                                                                )
+                                                            ))
+                                                            .font(bold_font(12.0))
+                                                            .color(theme::WARN),
+                                                        )
+                                                        .on_hover_text(&hover_paths);
+                                                        if let Some(first) = impact.changed_files.first() {
+                                                            let tail = if impact.changed_files.len() > 1 {
+                                                                format!(" (+{})", impact.changed_files.len() - 1)
+                                                            } else {
+                                                                String::new()
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(format!("{}{tail}", first.path))
+                                                                    .monospace()
+                                                                    .size(10.5)
+                                                                    .color(theme::TEXT_DIM),
+                                                            )
+                                                            .on_hover_text(&hover_paths);
+                                                        }
+                                                    });
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        if theme::button(
+                                                            ui,
+                                                            Some(Icon::Check),
+                                                            crate::tr!("Актуален", "Up to date"),
+                                                            egui::Vec2::ZERO,
+                                                            Kind::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            ack_item = Some(id.clone());
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                            },
+                        );
+                        ui.add_space(12.0);
+
+                        theme::section_ex(
+                            ui,
                             Some(Icon::Revert),
                             crate::tr!("Сброс", "Reset"),
                             crate::tr!("Вернуть файлы игры в исходный вид. Пресеты и настройки лаунчера останутся.", "Put the game files back as Steam shipped them. Presets and launcher settings stay."),
@@ -767,11 +965,22 @@ impl LauncherApp {
         if toggle_off {
             self.toggle_file_overrides();
         }
+        if check_patch_now {
+            self.trigger_patch_check(true);
+        }
+        if ack_all {
+            self.acknowledge_patch_impact(None);
+        } else if let Some(id) = ack_item {
+            self.acknowledge_patch_impact(Some(vec![id]));
+        }
         if remount && !switch_to_memory {
             // a new overrides folder or mount mode is transacted atomically
             self.save_file_mode(target_mount);
         } else if save {
             self.autosave_config();
+            if switch_to_memory {
+                self.trigger_patch_check(false);
+            }
         }
         if reload {
             self.reload_catalog(ctx);

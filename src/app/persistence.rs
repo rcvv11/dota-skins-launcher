@@ -136,6 +136,7 @@ impl LauncherApp {
                 self.runtime
                     .fs_probe
                     .refresh_lang_pak(&self.config.dota_path);
+                self.trigger_patch_check(false);
                 self.set_status(
                     StatusKind::Ok,
                     crate::tr!("Настройки сохранены.", "Settings saved."),

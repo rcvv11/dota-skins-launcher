@@ -70,6 +70,7 @@ pub(crate) struct RawVpkEntry<'a> {
     pub(crate) ext: &'a str,
     pub(crate) dir: &'a str,
     pub(crate) name: &'a str,
+    pub(crate) crc: u32,
     pub(crate) archive: u16,
     pub(crate) offset: u32,
     pub(crate) length: u32,
@@ -176,6 +177,9 @@ pub(crate) fn walk_vpk_tree<'a>(
                 if name.is_empty() {
                     break;
                 }
+                let crc = u32(tree, pos).ok_or_else(|| {
+                    crate::tr!("VPK: обрезанная запись", "VPK: truncated entry").to_string()
+                })?;
                 let preload_len = u16(tree, pos + 4).ok_or_else(|| {
                     crate::tr!("VPK: обрезанная запись", "VPK: truncated entry").to_string()
                 })? as usize;
@@ -200,6 +204,7 @@ pub(crate) fn walk_vpk_tree<'a>(
                     ext: ext.as_ref(),
                     dir: dir.as_ref(),
                     name: name.as_ref(),
+                    crc,
                     archive,
                     offset,
                     length,
@@ -441,6 +446,41 @@ pub(crate) fn has_entry(path: &Path, wanted: &str) -> bool {
         Ok(())
     });
     matches!(res, Err(ref msg) if msg == FOUND_SENTINEL)
+}
+
+/// Lists `(lowercased_rel_path, crc32)` for every entry in a VPK directory tree.
+pub(crate) fn list_crcs(path: &Path) -> Result<HashMap<String, u32>, String> {
+    let (_, _, tree) = open_vpk_tree(path)?;
+    let mut out = HashMap::new();
+    walk_vpk_tree(&tree, |e| {
+        let full = normalized_entry_path(&e);
+        if !full.is_empty() {
+            out.insert(full, e.crc);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Looks up the CRC32 of each requested lowercased path inside `pak_path` in one
+/// directory-tree pass (never reads external archive volumes). Missing paths map to `None`.
+pub(crate) fn lookup_pak_crcs(
+    pak_path: &Path,
+    wanted: &std::collections::HashSet<String>,
+) -> Result<HashMap<String, Option<u32>>, String> {
+    let mut out: HashMap<String, Option<u32>> = wanted.iter().map(|p| (p.clone(), None)).collect();
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let (_, _, tree) = open_vpk_tree(pak_path)?;
+    walk_vpk_tree(&tree, |e| {
+        let full = normalized_entry_path(&e);
+        if let Some(slot) = out.get_mut(&full) {
+            *slot = Some(e.crc);
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 pub(crate) fn index_stem(path: &Path) -> Option<&str> {

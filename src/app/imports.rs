@@ -20,6 +20,7 @@ pub(super) struct ImportTask {
     progress: Arc<attach::Progress>,
     events: Receiver<Event>,
     finishing: bool,
+    published_paths: Option<Vec<String>>,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -167,6 +168,7 @@ impl LauncherApp {
             progress,
             events,
             finishing: false,
+            published_paths: None,
             _guard: guard,
         });
     }
@@ -177,7 +179,8 @@ impl LauncherApp {
         }
         let mut next = self.persist.custom.clone();
         let old = attach::replace_mappings(next.entry(id.to_owned()).or_default(), added);
-        self.commit_custom_files(next)?;
+        // Defer PatchWatcher sync until `ImportTask` finishes and drops `_guard`.
+        self.commit_custom_files(next, false)?;
         Ok((old, self.persist.custom.clone()))
     }
 
@@ -189,13 +192,28 @@ impl LauncherApp {
             Ok(Event::Ready(added, tx)) => {
                 let stale = task.catalog_rev != self.catalog_state.rev
                     || self.catalog.get(&task.id).is_none();
+                let mut committed = false;
                 acknowledge(tx, &task.progress, stale, || {
-                    self.publish_import(&task.id, &added)
+                    let res = self.publish_import(&task.id, &added);
+                    committed = res.is_ok() && !added.is_empty();
+                    res
                 });
+                if committed {
+                    let (paths, _) =
+                        crate::update_impact::overridden_paths_checked(&self.assets, &added);
+                    task.published_paths = Some(paths);
+                }
                 task.finishing = true;
             }
             Ok(Event::Finished(report)) => {
+                let id = task.id.clone();
+                let published = task.published_paths.take();
+                // Drop `task` (and its `GAME_FILES` guard) before waking `PatchWatcher`.
+                drop(task);
                 self.status = report;
+                if let Some(paths) = published {
+                    self.acknowledge_patch_impact_silent(id, paths);
+                }
                 return;
             }
             Err(TryRecvError::Disconnected) => {

@@ -394,6 +394,9 @@ fn draw_sets_options(
                                     gem: &no_gem,
                                     gem_textures: v.gem_textures,
                                     show_meta: false,
+                                    patch_affected: members
+                                        .iter()
+                                        .any(|m| v.patch_impact.is_affected(m)),
                                 },
                             )
                         })

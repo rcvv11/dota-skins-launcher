@@ -584,6 +584,7 @@ impl LauncherApp {
             .unwrap_or(&[]);
 
         let assets = &self.assets;
+        let patch_impact = &self.runtime.patch.impact;
         let icons = &mut self.icons;
         icons.begin_frame(ctx);
 
@@ -684,6 +685,7 @@ impl LauncherApp {
                     gem_palette,
                     ethereal_list,
                     gem_textures: gem_textures.as_ref(),
+                    patch_impact,
                 };
 
                 egui::ScrollArea::vertical()

@@ -23,6 +23,7 @@ pub(super) struct HeroSlotsView<'a> {
     pub(super) gem_palette: &'a [crate::gems::GemColor],
     pub(super) ethereal_list: &'a [crate::gems::EtherealGem],
     pub(super) gem_textures: Option<&'a GemTextures>,
+    pub(super) patch_impact: &'a crate::update_impact::UpdateImpactReport,
     pub(super) ability_fx_equipped: usize,
     pub(super) total_hero_equipped: usize,
     pub(super) current: Option<&'a str>,
@@ -66,6 +67,7 @@ impl<'a> HeroSlotsView<'a> {
             gem_palette: self.gem_palette,
             ethereal_list: self.ethereal_list,
             gem_textures: self.gem_textures,
+            patch_impact: self.patch_impact,
         }
     }
 }
@@ -495,6 +497,7 @@ impl LauncherApp {
                 .map(|gd| gd.ethereal_gems.as_slice())
                 .unwrap_or(&[]),
             gem_textures: gem_textures.as_ref(),
+            patch_impact: &self.runtime.patch.impact,
             ability_fx_equipped,
             total_hero_equipped,
             current: None,

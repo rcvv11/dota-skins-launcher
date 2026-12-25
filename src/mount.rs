@@ -322,6 +322,25 @@ pub fn ensure(dota_exe: &str, mod_dir: &Path) -> Result<String, String> {
     remount(dota_exe, None, mod_dir)
 }
 
+/// Returns `true` when `mod_dir` is a valid launcher override folder inside `game/`.
+pub fn is_valid_mod_dir(dota_exe: &str, mod_dir: &Path) -> bool {
+    rel_folder(dota_exe, mod_dir).is_ok()
+}
+
+/// Returns `true` when `mod_dir` is currently mounted inside `game/dota/gameinfo.gi`.
+pub fn is_mounted(dota_exe: &str, mod_dir: &Path) -> bool {
+    let Ok(path) = gameinfo_path(dota_exe) else {
+        return false;
+    };
+    let Ok(folder) = rel_folder(dota_exe, mod_dir) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    contains_entry(&text, &folder)
+}
+
 pub fn remount(dota_exe: &str, old: Option<&Path>, mod_dir: &Path) -> Result<String, String> {
     remount_with(dota_exe, old, mod_dir, || Ok(()))
 }

@@ -587,6 +587,15 @@ pub(super) struct PersistState {
     pub(super) custom: config::CustomFiles,
 }
 
+pub(super) struct PatchWatchState {
+    pub(super) watcher: crate::patch_watch::PatchWatcher,
+    pub(super) steam_inf: Option<crate::patch_watch::SteamInf>,
+    pub(super) last_repair: crate::patch_watch::RepairStatus,
+    pub(super) impact: crate::update_impact::UpdateImpactReport,
+    pub(super) banner_dismissed: bool,
+    pub(super) checking: bool,
+}
+
 pub(super) struct RuntimeState {
     pub(super) dota_running: Arc<AtomicBool>,
     /// Keep a failed startup recovery visible across background status updates.
@@ -595,6 +604,7 @@ pub(super) struct RuntimeState {
     pub(super) import: Option<imports::ImportTask>,
     pub(super) job: Option<Receiver<job::Msg>>,
     pub(super) update: UpdateState,
+    pub(super) patch: PatchWatchState,
     /// Windows system tray icon.
     pub(super) tray: Option<crate::tray::Tray>,
     pub(super) fs_probe: FsProbeCache,

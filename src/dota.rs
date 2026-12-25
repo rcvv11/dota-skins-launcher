@@ -91,6 +91,12 @@ pub fn steam_exe() -> Option<PathBuf> {
 /// launch options set in Steam still apply; falls back to dota2.exe directly.
 pub fn launch(dota_exe: &str, args: &str) -> Result<String, String> {
     check_installation(dota_exe)?;
+    if !Path::new(dota_exe).is_file() {
+        return Err(crate::trf!(
+            "Файл dota2.exe не найден ({dota_exe}) — запуск отменён.",
+            "dota2.exe not found ({dota_exe}) — launch cancelled."
+        ));
+    }
     let parts = split_args(args);
     if let Some(steam) = steam_exe() {
         Command::new(&steam)
@@ -110,12 +116,6 @@ pub fn launch(dota_exe: &str, args: &str) -> Result<String, String> {
             parts.join(" ")
         ));
     }
-    if !Path::new(dota_exe).is_file() {
-        return Err(crate::trf!(
-            "Steam не найден, dota2.exe тоже: {dota_exe}",
-            "Steam not found, dota2.exe neither: {dota_exe}"
-        ));
-    }
     let child = Command::new(dota_exe).args(&parts).spawn().map_err(|e| {
         crate::trf!(
             "не удалось запустить Dota 2: {e}",
@@ -130,12 +130,153 @@ pub fn launch(dota_exe: &str, args: &str) -> Result<String, String> {
     ))
 }
 
-/// A missing branch file leaves Source 2 with its hidden MaterialSystem2App
-/// defaults instead of the Dota window. Steam must restore the shipped file;
-/// do not synthesize a replacement or continue applying overrides on top.
-pub fn check_installation(dota_exe: &str) -> Result<(), String> {
+/// Update / integrity status reported by Steam for AppID 570 (`appmanifest_570.acf` + registry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteamUpdateState {
+    Ready,
+    UpdateRequired,
+    Updating,
+    FilesDamaged,
+}
+
+/// Parses Steam's `appmanifest_570.acf` (`StateFlags`, `buildid`, `TargetBuildID`,
+/// `StagingSize`) to detect pending, paused, or actively running updates.
+pub fn parse_manifest_update_state(acf: &str) -> SteamUpdateState {
+    const STATE_UNINSTALLED: u32 = 1 << 0;
+    const STATE_UPDATE_REQUIRED: u32 = 1 << 1;
+    const STATE_FILES_MISSING: u32 = 1 << 5;
+    const STATE_FILES_CORRUPT: u32 = 1 << 7;
+    const STATE_UPDATE_PAUSED: u32 = 1 << 9;
+    // Active Steam download / staging / validation / committing / stopping states.
+    // Note: `StateUpdatePaused` (1 << 9) is NOT active; it means the user paused
+    // a required update and must resume it in Steam.
+    const STATE_UPDATE_ACTIVE: u32 = (1 << 8)
+        | (1 << 10)
+        | (1 << 11)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 18)
+        | (1 << 19)
+        | (1 << 20)
+        | (1 << 21)
+        | (1 << 22)
+        | (1 << 23);
+
+    let mut state_flags: u32 = 0;
+    let mut build_id = String::new();
+    let mut target_build_id = String::new();
+    let mut staging_size: u64 = 0;
+    let mut depth = 0usize;
+    let mut pending: Option<&str> = None;
+
+    let mut lex = crate::vdf::Lexer::new(acf);
+    while let Some(tok) = lex.next() {
+        match tok {
+            crate::vdf::Tok::Open => {
+                pending = None;
+                depth += 1;
+            }
+            crate::vdf::Tok::Close => {
+                pending = None;
+                depth = depth.saturating_sub(1);
+            }
+            crate::vdf::Tok::Str(word) => {
+                if depth == 1 {
+                    match pending.take() {
+                        Some(key) => match key.to_ascii_lowercase().as_str() {
+                            "stateflags" => state_flags = word.trim().parse().unwrap_or(0),
+                            "buildid" => build_id = word.trim().to_string(),
+                            "targetbuildid" => target_build_id = word.trim().to_string(),
+                            "stagingsize" => staging_size = word.trim().parse().unwrap_or(0),
+                            _ => {}
+                        },
+                        None => pending = Some(word),
+                    }
+                } else {
+                    pending = None;
+                }
+            }
+        }
+    }
+
+    if (state_flags & (STATE_FILES_MISSING | STATE_FILES_CORRUPT)) != 0 {
+        return SteamUpdateState::FilesDamaged;
+    }
+    if (state_flags & STATE_UPDATE_ACTIVE) != 0 || staging_size > 0 {
+        return SteamUpdateState::Updating;
+    }
+    let build_mismatch = !target_build_id.is_empty()
+        && target_build_id != "0"
+        && !build_id.is_empty()
+        && target_build_id != build_id;
+    if (state_flags & (STATE_UPDATE_REQUIRED | STATE_UNINSTALLED | STATE_UPDATE_PAUSED)) != 0
+        || build_mismatch
+    {
+        return SteamUpdateState::UpdateRequired;
+    }
+    SteamUpdateState::Ready
+}
+
+/// Inspects Steam's registry flag and `steamapps/appmanifest_570.acf` for pending/active updates.
+pub fn steam_update_state(dota_exe: &str) -> SteamUpdateState {
     if win::read_hkcu_dword("Software\\Valve\\Steam\\Apps\\570", "Updating") == Some(1) {
-        return Err(crate::tr!("Steam обновляет или проверяет файлы Dota 2. Дождитесь завершения, затем запустите игру снова.", "Steam is updating or verifying Dota 2 files. Wait for it to finish, then launch the game again.").into());
+        return SteamUpdateState::Updating;
+    }
+    let Some(steamapps) = Path::new(dota_exe).ancestors().find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
+    }) else {
+        return SteamUpdateState::Ready;
+    };
+    let Ok(text) = std::fs::read_to_string(steamapps.join("appmanifest_570.acf")) else {
+        return SteamUpdateState::Ready;
+    };
+    parse_manifest_update_state(&text)
+}
+
+/// Returns an error cancelling launch whenever Steam reports that Dota 2 needs an update,
+/// is currently updating/verifying, or has missing/corrupt files.
+pub fn check_update_required(dota_exe: &str) -> Result<(), String> {
+    match steam_update_state(dota_exe) {
+        SteamUpdateState::Ready => Ok(()),
+        SteamUpdateState::UpdateRequired => Err(crate::tr!(
+            "Dota 2 требует обновления в Steam — запуск отменён. Обновите игру в Steam и запустите снова.",
+            "Dota 2 requires an update in Steam — launch cancelled. Update the game in Steam and try again."
+        )
+        .into()),
+        SteamUpdateState::Updating => Err(crate::tr!(
+            "Steam сейчас обновляет или проверяет файлы Dota 2 — запуск отменён. Дождитесь завершения и запустите снова.",
+            "Steam is currently updating or verifying Dota 2 files — launch cancelled. Wait for it to finish and try again."
+        )
+        .into()),
+        SteamUpdateState::FilesDamaged => Err(crate::tr!(
+            "Файлы Dota 2 повреждены или отсутствуют (по данным Steam) — запуск отменён. Проверьте целостность файлов в Steam.",
+            "Dota 2 files are missing or damaged (according to Steam) — launch cancelled. Verify integrity of game files in Steam."
+        )
+        .into()),
+    }
+}
+
+/// Checks that the Dota 2 installation files are present and not actively being
+/// overwritten by Steam (`Updating` / `FilesDamaged`). Allows queued `UpdateRequired`
+/// so live memory-mode applies and offline file builds keep working while a patch is pending.
+pub fn check_installation_files(dota_exe: &str) -> Result<(), String> {
+    match steam_update_state(dota_exe) {
+        SteamUpdateState::Updating => {
+            return Err(crate::tr!(
+                "Steam сейчас обновляет или проверяет файлы Dota 2 — операция отменена. Дождитесь завершения и повторите.",
+                "Steam is currently updating or verifying Dota 2 files — operation cancelled. Wait for it to finish and try again."
+            )
+            .into());
+        }
+        SteamUpdateState::FilesDamaged => {
+            return Err(crate::tr!(
+                "Файлы Dota 2 повреждены или отсутствуют (по данным Steam) — операция отменена. Проверьте целостность файлов в Steam.",
+                "Dota 2 files are missing or damaged (according to Steam) — operation cancelled. Verify integrity of game files in Steam."
+            )
+            .into());
+        }
+        SteamUpdateState::Ready | SteamUpdateState::UpdateRequired => {}
     }
     let game = crate::vpk::game_dir_from_exe(dota_exe).ok_or_else(|| {
         crate::tr!(
@@ -151,6 +292,12 @@ pub fn check_installation(dota_exe: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Full launch preflight: rejects pending/active Steam updates and missing/corrupt files.
+pub fn check_installation(dota_exe: &str) -> Result<(), String> {
+    check_update_required(dota_exe)?;
+    check_installation_files(dota_exe)
 }
 
 /// A successful Steam command or LoadLibrary call does not mean that Dota
@@ -200,6 +347,90 @@ pub fn split_args(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_steam_update_required_updating_and_damaged_from_appmanifest() {
+        let ready = r#""AppState" { "StateFlags" "4" "buildid" "27633763" "TargetBuildID" "27633763" "StagingSize" "0" "BytesToDownload" "3189472" "BytesDownloaded" "3189472" }"#;
+        assert_eq!(parse_manifest_update_state(ready), SteamUpdateState::Ready);
+
+        // StateFlags = 6 (StateFullyInstalled | StateUpdateRequired) WITH pending BytesToDownload > 0
+        // (Steam populates BytesToDownload on idle queued updates; must report UpdateRequired, not Updating).
+        let req = r#""AppState" { "StateFlags" "6" "buildid" "27633763" "TargetBuildID" "27633763" "BytesToDownload" "50000000" "BytesDownloaded" "0" }"#;
+        assert_eq!(
+            parse_manifest_update_state(req),
+            SteamUpdateState::UpdateRequired
+        );
+
+        // Paused update (StateFlags = 518 = 4 | 2 | 512) -> UpdateRequired, not active Updating.
+        let paused = r#""AppState" { "StateFlags" "518" "BytesToDownload" "50000000" "BytesDownloaded" "12000" }"#;
+        assert_eq!(
+            parse_manifest_update_state(paused),
+            SteamUpdateState::UpdateRequired
+        );
+
+        // TargetBuildID ahead of buildid
+        let mismatch =
+            r#""AppState" { "StateFlags" "4" "buildid" "27633763" "TargetBuildID" "27633800" }"#;
+        assert_eq!(
+            parse_manifest_update_state(mismatch),
+            SteamUpdateState::UpdateRequired
+        );
+
+        // Active downloading (StateFlags = 1026 = UpdateRequired | UpdateRunning)
+        let downloading = r#""AppState" { "StateFlags" "1026" "BytesToDownload" "5000" "BytesDownloaded" "1200" }"#;
+        assert_eq!(
+            parse_manifest_update_state(downloading),
+            SteamUpdateState::Updating
+        );
+
+        // Corrupt files (StateFlags = 132 = 4 | 128)
+        let corrupt = r#""AppState" { "StateFlags" "132" }"#;
+        assert_eq!(
+            parse_manifest_update_state(corrupt),
+            SteamUpdateState::FilesDamaged
+        );
+    }
+
+    #[test]
+    fn check_installation_cancels_launch_when_appmanifest_requires_update() {
+        let root = std::env::temp_dir().join(format!(
+            "dsl_update_req_test_{}_{}",
+            std::process::id(),
+            crate::win::tick_count_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let steamapps = root.join("steamapps");
+        let dota_dir = steamapps.join("common/dota 2 beta/game/dota");
+        let bin_dir = steamapps.join("common/dota 2 beta/game/bin/win64");
+        std::fs::create_dir_all(&dota_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("dota2.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(dota_dir.join("gameinfo.gi"), b"gi").unwrap();
+        std::fs::write(dota_dir.join("gameinfo_branchspecific.gi"), b"bg").unwrap();
+        crate::vpk::write_vpk(
+            &dota_dir.join("pak01_dir.vpk"),
+            &[("a.txt".into(), vec![1])],
+        )
+        .unwrap();
+
+        let acf = steamapps.join("appmanifest_570.acf");
+        std::fs::write(&acf, r#""AppState" { "StateFlags" "6" "buildid" "100" }"#).unwrap();
+        let err = check_installation(&exe.to_string_lossy()).unwrap_err();
+        assert!(
+            err.contains("обновления") || err.contains("update"),
+            "unexpected error: {err}"
+        );
+
+        std::fs::write(
+            &acf,
+            r#""AppState" { "StateFlags" "4" "buildid" "100" "TargetBuildID" "100" }"#,
+        )
+        .unwrap();
+        assert!(check_installation(&exe.to_string_lossy()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     #[ignore = "requires a local Dota installation (DSL_TEST_DOTA_EXE)"]

@@ -1,6 +1,66 @@
 //! Mounts patched `items_game.txt` in `game/dota_local_pack/pak01_dir.vpk` via `gameinfo_branchspecific.gi` and `dota.signatures`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static DETACHED_FOLDERS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn detached_file() -> PathBuf {
+    crate::config::app_dir().join("schema_detached.json")
+}
+
+fn folder_key(folder: &Path) -> String {
+    folder.to_string_lossy().to_ascii_lowercase()
+}
+
+fn with_detached<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+    let mut guard = DETACHED_FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(|| {
+        std::fs::read(detached_file())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    });
+    f(set)
+}
+
+fn persist_detached(set: &HashSet<String>) {
+    let path = detached_file();
+    if set.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(set) {
+        let _ = crate::config::atomic_write(&path, &bytes);
+    }
+}
+
+fn mark_detached(folder: &Path) {
+    let key = folder_key(folder);
+    with_detached(|set| {
+        if set.insert(key) {
+            persist_detached(set);
+        }
+    });
+}
+
+fn clear_detached(folder: &Path) {
+    let key = folder_key(folder);
+    with_detached(|set| {
+        if set.remove(&key) {
+            persist_detached(set);
+        }
+    });
+}
+
+fn is_detached(folder: &Path) -> bool {
+    let key = folder_key(folder);
+    with_detached(|set| set.contains(&key))
+}
 
 /// Our content folder, next to `dota` in `<Dota 2 beta>\game`.
 const FOLDER: &str = "dota_local_pack";
@@ -134,6 +194,7 @@ pub(crate) fn prepare(
             Some((&old_branch, &new_branch)),
             Some((&old_sigs, &new_sigs)),
         )?;
+        clear_detached(&p.folder);
         // Best-effort migration: drop the old folder once the branch no longer mounts it.
         if schema_files_owned(&p.legacy_folder).unwrap_or(false) {
             let _ = cleanup_owned_folder(&p.legacy_folder);
@@ -286,6 +347,67 @@ pub fn is_mounted(dota_exe: &str) -> bool {
         .ok()
         .and_then(|p| read_latin1(&p.branch).ok())
         .is_some_and(|b| has_marker(&b))
+}
+
+/// Whether `dota_local_pack` has been installed by us (either active in `gameinfo_branchspecific.gi`
+/// or previously created on disk and NOT intentionally detached via Revert/mode switch) so a Steam
+/// patch overwriting `gameinfo_branchspecific.gi` or `dota.signatures` should be repaired automatically.
+pub fn has_installed_pack(dota_exe: &str) -> bool {
+    let Ok(p) = paths(dota_exe) else {
+        return false;
+    };
+    if is_mounted(dota_exe) {
+        return true;
+    }
+    if is_detached(&p.folder) {
+        return false;
+    }
+    schema_files_owned(&p.folder).unwrap_or(false) && p.folder.join("pak01_dir.vpk").is_file()
+}
+
+/// Returns `true` when `dota_local_pack` is expected to be active, yet either:
+/// - `gameinfo_branchspecific.gi` lost our `SearchPaths` marker,
+/// - `dota.signatures` no longer matches the current `gameinfo_branchspecific.gi` hash, or
+/// - `dota_local_pack/pak01_dir.vpk` / `stamp.txt` is missing.
+pub fn needs_repair(dota_exe: &str) -> bool {
+    let Ok(p) = paths(dota_exe) else {
+        return false;
+    };
+    if !has_installed_pack(dota_exe) {
+        return false;
+    }
+    let Ok(branch) = read_latin1(&p.branch) else {
+        return true;
+    };
+    if !has_marker(&branch) {
+        return true;
+    }
+    let Ok(sigs) = read_latin1(&p.signatures) else {
+        return true;
+    };
+    let expected = signature_line(&to_latin1(&branch));
+    if !sigs.lines().any(|line| line.trim() == expected) {
+        return true;
+    }
+    !p.folder.join("pak01_dir.vpk").is_file() || !p.folder.join("stamp.txt").is_file()
+}
+
+/// Returns `true` when `dota_local_pack` is mounted, validly signed in `dota.signatures`,
+/// and its `stamp.txt` matches the current `items_game.txt` table and layout.
+pub fn is_up_to_date(
+    dota_exe: &str,
+    table: &[u8],
+    slots: &std::collections::HashSet<(String, String)>,
+    no_merge: &[(String, String)],
+) -> bool {
+    if needs_repair(dota_exe) {
+        return false;
+    }
+    let Ok(p) = paths(dota_exe) else {
+        return false;
+    };
+    let expected = content_stamp(table, slots, no_merge);
+    std::fs::read_to_string(p.folder.join("stamp.txt")).is_ok_and(|s| s == expected)
 }
 
 /// Deterministic SHA-256 fingerprint of the patched table inputs: slots, merge flags, and `items_game.txt`.
@@ -500,7 +622,11 @@ impl Removal {
             p,
             self.branch.as_deref().zip(self.clean_branch.as_deref()),
             self.sigs.as_deref().zip(self.clean_sigs.as_deref()),
-        )
+        )?;
+        if self.owned || self.branch.as_deref().is_some_and(has_marker) {
+            mark_detached(&p.folder);
+        }
+        Ok(())
     }
 
     /// The schema has already been unmounted. A locked obsolete file is a
@@ -515,6 +641,7 @@ impl Removal {
                 cleanup_owned_folder(folder)?;
             }
         }
+        clear_detached(&p.folder);
         Ok(())
     }
 }

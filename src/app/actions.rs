@@ -34,7 +34,11 @@ impl LauncherApp {
 
     // ------------------------------------------------------------ own files
 
-    pub(super) fn commit_custom_files(&mut self, next: config::CustomFiles) -> Result<(), String> {
+    pub(super) fn commit_custom_files(
+        &mut self,
+        next: config::CustomFiles,
+        notify_watcher: bool,
+    ) -> Result<(), String> {
         config::save_custom_files(&next)?;
         self.persist.custom = next;
         Arc::make_mut(&mut self.catalog).merge_custom(&self.persist.custom);
@@ -43,11 +47,14 @@ impl LauncherApp {
             .set_catalog(Arc::clone(&self.catalog), self.assets.clone());
         self.catalog_state.rev = self.catalog_state.rev.wrapping_add(1);
         self.catalog_state.filter_cache = None;
+        if notify_watcher {
+            self.trigger_patch_check(false);
+        }
         Ok(())
     }
 
     pub(super) fn remove_attached(&mut self, id: &str, file: &catalog::FileMap) {
-        let Some(_guard) = self.game_file_guard() else {
+        let Some(guard) = self.game_file_guard() else {
             return;
         };
         let mut next = self.persist.custom.clone();
@@ -59,7 +66,7 @@ impl LauncherApp {
         if list.is_empty() {
             next.remove(id);
         }
-        if let Err(e) = self.commit_custom_files(next) {
+        if let Err(e) = self.commit_custom_files(next, false) {
             self.set_status(StatusKind::Error, e);
             return;
         }
@@ -67,6 +74,9 @@ impl LauncherApp {
         if !cleanup.is_empty() {
             self.set_status(StatusKind::Warn, cleanup.join("; "));
         }
+        // Release `GAME_FILES` before waking `PatchWatcher` so it never hits `DeferredBusy`.
+        drop(guard);
+        self.trigger_patch_check(false);
     }
 
     pub(super) fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {

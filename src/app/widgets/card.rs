@@ -22,6 +22,7 @@ pub(in crate::app) struct SkinCardEnv<'a> {
     pub(in crate::app) gem_palette: &'a [crate::gems::GemColor],
     pub(in crate::app) ethereal_list: &'a [crate::gems::EtherealGem],
     pub(in crate::app) gem_textures: Option<&'a GemTextures>,
+    pub(in crate::app) patch_impact: &'a crate::update_impact::UpdateImpactReport,
 }
 
 /// Draws one catalog item card inside a stable `ui.push_id(&skin.id, ...)` scope.
@@ -66,6 +67,7 @@ pub(in crate::app) fn draw_skin_card(
                 gem: &gem_badge,
                 gem_textures: env.gem_textures,
                 show_meta,
+                patch_affected: env.patch_impact.is_affected(&skin.id),
             },
         )
     })
@@ -84,6 +86,7 @@ pub(in crate::app) struct CardDrawCtx<'a> {
     pub(in crate::app) gem: &'a CardGemBadge,
     pub(in crate::app) gem_textures: Option<&'a GemTextures>,
     pub(in crate::app) show_meta: bool,
+    pub(in crate::app) patch_affected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -242,11 +245,16 @@ fn paint_card_footer(ui: &mut egui::Ui, c: &CardDrawCtx<'_>, rect: Rect, pic: Re
         let name_h = name.size().y;
         p.galley(Pos2::new(text_x, name_y), name, theme::TEXT);
         if files_w > 0.0 {
-            // has files to apply (catalog or attached by the user)
+            // has files to apply (catalog or attached by the user); amber if touched by a Dota patch
+            let dot_col = if c.patch_affected {
+                theme::WARN
+            } else {
+                theme::EQUIPPED.gamma_multiply(0.85)
+            };
             p.circle_filled(
                 Pos2::new(rect.max.x - 15.0, name_y + name_h / 2.0),
                 3.0,
-                theme::EQUIPPED.gamma_multiply(0.85),
+                dot_col,
             );
         }
 
@@ -305,11 +313,12 @@ fn paint_card_footer(ui: &mut egui::Ui, c: &CardDrawCtx<'_>, rect: Rect, pic: Re
             right_x -= 8.0;
         }
         if files_w > 0.0 {
-            p.circle_filled(
-                Pos2::new(right_x - 3.0, footer_cy),
-                3.0,
-                theme::EQUIPPED.gamma_multiply(0.85),
-            );
+            let dot_col = if c.patch_affected {
+                theme::WARN
+            } else {
+                theme::EQUIPPED.gamma_multiply(0.85)
+            };
+            p.circle_filled(Pos2::new(right_x - 3.0, footer_cy), 3.0, dot_col);
         }
     }
 }
@@ -440,6 +449,13 @@ fn paint_card_overlays(
         theme::paint_icon(p, star.center(), icon, 12.0, color);
     }
 
+    // Stack left-side overlay pills cleanly below the rarity badge: style -> gem -> "Pre-patch".
+    let mut left_y = if catalog::rarity_label(&c.skin.rarity).is_empty() {
+        8.0
+    } else {
+        32.0
+    };
+
     // style switcher (items with styles): a pill under the rarity pill, a click
     // takes the next style
     let mut on_style = false;
@@ -448,9 +464,10 @@ fn paint_card_overlays(
         let txt = format!("{}/{}  {}", cur + 1, styles.len(), styles[cur]);
         let g = theme::galley(ui, &txt, bold_font(10.5), theme::TEXT, w - 50.0);
         let pill = Rect::from_min_size(
-            pic.min + egui::vec2(8.0, 32.0),
+            pic.min + egui::vec2(8.0, left_y),
             egui::vec2(g.size().x + 30.0, 20.0),
         );
+        left_y += 24.0;
         on_style = pointer.is_some_and(|p| pill.contains(p));
         let p = ui.painter();
         p.rect(
@@ -484,12 +501,12 @@ fn paint_card_overlays(
     let mut on_gem = false;
     if let Some((ref txt, dot_rgb)) = gem.pill {
         let g = theme::galley(ui, txt, bold_font(10.5), theme::TEXT, w - 58.0);
-        let y_off = if styles.len() > 1 { 56.0 } else { 32.0 };
         let icon_w = 14.0;
         let pill = Rect::from_min_size(
-            pic.min + egui::vec2(8.0, y_off),
+            pic.min + egui::vec2(8.0, left_y),
             egui::vec2(g.size().x + icon_w + 15.0, 20.0),
         );
+        left_y += 24.0;
         on_gem = pointer.is_some_and(|p| pill.contains(p));
         let p = ui.painter();
         let dot_col = dot_rgb
@@ -517,6 +534,26 @@ fn paint_card_overlays(
             Pos2::new(icon_rect.max.x + 5.0, pill.center().y - g.size().y / 2.0),
             g,
             theme::TEXT,
+        );
+    }
+
+    // "Pre-patch" amber pill stacked cleanly below rarity/style/gem pills (never overlaps).
+    if c.patch_affected {
+        let lbl = crate::tr!("До патча", "Pre-patch");
+        let pg = theme::galley(ui, lbl, bold_font(10.0), theme::WARN, w * 0.6);
+        let badge = Rect::from_min_size(
+            pic.min + egui::vec2(8.0, left_y),
+            egui::vec2(pg.size().x + 16.0, 18.0),
+        );
+        ui.painter().rect_filled(
+            badge,
+            Rounding::same(9.0),
+            Color32::from_rgba_unmultiplied(44, 29, 7, 224),
+        );
+        ui.painter().galley(
+            Pos2::new(badge.min.x + 8.0, badge.center().y - pg.size().y / 2.0),
+            pg,
+            theme::WARN,
         );
     }
 

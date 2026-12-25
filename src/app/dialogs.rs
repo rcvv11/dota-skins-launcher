@@ -161,6 +161,8 @@ impl LauncherApp {
         let mut pick_files = false;
         let mut pick_folder = false;
         let mut remove: Option<catalog::FileMap> = None;
+        let mut ack_impact = false;
+        let item_impact = self.runtime.patch.impact.affected.get(&id).cloned();
         egui::Window::new(egui::RichText::new(crate::trf!("Свои файлы – {name}", "Own files – {name}")).font(bold_font(13.5)))
             .id(egui::Id::new("own_files"))
             .open(&mut open)
@@ -168,6 +170,76 @@ impl LauncherApp {
             .resizable(true)
             .default_size([520.0, 380.0])
             .show(ctx, |ui| {
+                if let Some(impact) = &item_impact {
+                    egui::Frame::none()
+                        .fill(theme::WARN.gamma_multiply(0.11))
+                        .rounding(Rounding::same(theme::R_MD))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            let alert_title = crate::trf!(
+                                "Затронут патчем Dota (мод до v{}, сейчас v{})",
+                                "Affected by Dota patch (mod before v{}, now v{})",
+                                if impact.recorded_version.is_empty() { "?" } else { &impact.recorded_version },
+                                if impact.current_version.is_empty() { "?" } else { &impact.current_version },
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::button(
+                                    ui,
+                                    Some(Icon::Check),
+                                    crate::tr!("Пометить актуальным", "Mark up to date"),
+                                    egui::Vec2::ZERO,
+                                    Kind::Secondary,
+                                )
+                                .clicked()
+                                {
+                                    ack_impact = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&alert_title)
+                                                    .font(bold_font(12.0))
+                                                    .color(theme::WARN),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&alert_title);
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(crate::trf!(
+                                    "Valve обновила стоковые файлы в pak01_dir.vpk, перекрытые этим модом ({}):",
+                                    "Valve updated stock files in pak01_dir.vpk overridden by this mod ({}):",
+                                    impact.changed_files.len()
+                                ))
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                            );
+                            for cf in impact.changed_files.iter().take(6) {
+                                ui.label(
+                                    egui::RichText::new(format!("• {}", cf.path))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::TEXT),
+                                );
+                            }
+                            if impact.changed_files.len() > 6 {
+                                ui.label(
+                                    egui::RichText::new(crate::trf!(
+                                        "… и ещё {} файлов",
+                                        "… and {} more files",
+                                        impact.changed_files.len() - 6
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::TEXT_FAINT),
+                                );
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
                 ui.label(
                     egui::RichText::new(
                         crate::tr!("Файлы мода для этого предмета. Путь в игре берётся из папок models/, materials/, \
@@ -324,6 +396,9 @@ impl LauncherApp {
         }
         if let Some(f) = remove {
             self.remove_attached(&id, &f);
+        }
+        if ack_impact {
+            self.acknowledge_patch_impact(Some(vec![id.clone()]));
         }
         if let Some(m) = picked_donor {
             donor = m;
@@ -523,6 +598,110 @@ impl LauncherApp {
         }
         if dismiss {
             self.runtime.update.dismissed = true;
+        }
+    }
+
+    pub(super) fn patch_impact_banner(&mut self, ctx: &egui::Context) {
+        if self.runtime.patch.banner_dismissed || self.runtime.patch.impact.affected.is_empty() {
+            return;
+        }
+        let affected_count = self.runtime.patch.impact.affected_count();
+        let ver = self
+            .runtime
+            .patch
+            .steam_inf
+            .as_ref()
+            .map(crate::patch_watch::SteamInf::display_label)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let mut open_settings = false;
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("patch_impact_banner")
+            .frame(
+                egui::Frame::none()
+                    .outer_margin(egui::Margin {
+                        left: 0.0,
+                        right: PANEL_GAP,
+                        top: 0.0,
+                        bottom: 0.0,
+                    })
+                    .inner_margin(egui::Margin {
+                        left: 20.0,
+                        right: 12.0,
+                        top: 8.0,
+                        bottom: 2.0,
+                    }),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(theme::WARN.gamma_multiply(0.11))
+                    .rounding(Rounding::same(theme::R_MD))
+                    .inner_margin(egui::Margin::symmetric(14.0, 7.0))
+                    .show(ui, |ui| {
+                        let headline = if ver.is_empty() {
+                            crate::trf!(
+                                "Патч Dota затронул пользовательские моды ({affected_count})",
+                                "Dota patch affected custom mods ({affected_count})"
+                            )
+                        } else {
+                            crate::trf!(
+                                "Патч Dota {ver} затронул пользовательские моды ({affected_count})",
+                                "Dota patch {ver} affected custom mods ({affected_count})"
+                            )
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.set_min_height(28.0);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if theme::button(
+                                ui,
+                                None,
+                                crate::tr!("Скрыть", "Dismiss"),
+                                egui::vec2(0.0, 28.0),
+                                Kind::Ghost,
+                            )
+                            .clicked()
+                            {
+                                dismiss = true;
+                            }
+                            if theme::button(
+                                ui,
+                                Some(Icon::Info),
+                                crate::tr!("Подробнее", "Details"),
+                                egui::vec2(0.0, 28.0),
+                                Kind::Secondary,
+                            )
+                            .clicked()
+                            {
+                                open_settings = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (dot_rect, _) = ui
+                                        .allocate_exact_size(egui::vec2(8.0, 28.0), Sense::hover());
+                                    ui.painter()
+                                        .circle_filled(dot_rect.center(), 3.5, theme::WARN);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&headline)
+                                                .font(bold_font(12.5))
+                                                .color(theme::TEXT),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&headline);
+                                },
+                            );
+                        });
+                    });
+            });
+        if open_settings {
+            self.view = View::Settings;
+        }
+        if dismiss {
+            self.runtime.patch.banner_dismissed = true;
         }
     }
 

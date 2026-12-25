@@ -60,6 +60,10 @@ impl Restart {
 // Applies, UI changes and startup maintenance all edit the same game files.
 static GAME_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) fn lock_game_files() -> std::sync::MutexGuard<'static, ()> {
+    GAME_FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn try_game_files() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     match GAME_FILES.try_lock() {
         Ok(guard) => Ok(guard),

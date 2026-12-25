@@ -227,6 +227,18 @@ impl LauncherApp {
             config.memory_swap,
             initial_has_dota,
         );
+        let initial_steam_inf = crate::patch_watch::read_steam_inf(&config.dota_path);
+        let patch_watcher = crate::patch_watch::PatchWatcher::start(
+            cc.egui_ctx.clone(),
+            crate::patch_watch::WatchSnapshot {
+                config: config.clone(),
+                assets: assets.clone(),
+                custom: custom.clone(),
+                catalog: Arc::clone(&catalog),
+                catalog_fallback: catalog_error.is_some(),
+                custom_valid: config::load_error().is_none(),
+            },
+        );
         let initial_rarities = (0, present_rarities(&catalog));
 
         let applied_dota_path = config.dota_path.clone();
@@ -276,6 +288,14 @@ impl LauncherApp {
                     install_msg: None,
                     dismissed: false,
                 },
+                patch: PatchWatchState {
+                    watcher: patch_watcher,
+                    steam_inf: initial_steam_inf,
+                    last_repair: crate::patch_watch::RepairStatus::Healthy,
+                    impact: crate::update_impact::UpdateImpactReport::default(),
+                    banner_dismissed: false,
+                    checking: true,
+                },
                 tray,
                 fs_probe,
             },
@@ -319,6 +339,7 @@ impl eframe::App for LauncherApp {
         self.poll_catalog_job(ctx);
 
         self.poll_update();
+        self.poll_patch_watcher();
         self.poll_import();
         if let Some(req) = self.previews.pending.take() {
             self.open_preview(ctx, frame.gl(), &req);
@@ -344,6 +365,7 @@ impl eframe::App for LauncherApp {
         painter.rect_filled(panel, Rounding::same(theme::R_LG), theme::BG);
         let bar_bottom = self.top_bar(ctx);
         self.update_banner(ctx);
+        self.patch_impact_banner(ctx);
         self.sync_hero_preview(ctx, frame.gl());
         match self.view {
             View::Catalog => self.central(ctx),
@@ -410,6 +432,8 @@ impl eframe::App for LauncherApp {
         if let Some(mut tray) = self.runtime.tray.take() {
             tray.shutdown();
         }
+        self.runtime.patch.watcher.shutdown();
+        self.runtime.fs_probe.shutdown();
         if !self.persist.saves.discarded && self.persist.saves.save_at.is_some() {
             if let Err(e) = self.persist_config() {
                 eprintln!("{e}");

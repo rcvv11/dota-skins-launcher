@@ -209,7 +209,6 @@ impl LauncherApp {
         let (assets, mut catalog, error) = load_catalog_with_fallback();
         catalog.merge_custom(&self.persist.custom);
         let catalog = Arc::new(catalog);
-        self.reload_game_data(ctx);
         match self.persist.store.replace_catalog(
             Arc::clone(&catalog),
             assets.clone(),
@@ -235,6 +234,9 @@ impl LauncherApp {
         self.catalog_state.filter_cache = None;
         self.hero.sets = None;
         self.catalog_state.error = error;
+        // Reload game data & trigger patch check AFTER updating `self.assets` / `self.catalog`
+        // so `PatchWatcher` sees the fresh catalog and its updated `items_hash`.
+        self.reload_game_data(ctx);
         match self.catalog_state.error.clone() {
             Some(err) => self.set_status(
                 StatusKind::Warn,
@@ -273,6 +275,136 @@ impl LauncherApp {
         crate::bundles::load_in_background(self.config.dota_path.clone(), ctx.clone());
         crate::ability_fx::reset();
         crate::ability_fx::load_in_background(self.config.dota_path.clone(), ctx.clone());
+        self.trigger_patch_check(false);
+    }
+
+    pub(super) fn watch_snapshot(&self) -> crate::patch_watch::WatchSnapshot {
+        crate::patch_watch::WatchSnapshot {
+            config: self.config.clone(),
+            assets: self.assets.clone(),
+            custom: self.persist.custom.clone(),
+            catalog: Arc::clone(&self.catalog),
+            catalog_fallback: self.catalog_state.error.is_some(),
+            custom_valid: config::load_error().is_none(),
+        }
+    }
+
+    pub(super) fn trigger_patch_check(&mut self, manual: bool) {
+        self.runtime.patch.checking = true;
+        let snap = self.watch_snapshot();
+        self.runtime.patch.watcher.sync(snap, true, manual);
+    }
+
+    pub(super) fn acknowledge_patch_impact(&mut self, item_ids: Option<Vec<String>>) {
+        self.runtime.patch.checking = true;
+        let snap = self.watch_snapshot();
+        self.runtime
+            .patch
+            .watcher
+            .acknowledge(snap, item_ids, None, true);
+    }
+
+    pub(super) fn acknowledge_patch_impact_silent(&mut self, item_id: String, paths: Vec<String>) {
+        let snap = self.watch_snapshot();
+        self.runtime
+            .patch
+            .watcher
+            .acknowledge(snap, Some(vec![item_id]), Some(paths), false);
+    }
+
+    pub(super) fn poll_patch_watcher(&mut self) {
+        let (reports, disconnected) = self.runtime.patch.watcher.drain_reports();
+        if disconnected {
+            self.runtime.patch.checking = false;
+        }
+        for report in reports {
+            let prev_affected = self.runtime.patch.impact.affected_count();
+            self.runtime.patch.checking = false;
+            self.runtime.patch.steam_inf = report.steam_inf.clone();
+            if let Some(repair) = report.repair.clone() {
+                self.runtime.patch.last_repair = repair;
+            }
+            if let Some(impact) = report.impact {
+                self.runtime.patch.impact = impact;
+            }
+            if self.runtime.patch.impact.affected_count() > prev_affected {
+                self.runtime.patch.banner_dismissed = false;
+            }
+            if let Some(outdated) = report.catalog_outdated {
+                self.catalog_state.outdated = outdated;
+            }
+
+            match report.repair {
+                Some(crate::patch_watch::RepairStatus::Repaired(msg)) => {
+                    self.runtime
+                        .fs_probe
+                        .refresh_lang_pak(&self.config.dota_path);
+                    self.set_status(StatusKind::Ok, msg);
+                }
+                Some(crate::patch_watch::RepairStatus::Failed(err)) => {
+                    self.set_status(
+                        StatusKind::Warn,
+                        crate::trf!(
+                            "Автопочинка после патча не удалась: {err}",
+                            "Post-patch auto-repair failed: {err}"
+                        ),
+                    );
+                }
+                Some(
+                    crate::patch_watch::RepairStatus::Healthy
+                    | crate::patch_watch::RepairStatus::DeferredBusy,
+                )
+                | None => {
+                    if let Some((old_v, new_v)) = report.version_changed {
+                        let affected = self.runtime.patch.impact.affected_count();
+                        if affected > 0 {
+                            self.set_status(
+                                StatusKind::Warn,
+                                crate::trf!(
+                                    "Обнаружен патч Dota 2 (v{old_v} → v{new_v}): затронуто модов — {affected}",
+                                    "Dota 2 patch detected (v{old_v} → v{new_v}): {affected} custom mod(s) affected"
+                                ),
+                            );
+                        } else {
+                            self.set_status(
+                                StatusKind::Ok,
+                                crate::trf!(
+                                    "Обнаружен патч Dota 2: v{old_v} → v{new_v}",
+                                    "Dota 2 patch detected: v{old_v} → v{new_v}"
+                                ),
+                            );
+                        }
+                    } else if report.show_status {
+                        let ver = self
+                            .runtime
+                            .patch
+                            .steam_inf
+                            .as_ref()
+                            .map(crate::patch_watch::SteamInf::display_label)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "?".to_string());
+                        let affected = self.runtime.patch.impact.affected_count();
+                        if affected > 0 {
+                            self.set_status(
+                                StatusKind::Warn,
+                                crate::trf!(
+                                    "Dota {ver}: затронуто прикреплённых модов — {affected}",
+                                    "Dota {ver}: {affected} attached mod(s) affected"
+                                ),
+                            );
+                        } else {
+                            self.set_status(
+                                StatusKind::Ok,
+                                crate::trf!(
+                                    "Dota {ver}: подписи и моды проверены, проблем не найдено",
+                                    "Dota {ver}: signatures and mods checked, no issues found"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn open_assets_folder(&mut self) {
@@ -503,6 +635,12 @@ impl LauncherApp {
             self.runtime
                 .fs_probe
                 .refresh_lang_pak(&self.config.dota_path);
+            // Record the launcher's own file edits as the new watcher baseline so they
+            // are not mistaken for an external Steam patch 10 seconds later.
+            self.runtime
+                .patch
+                .watcher
+                .refresh_baseline(self.watch_snapshot());
             if hide {
                 crate::tray::set_window_hidden(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -623,6 +761,12 @@ impl LauncherApp {
                 errors.push(format!("{}: {e}", loaded.display()));
             }
         }
+        // Sync PatchWatcher's baseline so the revert itself does not trigger an auto-repair scan.
+        self.runtime
+            .patch
+            .watcher
+            .refresh_baseline(self.watch_snapshot());
+        self.runtime.patch.last_repair = crate::patch_watch::RepairStatus::Healthy;
         if errors.is_empty() {
             let mut msg =
                 crate::tr!("Изменения лаунчера отменены", "Launcher changes reverted").to_string();
