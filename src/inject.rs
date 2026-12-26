@@ -139,15 +139,22 @@ pub fn write_config(
     Ok(n)
 }
 
-pub fn wait_for_process(exe: &str, timeout: Duration) -> Option<u32> {
+fn wait_for_dota_process(dota_exe: &str, timeout: Duration) -> Result<u32, String> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if let Some(&pid) = win::find_processes(exe).first() {
-            return Some(pid);
+        if let Some(&pid) = win::find_processes("dota2.exe").first() {
+            return Ok(pid);
         }
+        // If Steam starts an update right after `-applaunch 570`, cancel immediately
+        // instead of waiting out the full 2-minute timeout.
+        crate::dota::check_update_required(dota_exe)?;
         std::thread::sleep(Duration::from_millis(250));
     }
-    None
+    Err(crate::tr!(
+        "dota2.exe не запустилась за 2 минуты — запуск отменён",
+        "dota2.exe did not start within 2 minutes — launch cancelled"
+    )
+    .into())
 }
 
 /// Maps `dll` into process `pid` as a private image and runs its exported
@@ -163,26 +170,43 @@ pub fn inject(pid: u32, dll: &Path) -> Result<(), String> {
     crate::manual_map::inject_image(pid, &bytes)
 }
 
-/// Starts Dota and injects the DLL as soon as the process appears, so the hook
-/// is in place before hero resources load.
+/// Validates that `changer.dll` exists, is readable, and is a valid x86-64 PE exporting
+/// `changer_init` before editing game files or launching Dota 2.
+pub fn preflight_dll() -> Result<Vec<u8>, String> {
+    let dll = find_dll().ok_or_else(|| {
+        crate::trf!(
+            "не найден {DLL_NAME} рядом с лаунчером — запуск отменён",
+            "{DLL_NAME} not found next to the launcher — launch cancelled"
+        )
+    })?;
+    let bytes = std::fs::read(&dll).map_err(|e| {
+        crate::trf!(
+            "не удалось прочитать {} ({e}) — запуск отменён",
+            "could not read {} ({e}) — launch cancelled",
+            dll.display()
+        )
+    })?;
+    crate::manual_map::validate_image(&bytes).map_err(|e| {
+        crate::trf!(
+            "повреждён или некорректен {DLL_NAME} ({e}) — запуск отменён",
+            "corrupt or invalid {DLL_NAME} ({e}) — launch cancelled"
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Starts Dota and injects the already-validated DLL bytes as soon as the process
+/// appears, so the hook is in place before hero resources load.
 pub fn launch_and_inject(
     dota_exe: &str,
     args: &str,
+    dll_bytes: &[u8],
     step: &dyn Fn(&str),
 ) -> Result<String, String> {
-    let dll = find_dll().ok_or_else(|| {
-        crate::trf!(
-            "не найден {DLL_NAME} рядом с лаунчером",
-            "{DLL_NAME} not found next to the launcher"
-        )
-    })?;
     step(crate::tr!("Запускаю Dota 2…", "Starting Dota 2…"));
     crate::dota::launch(dota_exe, args)?;
     step(crate::tr!("Жду dota2.exe…", "Waiting for dota2.exe…"));
-    let pid = wait_for_process("dota2.exe", Duration::from_secs(120)).ok_or(crate::tr!(
-        "dota2.exe не запустилась за 2 минуты",
-        "dota2.exe did not start within 2 minutes"
-    ))?;
+    let pid = wait_for_dota_process(dota_exe, Duration::from_secs(120))?;
     step(crate::tr!(
         "Жду загрузку движка…",
         "Waiting for engine modules…"
@@ -193,7 +217,7 @@ pub fn launch_and_inject(
         Duration::from_secs(120),
     )?;
     step(crate::tr!("Внедряю changer.dll…", "Injecting changer.dll…"));
-    inject(pid, &dll)?;
+    crate::manual_map::inject_image(pid, dll_bytes)?;
     step(crate::tr!(
         "Жду окно Dota 2…",
         "Waiting for the Dota 2 window…"

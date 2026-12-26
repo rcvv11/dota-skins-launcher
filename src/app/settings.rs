@@ -456,7 +456,7 @@ impl LauncherApp {
 
                         theme::section_ex(
                             ui,
-                            Some(Icon::Bolt),
+                            Some(Icon::Swap),
                             crate::tr!("Режим подмены", "Swap mode"),
                             crate::tr!("Как лаунчер показывает предметы в игре", "How the launcher puts the items into the game"),
                             |ui| {
@@ -478,6 +478,7 @@ impl LauncherApp {
                                         && !self.config.memory_swap
                                     {
                                         self.config.memory_swap = true;
+                                        self.config.swap_mode_chosen = true;
                                         self.persist.mod_dir_draft.clone_from(&self.config.mod_dir);
                                         switch_to_memory = true;
                                         save = true;
@@ -746,7 +747,7 @@ impl LauncherApp {
 
                         theme::section_ex(
                             ui,
-                            Some(Icon::Info),
+                            Some(Icon::Shield),
                             crate::tr!("Патчи Dota 2 и влияние на моды", "Dota 2 Patches & Update Impact"),
                             crate::tr!(
                                 "Отслеживает steam.inf и dota.signatures, автоматически чинит слетевшие пути после патчей Steam и проверяет CRC файлов Valve для ваших модов",
@@ -929,7 +930,7 @@ impl LauncherApp {
                             crate::tr!("Сброс", "Reset"),
                             crate::tr!("Вернуть файлы игры в исходный вид. Пресеты и настройки лаунчера останутся.", "Put the game files back as Steam shipped them. Presets and launcher settings stay."),
                             |ui| {
-                                if theme::button(ui, Some(Icon::Revert), crate::tr!("Откатить все изменения", "Revert everything"), egui::Vec2::ZERO, Kind::Danger).clicked() {
+                                if theme::button(ui, None, crate::tr!("Откатить все изменения", "Revert everything"), egui::Vec2::ZERO, Kind::Danger).clicked() {
                                     revert = true;
                                 }
                             },

@@ -150,24 +150,6 @@ pub(super) fn apply_memory_extras(
     *empty_slots = pending_slots;
 }
 
-fn schema_failure(plan: &Plan, build: &mut JobBuild, e: String) -> Result<(), String> {
-    if crate::schema_mount::is_mounted(&plan.dota_exe) {
-        return Err(crate::trf!(
-            "Не удалось обновить таблицу предметов (dota_local_pack): {e}",
-            "Failed to refresh the item table (dota_local_pack): {e}"
-        ));
-    }
-    for pick in &plan.schema_picks {
-        let skip = crate::extract::Skip::new(
-            &pick.name,
-            crate::trf!("пустой слот: {e}", "empty slot: {e}"),
-        );
-        build.mem_errors.push(skip.clone());
-        build.skipped.push(skip);
-    }
-    Ok(())
-}
-
 pub(super) fn finish_memory_mode(
     plan: &Plan,
     was_running: bool,
@@ -175,28 +157,44 @@ pub(super) fn finish_memory_mode(
     mut build: JobBuild,
     effects: &mut JobEffects,
 ) -> Result<String, String> {
-    if !was_running || plan.restart != Restart::No {
+    let will_launch = !was_running || plan.restart != Restart::No;
+    let preflight_dll = if will_launch {
+        // Verify updater state and DLL PE integrity before editing game files or closing/launching Dota.
+        let state = crate::dota::steam_update_state(&plan.dota_exe);
+        if let Err(e) = crate::dota::check_installation(&plan.dota_exe) {
+            if state != crate::dota::SteamUpdateState::Ready {
+                effects.blocked_update = Some(state);
+            }
+            effects.suggest_open_steam = true;
+            return Err(e);
+        }
+        Some(crate::inject::preflight_dll()?)
+    } else {
+        None
+    };
+    if will_launch {
         let (data, layout) = build.deferred_schema.take().ok_or("Missing item table")?;
         step(crate::tr!(
             "Готовлю таблицу предметов для пустых слотов…",
             "Preparing the item table for empty slots…"
         ));
-        let stage = crate::schema_mount::prepare(&plan.dota_exe, &data.table, &layout.0, &layout.1);
-        let stage = match stage {
-            Ok(publish) => Some(publish),
-            Err(e) => {
-                schema_failure(plan, &mut build, e)?;
-                None
-            }
-        };
-        prepare_dota_for_apply(plan, was_running, step)?;
-        if let Some(publish) = stage {
-            if let Err(e) = publish() {
-                schema_failure(plan, &mut build, e)?;
-            }
-        }
+        let publish =
+            crate::schema_mount::prepare(&plan.dota_exe, &data.table, &layout.0, &layout.1)
+                .map_err(|e| {
+                    crate::trf!(
+                "Ошибка подготовки таблицы предметов (dota_local_pack): {e} — запуск отменён",
+                "Failed to prepare item table (dota_local_pack): {e} — launch cancelled"
+            )
+                })?;
+        prepare_dota_for_apply(plan, was_running, step, effects)?;
+        publish().map_err(|e| {
+            crate::trf!(
+                "Ошибка применения таблицы предметов (dota_local_pack): {e} — запуск отменён",
+                "Failed to apply item table (dota_local_pack): {e} — launch cancelled"
+            )
+        })?;
     } else {
-        prepare_dota_for_apply(plan, was_running, step)?;
+        prepare_dota_for_apply(plan, was_running, step, effects)?;
     }
     let mut result = run_in_memory(
         MemoryRun {
@@ -211,6 +209,7 @@ pub(super) fn finish_memory_mode(
             skipped: build.skipped,
             mem_errors: build.mem_errors,
             was_running,
+            dll_bytes: preflight_dll.as_deref(),
         },
         step,
         effects,
@@ -251,6 +250,7 @@ struct MemoryRun<'a> {
     skipped: Vec<crate::extract::Skip>,
     mem_errors: Vec<crate::extract::Skip>,
     was_running: bool,
+    dll_bytes: Option<&'a [u8]>,
 }
 
 /// Memory mode: the overrides become changer.dll's table instead of files.
@@ -273,6 +273,7 @@ fn run_in_memory(
         skipped,
         mem_errors,
         was_running,
+        dll_bytes,
     } = run;
     step(crate::tr!(
         "Записываю таблицу подмен…",
@@ -302,6 +303,7 @@ fn run_in_memory(
             ),
         ));
     }
+    let will_launch = !was_running || plan.restart != Restart::No;
     // Files left by the file mode would apply on top of the table.
     // If `config.mod_dir` holds an outdated absolute path outside `game/`, fall back
     // to uninstalling `default_mod_dir` instead of blocking memory-mode launches.
@@ -315,6 +317,12 @@ fn run_in_memory(
         },
     };
     if let Err(e) = uninstall_res {
+        if will_launch {
+            return Err(crate::trf!(
+                "Не удалось убрать файловые оверрайды: {e} — запуск отменён",
+                "Failed to remove file overrides: {e} — launch cancelled"
+            ));
+        }
         mem_skipped.push(crate::extract::Skip::new(
             crate::tr!("Файловые оверрайды", "File overrides"),
             e,
@@ -323,6 +331,12 @@ fn run_in_memory(
         effects.mount = Some((plan.dota_exe.clone(), Default::default()));
     }
     if let Err(e) = crate::lang_pak::remove_all_owned(&plan.dota_exe) {
+        if will_launch {
+            return Err(crate::trf!(
+                "Не удалось убрать языковой пак: {e} — запуск отменён",
+                "Failed to remove language pak: {e} — launch cancelled"
+            ));
+        }
         mem_skipped.push(crate::extract::Skip::new(
             crate::tr!("Языковой пак", "Language pak"),
             e,
@@ -334,9 +348,21 @@ fn run_in_memory(
         // weather & river vial are toggled by type; old dota_combine_models lines are cleared.
         let _ = no_combine;
         if let Err(e) = crate::autoexec::apply_checked(&game_dir, false, weather, river, false) {
+            if will_launch {
+                return Err(crate::trf!(
+                    "Ошибка записи autoexec.cfg: {e} — запуск отменён",
+                    "Failed to write autoexec.cfg: {e} — launch cancelled"
+                ));
+            }
             effects.warnings.push(e);
         }
         if let Err(e) = gsi::install_cfg(&game_dir) {
+            if will_launch {
+                return Err(crate::trf!(
+                    "Ошибка установки конфига GSI: {e} — запуск отменён",
+                    "Failed to install GSI config: {e} — launch cancelled"
+                ));
+            }
             effects.warnings.push(e);
         }
     }
@@ -369,11 +395,27 @@ fn run_in_memory(
         return Ok(msg);
     }
     crate::schema_mount::remember_loaded(&plan.dota_exe);
-    crate::inject::launch_and_inject(
+    let owned_bytes;
+    let dll_slice = match dll_bytes {
+        Some(b) => b,
+        None => {
+            owned_bytes = crate::inject::preflight_dll()?;
+            &owned_bytes
+        }
+    };
+    if let Err(e) = crate::inject::launch_and_inject(
         &plan.dota_exe,
         &gsi::with_launch_flag(&plan.launch_args),
+        dll_slice,
         step,
-    )?;
+    ) {
+        let state = crate::dota::steam_update_state(&plan.dota_exe);
+        if state != crate::dota::SteamUpdateState::Ready {
+            effects.blocked_update = Some(state);
+            effects.suggest_open_steam = true;
+        }
+        return Err(e);
+    }
     effects.launched = true;
     let mut msg = String::from(crate::tr!(
         "Dota 2 успешно запущена",

@@ -422,6 +422,126 @@ pub(super) fn swap_mode_card(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(super) struct OnboardingModeCard<'a> {
+    pub(super) w: f32,
+    pub(super) icon: Icon,
+    pub(super) title: &'a str,
+    pub(super) tag: &'a str,
+    pub(super) tag_color: Color32,
+    pub(super) bullets: &'a [&'a str],
+    pub(super) active: bool,
+}
+
+/// Rich selectable swap-mode card shown inside the first-run onboarding modal.
+pub(super) fn onboarding_mode_card(
+    ui: &mut egui::Ui,
+    card: &OnboardingModeCard<'_>,
+) -> egui::Response {
+    let w = card.w;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 196.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.1);
+        let act = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("a"), card.active, 0.15);
+        let p = ui.painter();
+        let base_fill = theme::lerp_color(theme::INPUT, theme::SURFACE_HI, hover * 0.55);
+        let act_fill =
+            theme::lerp_color(theme::SURFACE_HI, theme::ACCENT.gamma_multiply(0.14), 0.35);
+        let fill = theme::lerp_color(base_fill, act_fill, act);
+        let stroke = theme::lerp_color(
+            theme::lerp_color(theme::BORDER, theme::BORDER_HI, hover),
+            theme::ACCENT.gamma_multiply(0.85),
+            act,
+        );
+        p.rect(
+            rect,
+            Rounding::same(theme::R_MD + 2.0),
+            fill,
+            Stroke::new(1.0 + 0.5 * act, stroke),
+        );
+
+        // Icon badge top-left
+        let badge = Rect::from_min_size(rect.min + egui::vec2(14.0, 14.0), egui::vec2(30.0, 30.0));
+        let badge_fill = theme::lerp_color(theme::SURFACE, theme::ACCENT.gamma_multiply(0.22), act);
+        p.rect_filled(badge, Rounding::same(theme::R_SM + 1.0), badge_fill);
+        theme::paint_icon(
+            p,
+            badge.center(),
+            card.icon,
+            14.5,
+            theme::lerp_color(theme::TEXT_DIM, theme::ACCENT_HI, act),
+        );
+
+        // Radio indicator top-right
+        let rc = Pos2::new(rect.max.x - 20.0, rect.min.y + 24.0);
+        p.circle_stroke(
+            rc,
+            6.5,
+            Stroke::new(
+                1.5_f32,
+                theme::lerp_color(theme::BORDER_HI, theme::ACCENT_HI, act),
+            ),
+        );
+        if act > 0.05 {
+            p.circle_filled(rc, 3.5 * act, theme::ACCENT_HI);
+        }
+
+        // Title + compact tag pill
+        let tg = theme::galley(ui, card.title, bold_font(13.5), theme::TEXT, w - 82.0);
+        p.galley(
+            Pos2::new(rect.min.x + 52.0, rect.min.y + 13.0),
+            tg,
+            theme::TEXT,
+        );
+
+        let tag_g = theme::galley(ui, card.tag, bold_font(10.5), card.tag_color, w - 92.0);
+        let tag_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + 52.0, rect.min.y + 32.0),
+            egui::vec2(tag_g.size().x + 12.0, 18.0),
+        );
+        p.rect_filled(
+            tag_rect,
+            Rounding::same(9.0),
+            card.tag_color.gamma_multiply(0.13),
+        );
+        p.galley(
+            tag_rect.center() - tag_g.size() / 2.0,
+            tag_g,
+            card.tag_color,
+        );
+
+        // Subtle separator
+        let sep_y = rect.min.y + 60.0;
+        p.hline(
+            (rect.min.x + 14.0)..=(rect.max.x - 14.0),
+            sep_y,
+            Stroke::new(1.0_f32, theme::BORDER.gamma_multiply(0.75)),
+        );
+
+        // Bullet points
+        let text_color = theme::lerp_color(theme::TEXT_DIM, theme::TEXT, act * 0.55 + hover * 0.25);
+        let dot_color = theme::lerp_color(theme::TEXT_FAINT, theme::ACCENT_HI, act);
+        let mut y = sep_y + 12.0;
+        let wrap_w = (w - 38.0).max(80.0);
+        for bullet in card.bullets {
+            let job = egui::text::LayoutJob::simple(
+                (*bullet).to_owned(),
+                FontId::proportional(11.8),
+                text_color,
+                wrap_w,
+            );
+            let bg = ui.fonts(|f| f.layout_job(job));
+            p.circle_filled(Pos2::new(rect.min.x + 18.0, y + 7.0), 2.3, dot_color);
+            p.galley(Pos2::new(rect.min.x + 28.0, y), bg.clone(), text_color);
+            y += bg.size().y + 6.0;
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PresetMenuAction {
     Rename,

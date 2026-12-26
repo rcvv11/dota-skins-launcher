@@ -100,6 +100,7 @@ impl LauncherApp {
     pub(super) fn save_file_mode(&mut self, target_mount: Option<config::FileMountMode>) {
         let mut candidate = self.config.clone();
         candidate.memory_swap = false;
+        candidate.swap_mode_chosen = true;
         if let Some(m) = target_mount {
             candidate.file_mount = m;
         }

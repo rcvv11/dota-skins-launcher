@@ -204,6 +204,25 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Opens a `steam://` protocol URI via the Windows shell handler.
+pub fn open_steam_uri(uri: &str) {
+    let trimmed = uri.trim();
+    if !trimmed.starts_with("steam://") || trimmed.bytes().any(|b| b < 0x20 || b == b'"') {
+        return;
+    }
+    let (op, target) = (wide("open"), wide(trimmed));
+    unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
 /// Opens a folder in Windows Explorer (refuses to launch non-directory targets).
 pub fn open_folder(dir: &std::path::Path) {
     if std::fs::create_dir_all(dir).is_err() {

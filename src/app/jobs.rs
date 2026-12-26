@@ -451,12 +451,56 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn show_launch_blocked(
+        &mut self,
+        message: String,
+        blocked_update: Option<dota::SteamUpdateState>,
+        open_steam: bool,
+    ) {
+        self.set_status(StatusKind::Error, message.clone());
+        let title = match blocked_update {
+            Some(dota::SteamUpdateState::UpdateRequired) => {
+                crate::tr!("Требуется обновление Dota 2", "Dota 2 update required")
+            }
+            Some(dota::SteamUpdateState::Updating) => {
+                crate::tr!(
+                    "Идёт обновление Dota 2 в Steam",
+                    "Dota 2 is updating in Steam"
+                )
+            }
+            Some(dota::SteamUpdateState::FilesDamaged) => {
+                crate::tr!("Повреждены файлы Dota 2", "Dota 2 files damaged")
+            }
+            _ => crate::tr!("Запуск отменён", "Launch cancelled"),
+        }
+        .to_string();
+        self.modals.active = Some(ActiveModal::LaunchBlocked {
+            title,
+            message,
+            open_steam,
+            just_opened: true,
+        });
+    }
+
     pub(super) fn start_job(&mut self, ctx: &egui::Context, restart: job::Restart) {
         if self.runtime.busy() {
             return;
         }
+        let intends_launch =
+            (self.config.memory_swap && !self.running()) || restart != job::Restart::No;
         if let Err(e) = self.persist_config() {
-            self.set_status(StatusKind::Error, e);
+            if intends_launch {
+                self.show_launch_blocked(
+                    crate::trf!(
+                        "Не удалось сохранить настройки: {e} — запуск отменён",
+                        "Could not save settings: {e} — launch cancelled"
+                    ),
+                    None,
+                    false,
+                );
+            } else {
+                self.set_status(StatusKind::Error, e);
+            }
             return;
         }
         // Plan::build reads the local inventory cache. Snapshot UI state now,
@@ -465,6 +509,7 @@ impl LauncherApp {
         let catalog = Arc::clone(&self.catalog);
         let assets = self.assets.clone();
         let profile = self.active_profile().clone();
+        self.runtime.job_is_launch = intends_launch;
         self.runtime.job = Some(job::spawn(
             move || job::Plan::build(&config, &catalog, &assets, &profile, restart),
             ctx.clone(),
@@ -519,6 +564,16 @@ impl LauncherApp {
             );
             return;
         }
+        // Always cancel launch immediately if Steam requires an update or the install is damaged.
+        let update_state = dota::steam_update_state(&self.config.dota_path);
+        self.runtime.fs_probe.steam_update = update_state;
+        if let Err(e) = dota::check_installation(&self.config.dota_path) {
+            let blocked_update =
+                (update_state != dota::SteamUpdateState::Ready).then_some(update_state);
+            let suggest_steam = blocked_update.is_some() || e.contains("Steam");
+            self.show_launch_blocked(e, blocked_update, suggest_steam);
+            return;
+        }
         if self.config.memory_swap {
             // The DLL must be injected at start; the job builds its table and launches.
             self.start_job(ctx, job::Restart::No);
@@ -527,8 +582,19 @@ impl LauncherApp {
         let Some(_guard) = self.game_file_guard() else {
             return;
         };
-        let gsi_error = vpk::game_dir_from_exe(&self.config.dota_path)
-            .and_then(|dir| gsi::install_cfg(&dir).err());
+        if let Some(dir) = vpk::game_dir_from_exe(&self.config.dota_path) {
+            if let Err(e) = gsi::install_cfg(&dir) {
+                self.show_launch_blocked(
+                    crate::trf!(
+                        "Ошибка установки конфига GSI: {e} — запуск отменён",
+                        "Failed to install GSI config: {e} — launch cancelled"
+                    ),
+                    None,
+                    false,
+                );
+                return;
+            }
+        }
         match self.config.file_mount {
             config::FileMountMode::LanguageFolder => {
                 if let Some(lp) = crate::lang_pak::active_state(&self.config.dota_path) {
@@ -537,7 +603,14 @@ impl LauncherApp {
                             &self.config.dota_path,
                             &lp.lang,
                         ) {
-                            self.set_status(StatusKind::Error, e);
+                            self.show_launch_blocked(
+                                crate::trf!(
+                                    "Ошибка обновления boot.vcfg: {e} — запуск отменён",
+                                    "Failed to update boot.vcfg: {e} — launch cancelled"
+                                ),
+                                None,
+                                false,
+                            );
                             return;
                         }
                     }
@@ -549,12 +622,13 @@ impl LauncherApp {
                 match crate::mount::ensure(&self.config.dota_path, &mod_dir) {
                     Ok(_) => self.persist.mounted_mod_dir = mod_dir,
                     Err(e) => {
-                        self.set_status(
-                            StatusKind::Error,
+                        self.show_launch_blocked(
                             crate::trf!(
-                                "Монтирование оверрайдов: {e}",
-                                "Mounting the overrides: {e}"
+                                "Монтирование оверрайдов: {e} — запуск отменён",
+                                "Mounting the overrides: {e} — launch cancelled"
                             ),
+                            None,
+                            false,
                         );
                         return;
                     }
@@ -564,19 +638,16 @@ impl LauncherApp {
         let args = gsi::with_launch_flag(&self.config.launch_args);
         match dota::launch(&self.config.dota_path, &args) {
             Ok(msg) => {
-                if let Some(e) = gsi_error {
-                    self.set_status(StatusKind::Warn, format!("{msg}. {e}"));
-                    return;
-                }
                 self.set_status(StatusKind::Ok, msg);
                 if self.config.minimize_to_tray_on_launch {
                     crate::tray::set_window_hidden(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             }
-            Err(e) => self.set_status(
-                StatusKind::Error,
-                crate::trf!("Не удалось запустить: {e}", "Could not start: {e}"),
+            Err(e) => self.show_launch_blocked(
+                crate::trf!("Запуск отменён: {e}", "Launch cancelled: {e}"),
+                None,
+                false,
             ),
         }
     }
@@ -585,6 +656,7 @@ impl LauncherApp {
         let Some(rx) = &self.runtime.job else { return };
         let mut finished = false;
         let mut hide = false;
+        let mut failed_launch: Option<(String, Option<dota::SteamUpdateState>, bool)> = None;
         let mut latest: Option<(StatusKind, String)> = None;
         loop {
             match rx.try_recv() {
@@ -599,7 +671,16 @@ impl LauncherApp {
                     }
                     let (mut kind, mut message) = match result {
                         Ok(msg) => (StatusKind::Ok, msg),
-                        Err(err) => (StatusKind::Error, err),
+                        Err(err) => {
+                            if effects.launch_attempted {
+                                failed_launch = Some((
+                                    err.clone(),
+                                    effects.blocked_update,
+                                    effects.suggest_open_steam,
+                                ));
+                            }
+                            (StatusKind::Error, err)
+                        }
                     };
                     if !effects.warnings.is_empty() {
                         if matches!(kind, StatusKind::Ok) {
@@ -614,14 +695,15 @@ impl LauncherApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    latest = Some((
-                        StatusKind::Error,
-                        crate::tr!(
-                            "Фоновая задача завершилась аварийно",
-                            "Background task terminated unexpectedly"
-                        )
-                        .into(),
-                    ));
+                    let msg: String = crate::tr!(
+                        "Фоновая задача завершилась аварийно",
+                        "Background task terminated unexpectedly"
+                    )
+                    .into();
+                    if self.runtime.job_is_launch {
+                        failed_launch = Some((msg.clone(), None, false));
+                    }
+                    latest = Some((StatusKind::Error, msg));
                     finished = true;
                     break;
                 }
@@ -632,6 +714,7 @@ impl LauncherApp {
         }
         if finished {
             self.runtime.job = None;
+            self.runtime.job_is_launch = false;
             self.runtime
                 .fs_probe
                 .refresh_lang_pak(&self.config.dota_path);
@@ -641,6 +724,12 @@ impl LauncherApp {
                 .patch
                 .watcher
                 .refresh_baseline(self.watch_snapshot());
+            if let Some((err, blocked_update, open_steam)) = failed_launch {
+                if let Some(st) = blocked_update {
+                    self.runtime.fs_probe.steam_update = st;
+                }
+                self.show_launch_blocked(err, blocked_update, open_steam);
+            }
             if hide {
                 crate::tray::set_window_hidden(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

@@ -601,6 +601,103 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn dota_update_banner(&mut self, ctx: &egui::Context) {
+        let state = self.runtime.fs_probe.steam_update;
+        if state == dota::SteamUpdateState::Ready {
+            return;
+        }
+        let (headline, accent, show_steam_btn) = match state {
+            dota::SteamUpdateState::Ready => return,
+            dota::SteamUpdateState::UpdateRequired => (
+                crate::tr!(
+                    "Требуется обновление Dota 2 в Steam — обновите игру перед запуском",
+                    "Dota 2 update required in Steam — update the game before launching"
+                ),
+                theme::WARN,
+                true,
+            ),
+            dota::SteamUpdateState::Updating => (
+                crate::tr!(
+                    "Steam сейчас обновляет или проверяет файлы Dota 2 — запуск временно недоступен",
+                    "Steam is updating or verifying Dota 2 files — launch is paused"
+                ),
+                theme::WARN,
+                true,
+            ),
+            dota::SteamUpdateState::FilesDamaged => (
+                crate::tr!(
+                    "Файлы Dota 2 повреждены или отсутствуют — проверьте целостность в Steam",
+                    "Dota 2 files are missing or damaged — verify game files in Steam"
+                ),
+                theme::DANGER,
+                true,
+            ),
+        };
+        let mut open_steam = false;
+        egui::TopBottomPanel::top("dota_update_banner")
+            .frame(
+                egui::Frame::none()
+                    .outer_margin(egui::Margin {
+                        left: 0.0,
+                        right: PANEL_GAP,
+                        top: 0.0,
+                        bottom: 0.0,
+                    })
+                    .inner_margin(egui::Margin {
+                        left: 20.0,
+                        right: 12.0,
+                        top: 8.0,
+                        bottom: 2.0,
+                    }),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(accent.gamma_multiply(0.12))
+                    .rounding(Rounding::same(theme::R_MD))
+                    .inner_margin(egui::Margin::symmetric(14.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.set_min_height(28.0);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if show_steam_btn
+                                && theme::button(
+                                    ui,
+                                    Some(Icon::Download),
+                                    crate::tr!("Открыть Steam", "Open Steam"),
+                                    egui::vec2(0.0, 28.0),
+                                    Kind::Secondary,
+                                )
+                                .clicked()
+                            {
+                                open_steam = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (dot_rect, _) = ui
+                                        .allocate_exact_size(egui::vec2(8.0, 28.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(headline)
+                                                .font(bold_font(12.5))
+                                                .color(theme::TEXT),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(headline);
+                                },
+                            );
+                        });
+                    });
+            });
+        if open_steam {
+            dota::open_steam_downloads();
+        }
+    }
+
     pub(super) fn patch_impact_banner(&mut self, ctx: &egui::Context) {
         if self.runtime.patch.banner_dismissed || self.runtime.patch.impact.affected.is_empty() {
             return;
@@ -702,6 +799,282 @@ impl LauncherApp {
         }
         if dismiss {
             self.runtime.patch.banner_dismissed = true;
+        }
+    }
+
+    pub(super) fn swap_mode_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ActiveModal::ChooseSwapMode { mut memory_swap }) = self.modals.active.clone()
+        else {
+            return;
+        };
+        let dll_found = self.runtime.fs_probe.dll_found;
+        let mut confirm =
+            !self.persist.saves.confirm_discard && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        theme::modal(ctx, "choose_swap_mode", 580.0, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), Sense::hover());
+                ui.painter().rect(
+                    r,
+                    Rounding::same(theme::R_MD),
+                    theme::SURFACE_HI,
+                    Stroke::new(1.0_f32, theme::BORDER_HI),
+                );
+                theme::paint_icon(ui.painter(), r.center(), Icon::Swap, 16.0, theme::ACCENT_HI);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        egui::RichText::new(crate::tr!(
+                            "Выберите режим подмены",
+                            "Choose swap mode"
+                        ))
+                        .font(bold_font(17.0))
+                        .color(theme::TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::tr!(
+                            "Как лаунчер будет применять косметику в Dota 2. Режим всегда можно сменить в Настройках.",
+                            "How the launcher applies cosmetics in Dota 2. You can always switch later in Settings."
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_DIM),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+
+            let card_w = ((ui.available_width() - 12.0) / 2.0).max(200.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let mem_bullets = [
+                    crate::tr!(
+                        "Выбор предметов прямо в игре (кнопка «ВЫБРАТЬ»)",
+                        "Equip items right inside Dota («SELECT» button)"
+                    ),
+                    crate::tr!(
+                        "Без сборки VPK — запуск сразу с пресетом",
+                        "No VPK packing — launches straight with preset"
+                    ),
+                    crate::tr!(
+                        "Внедряет changer.dll в процесс игры (риск VAC)",
+                        "Injects changer.dll into the game (VAC risk)"
+                    ),
+                ];
+                let (mem_tag, mem_tag_color) = if dll_found {
+                    (crate::tr!("Мгновенно", "Instant"), theme::EQUIPPED)
+                } else {
+                    (
+                        crate::tr!("Нет changer.dll", "No changer.dll"),
+                        theme::DANGER,
+                    )
+                };
+                if onboarding_mode_card(
+                    ui,
+                    &OnboardingModeCard {
+                        w: card_w,
+                        icon: Icon::Bolt,
+                        title: crate::tr!("Подмена в памяти (DLL)", "Memory mode (DLL)"),
+                        tag: mem_tag,
+                        tag_color: mem_tag_color,
+                        bullets: &mem_bullets,
+                        active: memory_swap,
+                    },
+                )
+                .clicked()
+                {
+                    memory_swap = true;
+                }
+
+                let file_bullets = [
+                    crate::tr!(
+                        "Без DLL и правки gameinfo.gi (папка dota_<lang>)",
+                        "No DLL or gameinfo.gi edits (dota_<lang> folder)"
+                    ),
+                    crate::tr!(
+                        "Стили, частицы, пустые слоты и свои моды",
+                        "Styles, particles, empty slots & custom mods"
+                    ),
+                    crate::tr!(
+                        "Быстрое отключение оверрайдов одной кнопкой (.off)",
+                        "Instant one-click overrides toggle (.off)"
+                    ),
+                ];
+                if onboarding_mode_card(
+                    ui,
+                    &OnboardingModeCard {
+                        w: card_w,
+                        icon: Icon::Folder,
+                        title: crate::tr!("Файловый режим (VPK)", "File mode (VPK)"),
+                        tag: crate::tr!("Без DLL", "No DLL"),
+                        tag_color: theme::ACCENT_HI,
+                        bullets: &file_bullets,
+                        active: !memory_swap,
+                    },
+                )
+                .clicked()
+                {
+                    memory_swap = false;
+                }
+            });
+
+            ui.add_space(10.0);
+            let (hint_text, hint_color) = if memory_swap {
+                if dll_found {
+                    (
+                        crate::tr!(
+                            "changer.dll найдена. Запускайте Dota 2 кнопкой лаунчера для применения пресета.",
+                            "changer.dll found. Start Dota 2 using the launcher button to apply your preset."
+                        ),
+                        theme::EQUIPPED,
+                    )
+                } else {
+                    (
+                        crate::tr!(
+                            "changer.dll не найдена рядом с лаунчером — выберите файловый режим или положите changer.dll рядом с exe.",
+                            "changer.dll was not found next to the launcher — pick File mode or place changer.dll beside the exe."
+                        ),
+                        theme::DANGER,
+                    )
+                }
+            } else {
+                (
+                    crate::tr!(
+                        "Пресет собирается в game\\dota_<lang>\\pakNN_dir.vpk без изменения gameinfo.gi.",
+                        "Presets pack into game\\dota_<lang>\\pakNN_dir.vpk without touching gameinfo.gi."
+                    ),
+                    theme::TEXT_DIM,
+                )
+            };
+            status_line(ui, hint_text, hint_color);
+
+            ui.add_space(14.0);
+            dialog_buttons(ui, |ui| {
+                if theme::button(
+                    ui,
+                    Some(Icon::Check),
+                    crate::tr!("Продолжить", "Continue"),
+                    egui::Vec2::ZERO,
+                    Kind::Primary,
+                )
+                .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+
+        if confirm {
+            self.modals.active = None;
+            self.config.memory_swap = memory_swap;
+            self.config.swap_mode_chosen = true;
+            if !memory_swap {
+                self.config.file_mount = config::FileMountMode::LanguageFolder;
+            }
+            self.autosave_config();
+            self.runtime
+                .fs_probe
+                .refresh_lang_pak(&self.config.dota_path);
+            self.trigger_patch_check(false);
+            if self.persist.saves.error.is_none() {
+                let msg = if memory_swap {
+                    crate::tr!(
+                        "Выбран режим подмены в памяти (DLL)",
+                        "Selected memory swap mode (DLL)"
+                    )
+                } else {
+                    crate::tr!(
+                        "Выбран файловый режим (VPK)",
+                        "Selected file swap mode (VPK)"
+                    )
+                };
+                self.set_status(StatusKind::Ok, msg);
+            }
+        } else {
+            self.modals.active = Some(ActiveModal::ChooseSwapMode { memory_swap });
+        }
+    }
+
+    pub(super) fn launch_blocked_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ActiveModal::LaunchBlocked {
+            title,
+            message,
+            open_steam,
+            just_opened,
+        }) = self.modals.active.clone()
+        else {
+            return;
+        };
+        // Ignore the Enter keypress on the same frame the Launch button opened this modal.
+        let mut close = !just_opened
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+        let mut want_steam = false;
+        let accent = if open_steam {
+            theme::WARN
+        } else {
+            theme::DANGER
+        };
+        theme::modal(ctx, "launch_blocked", 440.0, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::same(theme::R_MD),
+                    accent.gamma_multiply(0.16),
+                );
+                theme::paint_icon(ui.painter(), r.center(), Icon::Warning, 15.0, accent);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(&title)
+                        .font(bold_font(16.0))
+                        .color(theme::TEXT),
+                );
+            });
+            ui.add_space(10.0);
+            dialog_text(ui, &message, theme::TEXT_DIM);
+            ui.add_space(16.0);
+            dialog_buttons(ui, |ui| {
+                if open_steam
+                    && theme::button(
+                        ui,
+                        Some(Icon::Download),
+                        crate::tr!("Открыть Steam", "Open Steam"),
+                        egui::Vec2::ZERO,
+                        Kind::Primary,
+                    )
+                    .clicked()
+                {
+                    want_steam = true;
+                    close = true;
+                }
+                if theme::button(
+                    ui,
+                    None,
+                    crate::tr!("Понятно", "Close"),
+                    egui::Vec2::ZERO,
+                    if open_steam {
+                        Kind::Secondary
+                    } else {
+                        Kind::Primary
+                    },
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        if want_steam {
+            dota::open_steam_downloads();
+        }
+        if close {
+            self.modals.active = None;
+        } else if just_opened {
+            self.modals.active = Some(ActiveModal::LaunchBlocked {
+                title,
+                message,
+                open_steam,
+                just_opened: false,
+            });
         }
     }
 

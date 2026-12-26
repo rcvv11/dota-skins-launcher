@@ -31,6 +31,13 @@ pub enum Msg {
 #[derive(Default)]
 pub struct JobEffects {
     pub launched: bool,
+    /// True whenever this job intended to launch or restart Dota 2 (computed on the worker
+    /// against live `dota::is_running()`, eliminating UI-thread TOCTOU mismatches).
+    pub launch_attempted: bool,
+    /// Non-Ready Steam update/integrity state if that was the exact reason launch was blocked.
+    pub blocked_update: Option<dota::SteamUpdateState>,
+    /// True when the error message tells the user to open Steam (e.g. missing gameinfo*.gi).
+    pub suggest_open_steam: bool,
     /// Only a completed mount/unmount changes the UI's view of this installation.
     pub mount: Option<(String, std::path::PathBuf)>,
     pub warnings: Vec<String>,
@@ -143,8 +150,24 @@ impl JobBuild {
 
 fn run(plan: &Plan, step: &dyn Fn(&str), effects: &mut JobEffects) -> Result<String, String> {
     let _apply_guard = GAME_FILES.lock().unwrap_or_else(|e| e.into_inner());
-    dota::check_installation(&plan.dota_exe)?;
     let was_running = dota::is_running();
+    let will_launch = (plan.memory_swap && (!was_running || plan.restart != Restart::No))
+        || (!plan.memory_swap && plan.restart != Restart::No && was_running);
+    effects.launch_attempted = will_launch;
+    if will_launch {
+        let state = dota::steam_update_state(&plan.dota_exe);
+        if let Err(e) = dota::check_installation(&plan.dota_exe) {
+            if state != dota::SteamUpdateState::Ready {
+                effects.blocked_update = Some(state);
+            }
+            effects.suggest_open_steam = true;
+            return Err(e);
+        }
+    } else if !plan.memory_swap || !was_running {
+        // Offline file build or non-running check: ensure files aren't actively updating/damaged,
+        // while allowing live memory-mode swaps while Dota is already running.
+        dota::check_installation_files(&plan.dota_exe)?;
+    }
 
     let mut build = JobBuild::from_plan(plan);
     // memory mode: always, the item table with the stand-ins is mounted from
@@ -209,10 +232,22 @@ fn prepare_dota_for_apply(
     plan: &Plan,
     was_running: bool,
     step: &dyn Fn(&str),
+    effects: &mut JobEffects,
 ) -> Result<(), String> {
     // A long extraction can outlive a change of match or process. Re-check
     // both just before closing the game, while still holding GAME_FILES.
-    dota::check_installation(&plan.dota_exe)?;
+    if effects.launch_attempted {
+        let state = dota::steam_update_state(&plan.dota_exe);
+        if let Err(e) = dota::check_installation(&plan.dota_exe) {
+            if state != dota::SteamUpdateState::Ready {
+                effects.blocked_update = Some(state);
+            }
+            effects.suggest_open_steam = true;
+            return Err(e);
+        }
+    } else if !plan.memory_swap || !was_running {
+        dota::check_installation_files(&plan.dota_exe)?;
+    }
     if dota::is_running() != was_running {
         return Err(crate::tr!(
             "Состояние Dota изменилось. Повторите применение.",

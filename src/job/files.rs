@@ -71,6 +71,7 @@ pub(super) fn run_file_mode(
         install.files = combined;
     }
 
+    let will_restart = plan.restart != Restart::No && was_running;
     step(crate::tr!("Применяю пресет…", "Applying the preset…"));
     let (written, mount_note) = match plan.file_mount {
         FileMountMode::LanguageFolder => {
@@ -86,7 +87,7 @@ pub(super) fn run_file_mode(
             // Stage the complete VPK BEFORE closing Dota or modifying `boot.vcfg`.
             let staged =
                 lang_pak::stage(&plan.dota_exe, &resolved.folder, pak_entries, &install.ids)?;
-            prepare_dota_for_apply(plan, was_running, step)?;
+            prepare_dota_for_apply(plan, was_running, step, effects)?;
 
             let (state, count, cleanup_warnings) = staged.commit().map_err(|e| {
                 if was_running && plan.restart == Restart::No {
@@ -129,11 +130,23 @@ pub(super) fn run_file_mode(
                         };
                     if let Err(e) = uninstall_res {
                         unmount_ok = false;
+                        if will_restart {
+                            return Err(crate::trf!(
+                                "Не удалось убрать старую запись gameinfo.gi: {e} — запуск отменён",
+                                "Failed to clean legacy gameinfo.gi entry: {e} — launch cancelled"
+                            ));
+                        }
                         effects.warnings.push(e);
                     }
                 }
             }
             if let Err(e) = crate::schema_mount::remove(&plan.dota_exe) {
+                if will_restart {
+                    return Err(crate::trf!(
+                        "Не удалось убрать таблицу dota_local_pack: {e} — запуск отменён",
+                        "Failed to remove dota_local_pack table: {e} — launch cancelled"
+                    ));
+                }
                 effects.warnings.push(e);
             }
             if unmount_ok {
@@ -144,7 +157,7 @@ pub(super) fn run_file_mode(
         }
         FileMountMode::GameInfo => {
             let (mount, stage, schema) = prepare_files(&plan.dota_exe, &install)?;
-            prepare_dota_for_apply(plan, was_running, step)?;
+            prepare_dota_for_apply(plan, was_running, step, effects)?;
             let (written, cleanup_warning) = stage
                 .publish_with(|| mount.commit_with(|| schema.detach()).map(|_| ()))
                 .map_err(|e| {
@@ -162,6 +175,12 @@ pub(super) fn run_file_mode(
             effects.warnings.extend(cleanup_warning);
             effects.warnings.extend(schema.cleanup().err());
             if let Err(e) = lang_pak::remove_all_owned(&plan.dota_exe) {
+                if will_restart {
+                    return Err(crate::trf!(
+                        "Не удалось убрать языковой пак: {e} — запуск отменён",
+                        "Failed to remove language pak: {e} — launch cancelled"
+                    ));
+                }
                 effects.warnings.push(e);
             }
             (written, String::new())
@@ -173,9 +192,21 @@ pub(super) fn run_file_mode(
         if let Err(e) =
             crate::autoexec::apply_checked(&game_dir, plan.emblem.is_some(), weather, river, false)
         {
+            if will_restart {
+                return Err(crate::trf!(
+                    "Ошибка записи autoexec.cfg: {e} — запуск отменён",
+                    "Failed to write autoexec.cfg: {e} — launch cancelled"
+                ));
+            }
             effects.warnings.push(e);
         }
         if let Err(e) = gsi::install_cfg(&game_dir) {
+            if will_restart {
+                return Err(crate::trf!(
+                    "Ошибка установки конфига GSI: {e} — запуск отменён",
+                    "Failed to install GSI config: {e} — launch cancelled"
+                ));
+            }
             effects.warnings.push(e);
         }
     }
@@ -189,7 +220,15 @@ pub(super) fn run_file_mode(
         summary.push_str(&note);
     }
 
-    if plan.restart != Restart::No && was_running {
+    if will_restart {
+        let state = dota::steam_update_state(&plan.dota_exe);
+        if let Err(e) = dota::check_installation(&plan.dota_exe) {
+            if state != dota::SteamUpdateState::Ready {
+                effects.blocked_update = Some(state);
+            }
+            effects.suggest_open_steam = true;
+            return Err(e);
+        }
         step(crate::tr!("Запускаю Dota 2…", "Starting Dota 2…"));
         let msg = dota::launch(&plan.dota_exe, &gsi::with_launch_flag(&plan.launch_args))?;
         effects.launched = true;

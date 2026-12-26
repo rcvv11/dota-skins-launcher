@@ -271,7 +271,10 @@ pub fn check_and_repair(
     catalog_fallback: bool,
     skip_running_check: bool,
 ) -> RepairStatus {
-    if cfg.dota_path.is_empty() || vpk::game_dir_from_exe(&cfg.dota_path).is_none() {
+    if !cfg.swap_mode_chosen
+        || cfg.dota_path.is_empty()
+        || vpk::game_dir_from_exe(&cfg.dota_path).is_none()
+    {
         return RepairStatus::Healthy;
     }
 
@@ -633,6 +636,7 @@ VersionTime=12:06:33\r\n";
         let cfg = Config {
             dota_path: f.exe.clone(),
             memory_swap: false,
+            swap_mode_chosen: true,
             file_mount: FileMountMode::GameInfo,
             ..Default::default()
         };
@@ -684,6 +688,7 @@ VersionTime=12:06:33\r\n";
         let cfg = Config {
             dota_path: f.exe.clone(),
             memory_swap: false,
+            swap_mode_chosen: true,
             file_mount: FileMountMode::LanguageFolder,
             ..Default::default()
         };
@@ -750,6 +755,7 @@ VersionTime=12:06:33\r\n";
         let cfg = Config {
             dota_path: f.exe.clone(),
             memory_swap: true,
+            swap_mode_chosen: true,
             ..Default::default()
         };
         // Demo catalog fallback must NEVER overwrite a real schema pack.

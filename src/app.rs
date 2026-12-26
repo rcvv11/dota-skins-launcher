@@ -243,6 +243,15 @@ impl LauncherApp {
 
         let applied_dota_path = config.dota_path.clone();
         let mod_dir_draft = config.mod_dir.clone();
+        let initial_modal = (!config.swap_mode_chosen && config::load_error().is_none()).then_some(
+            ActiveModal::ChooseSwapMode {
+                memory_swap: if fs_probe.dll_found {
+                    config.memory_swap
+                } else {
+                    false
+                },
+            },
+        );
         Self {
             assets,
             catalog,
@@ -270,7 +279,10 @@ impl LauncherApp {
             },
             icons,
             filters: FilterState::new(hero_filter),
-            modals: ModalState::default(),
+            modals: ModalState {
+                active: initial_modal,
+                ..ModalState::default()
+            },
             status,
             status_at: Instant::now(),
             view,
@@ -281,6 +293,7 @@ impl LauncherApp {
                 names,
                 import: None,
                 job: None,
+                job_is_launch: false,
                 update: UpdateState {
                     check: Some(crate::update::spawn_check(cc.egui_ctx.clone())),
                     available: None,
@@ -365,6 +378,7 @@ impl eframe::App for LauncherApp {
         painter.rect_filled(panel, Rounding::same(theme::R_LG), theme::BG);
         let bar_bottom = self.top_bar(ctx);
         self.update_banner(ctx);
+        self.dota_update_banner(ctx);
         self.patch_impact_banner(ctx);
         self.sync_hero_preview(ctx, frame.gl());
         match self.view {
@@ -382,6 +396,8 @@ impl eframe::App for LauncherApp {
             Rounding::same(theme::R_LG),
             Stroke::new(1.0_f32, theme::BORDER),
         );
+        self.swap_mode_dialog(ctx);
+        self.launch_blocked_dialog(ctx);
         self.confirm_dialog(ctx);
         self.revert_dialog(ctx);
         self.preset_dialogs(ctx);
@@ -443,6 +459,25 @@ impl eframe::App for LauncherApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         theme::BG_DEEP.to_normalized_gamma_f32()
+    }
+}
+
+impl LauncherApp {
+    /// True when a foreground blocking `theme::modal` dialog is active.
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.persist.saves.confirm_discard
+            || matches!(
+                self.modals.active,
+                Some(
+                    ActiveModal::ChooseSwapMode { .. }
+                        | ActiveModal::LaunchBlocked { .. }
+                        | ActiveModal::ConfirmRestart
+                        | ActiveModal::ConfirmRevert
+                        | ActiveModal::RenamePreset { .. }
+                        | ActiveModal::ConfirmClearPreset(_)
+                        | ActiveModal::ConfirmDeletePreset(_)
+                )
+            )
     }
 }
 

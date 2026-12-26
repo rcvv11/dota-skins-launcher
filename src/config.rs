@@ -31,6 +31,10 @@ pub enum FileMountMode {
     GameInfo,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
@@ -45,6 +49,11 @@ pub struct Config {
     /// Apply presets in memory (changer.dll injected into dota2.exe), the
     /// default; `false` = file mode, override files in the game folder.
     pub memory_swap: bool,
+    /// Whether the user has completed the initial swap-mode selection.
+    /// Fresh installs (`Config::default()`) start with `false` to show the chooser;
+    /// legacy `config.json` files missing this field deserialize as `true`.
+    #[serde(default = "default_true")]
+    pub swap_mode_chosen: bool,
     /// How file mode mounts its override pack (`LanguageFolder` avoids editing `gameinfo.gi`).
     pub file_mount: FileMountMode,
     /// Explicit Dota voice folder override (`"russian"`, `"schinese"`, `"koreana"`), or empty for auto.
@@ -75,6 +84,7 @@ impl Default for Config {
             launch_args: "-novid".to_string(),
             pack_vpk: true,
             memory_swap: true,
+            swap_mode_chosen: false,
             file_mount: FileMountMode::LanguageFolder,
             lang_folder: String::new(),
             active_profile: 0,
@@ -1041,5 +1051,27 @@ mod tests {
         let mut p = Profile::default();
         p.persona_items.insert("h|w_persona_1".into(), "1".into());
         assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn swap_mode_chosen_prompts_only_on_fresh_install_or_explicit_false() {
+        use super::Config;
+        // Fresh install (no config.json on disk) uses Default -> prompts user.
+        assert!(!Config::default().swap_mode_chosen);
+
+        // Existing legacy config.json without the field -> treated as already chosen.
+        let legacy: Config = serde_json::from_str(r#"{"memory_swap":false}"#).unwrap();
+        assert!(legacy.swap_mode_chosen);
+        assert!(!legacy.memory_swap);
+
+        // Explicitly saved false (e.g. closed before confirming) -> still prompts.
+        let pending: Config =
+            serde_json::from_str(r#"{"memory_swap":true,"swap_mode_chosen":false}"#).unwrap();
+        assert!(!pending.swap_mode_chosen);
+
+        // Confirmed choice round-trips as true.
+        let confirmed: Config =
+            serde_json::from_str(r#"{"memory_swap":false,"swap_mode_chosen":true}"#).unwrap();
+        assert!(confirmed.swap_mode_chosen);
     }
 }

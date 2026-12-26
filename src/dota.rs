@@ -87,6 +87,20 @@ pub fn steam_exe() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Opens Steam's Downloads page so the user can update or verify Dota 2.
+pub fn open_steam_downloads() {
+    if let Some(steam) = steam_exe() {
+        if Command::new(steam)
+            .arg("steam://open/downloads")
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+    win::open_steam_uri("steam://open/downloads");
+}
+
 /// Starts Dota through Steam (`steam.exe -applaunch 570 <args>`), so the
 /// launch options set in Steam still apply; falls back to dota2.exe directly.
 pub fn launch(dota_exe: &str, args: &str) -> Result<String, String> {

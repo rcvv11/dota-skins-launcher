@@ -1342,6 +1342,13 @@ fn wipe_remote_headers(proc: Handle, base: u64, len: usize) -> Result<(), String
 }
 
 /// Maps `bytes` into `pid` and runs `changer_init`.
+/// Validates that `bytes` is a well-formed x86-64 PE image exporting `changer_init`.
+pub fn validate_image(bytes: &[u8]) -> Result<(), String> {
+    let pe = PeImage::from_file(bytes)?;
+    let _ = find_export(&pe.image, pe.export_rva, pe.export_size, "changer_init")?;
+    Ok(())
+}
+
 pub fn inject_image(pid: u32, bytes: &[u8]) -> Result<(), String> {
     let mut pe = PeImage::from_file(bytes)?;
     let init_rva = find_export(&pe.image, pe.export_rva, pe.export_size, "changer_init")?;

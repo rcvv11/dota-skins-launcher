@@ -11,7 +11,10 @@ impl LauncherApp {
         let refreshing = self.catalog_state.job.is_some();
         let outdated = self.catalog_state.outdated.is_some();
         let show_search = self.view == View::Catalog;
-        if show_search && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if show_search
+            && !self.has_blocking_modal()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
             self.focus_search = true;
         }
 
@@ -139,6 +142,7 @@ impl LauncherApp {
         let selected_count = self.active_profile().skins.len();
         let running = self.running();
         let busy = self.runtime.busy();
+        let modal_open = self.has_blocking_modal();
 
         egui::SidePanel::left("side")
             .exact_width(SIDE_W)
@@ -150,6 +154,9 @@ impl LauncherApp {
                     .inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 14.0, bottom: 12.0 }),
             )
             .show(ctx, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
                 let full_w = ui.available_width();
 
                 // Bottom block first, so it stays pinned while the rest scrolls.
@@ -584,8 +591,8 @@ impl LauncherApp {
             .unwrap_or(&[]);
 
         let assets = &self.assets;
-        let patch_impact = &self.runtime.patch.impact;
         let icons = &mut self.icons;
+        let patch_impact = &self.runtime.patch.impact;
         icons.begin_frame(ctx);
 
         egui::CentralPanel::default()

@@ -279,11 +279,10 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32, with_dot: bool) -> Respons
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect(
+        p.rect_filled(
             rect,
             Rounding::same(rect.height() / 2.0),
             color.gamma_multiply(0.13),
-            Stroke::new(1.0_f32, color.gamma_multiply(0.35)),
         );
         let mut x = rect.min.x + 9.0;
         if with_dot {

@@ -94,6 +94,7 @@ struct FsProbeResult {
     dota_valid: bool,
     has_dota: bool,
     dll_found: bool,
+    steam_update: crate::dota::SteamUpdateState,
     lang_pak: Option<crate::lang_pak::LangPakState>,
     boot_audio: Option<String>,
     boot_ui: Option<String>,
@@ -116,6 +117,7 @@ pub(super) struct FsProbeCache {
     pub(super) dota_valid: bool,
     pub(super) has_dota: bool,
     pub(super) dll_found: bool,
+    pub(super) steam_update: crate::dota::SteamUpdateState,
     pub(super) lang_pak: Option<crate::lang_pak::LangPakState>,
     pub(super) lang_res: Option<crate::gamelang::LangResolution>,
 }
@@ -131,6 +133,11 @@ impl FsProbeCache {
     ) -> Self {
         let dota_valid = Path::new(&dota_path).is_file();
         let dll_found = crate::inject::find_dll().is_some();
+        let steam_update = if !dota_path.is_empty() {
+            crate::dota::steam_update_state(&dota_path)
+        } else {
+            crate::dota::SteamUpdateState::Ready
+        };
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (res_tx, res_rx) = std::sync::mpsc::channel();
         let initial = FsProbeCmd {
@@ -156,6 +163,7 @@ impl FsProbeCache {
             dota_valid,
             has_dota,
             dll_found,
+            steam_update,
             lang_pak: None,
             lang_res: None,
         }
@@ -192,6 +200,7 @@ impl FsProbeCache {
                 self.dota_valid = res.dota_valid;
                 self.has_dota = res.has_dota;
                 self.dll_found = res.dll_found;
+                self.steam_update = res.steam_update;
                 self.lang_pak = res.lang_pak;
                 self.boot_audio = res.boot_audio;
                 self.boot_ui = res.boot_ui;
@@ -259,6 +268,7 @@ type ProbeKey = (
     bool,
     bool,
     bool,
+    crate::dota::SteamUpdateState,
     Option<crate::lang_pak::LangPakState>,
     Option<String>,
     Option<String>,
@@ -279,6 +289,13 @@ impl FsProbeWorker {
         let dota_valid = Path::new(&st.dota_path).is_file();
         let has_dota = vpk::game_dir_from_exe(&st.dota_path).is_some();
         let dll_found = crate::inject::find_dll().is_some();
+        // Always inspect Steam manifest/registry when dota_path is configured, even if
+        // `dota2.exe` is missing (`FilesDamaged` / mid-repair).
+        let steam_update = if !st.dota_path.is_empty() {
+            crate::dota::steam_update_state(&st.dota_path)
+        } else {
+            crate::dota::SteamUpdateState::Ready
+        };
         let (lang_pak, boot_audio, boot_ui, steam_lang_arg) = if !st.memory_swap && dota_valid {
             let lp = crate::lang_pak::active_state(&st.dota_path);
             let (ba, bu) = crate::gamelang::read_boot_languages(&st.dota_path);
@@ -298,6 +315,7 @@ impl FsProbeWorker {
             dota_valid,
             has_dota,
             dll_found,
+            steam_update,
             lang_pak.clone(),
             boot_audio.clone(),
             boot_ui.clone(),
@@ -310,6 +328,7 @@ impl FsProbeWorker {
                 dota_valid,
                 has_dota,
                 dll_found,
+                steam_update,
                 lang_pak,
                 boot_audio,
                 boot_ui,
@@ -413,6 +432,15 @@ impl FilterState {
 /// Single active modal dialog and its transient draft state.
 #[derive(Clone)]
 pub(super) enum ActiveModal {
+    ChooseSwapMode {
+        memory_swap: bool,
+    },
+    LaunchBlocked {
+        title: String,
+        message: String,
+        open_steam: bool,
+        just_opened: bool,
+    },
     ConfirmRestart,
     ConfirmRevert,
     Files {
@@ -603,6 +631,7 @@ pub(super) struct RuntimeState {
     pub(super) names: Arc<crate::card::ItemNames>,
     pub(super) import: Option<imports::ImportTask>,
     pub(super) job: Option<Receiver<job::Msg>>,
+    pub(super) job_is_launch: bool,
     pub(super) update: UpdateState,
     pub(super) patch: PatchWatchState,
     /// Windows system tray icon.
