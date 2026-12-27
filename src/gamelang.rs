@@ -290,7 +290,9 @@ fn steam_userdata_dirs(dota_exe: &str) -> Vec<PathBuf> {
 
 /// Best-effort lookup of `-language <val>` from the active Steam account's `localconfig.vdf`.
 pub fn read_steam_launch_language(dota_exe: &str) -> Option<String> {
-    let preferred_acc = last_owner_account_id(dota_exe);
+    let preferred_acc = crate::dota::active_steam_account_id(Some(Path::new(dota_exe)))
+        .map(|id| id.to_string())
+        .or_else(|| last_owner_account_id(dota_exe));
     let mut candidates: Vec<(bool, std::time::SystemTime, PathBuf)> = Vec::new();
     for userdata in steam_userdata_dirs(dota_exe) {
         let Ok(entries) = std::fs::read_dir(&userdata) else {

@@ -987,6 +987,69 @@ void TestManualResourceAndTls() {
     mainTls.inOurScript = false;
 }
 
+void TestLoginUsersParser() {
+    // Modern Steam format (AutoLogin + lowercase timestamp, no MostRecent).
+    const char* modern = R"(
+"users"
+{
+    "76561198000000001"
+    {
+        "AccountName"   "acc_a"
+        "AutoLogin"     "1"
+        "timestamp"     "1700000100"
+    }
+    "76561198000000002"
+    {
+        "AccountName"   "acc_b"
+        "AutoLogin"     "0"
+        "timestamp"     "1700000200"
+    }
+}
+)";
+    EXPECT(dsl::ParseLoginUsersActiveAccount(modern) == 39734273u);
+
+    // Classic Steam format (MostRecent wins over AutoLogin and higher Timestamp).
+    const char* classic = "\xEF\xBB\xBF" R"(
+// header comment
+"users"
+{
+    "76561198000000001"
+    {
+        "MostRecent"    "0"
+        "AutoLogin"     "1"
+        "Timestamp"     "9999999999"
+    }
+    "76561198000000002"
+    {
+        "MostRecent"    "1"
+        "Timestamp"     "100"
+    }
+}
+)";
+    EXPECT(dsl::ParseLoginUsersActiveAccount(classic) == 39734274u);
+
+    // Neither flag set -> latest timestamp wins; nested sub-blocks do not corrupt parsing.
+    const char* byTs = R"(
+"users"
+{
+    "76561198000000001"
+    {
+        "Extra" { "Nested" "1" }
+        "Timestamp" "200"
+    }
+    "76561198000000002"
+    {
+        "Timestamp" "300"
+    }
+}
+)";
+    EXPECT(dsl::ParseLoginUsersActiveAccount(byTs) == 39734274u);
+
+    // Empty / malformed / out-of-range steamid64.
+    EXPECT(dsl::ParseLoginUsersActiveAccount("") == 0u);
+    EXPECT(dsl::ParseLoginUsersActiveAccount("\"users\" { \"123\" { \"MostRecent\" \"1\" } }") == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -1009,6 +1072,7 @@ int main() {
     TestBoundedStringSet();
     TestDynamicScriptCache();
     TestSnapshotPersonaPreset();
+    TestLoginUsersParser();
     if (g_failed) {
         fprintf(stderr, "%d native unit test(s) failed\n", g_failed);
         return 1;

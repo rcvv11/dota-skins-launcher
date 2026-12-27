@@ -390,6 +390,7 @@ std::string Normalize(std::string p);
 std::vector<std::string> Split(std::string_view s, char sep);
 std::string HeroKey(std::string_view name);
 std::string JsString(std::string_view s);
+uint32_t ParseLoginUsersActiveAccount(std::string_view text);
 
 template <typename Fn>
 void ForEachLine(std::string_view content, Fn&& fn) {

@@ -242,6 +242,204 @@ std::string JsString(std::string_view s) {
 
 namespace {
 
+bool EqualsAsciiI(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view TrimAscii(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+bool ParseU64Decimal(std::string_view s, uint64_t& out) {
+    s = TrimAscii(s);
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(ch - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
+enum class VdfTokKind { Eof, Open, Close, Str };
+
+struct VdfLexer {
+    std::string_view src;
+    size_t pos = 0;
+
+    explicit VdfLexer(std::string_view text) : src(text) {
+        if (src.size() >= 3 &&
+            static_cast<unsigned char>(src[0]) == 0xEF &&
+            static_cast<unsigned char>(src[1]) == 0xBB &&
+            static_cast<unsigned char>(src[2]) == 0xBF) {
+            pos = 3;
+        }
+    }
+
+    VdfTokKind Next(std::string& out) {
+        out.clear();
+        while (pos < src.size()) {
+            const unsigned char c = static_cast<unsigned char>(src[pos]);
+            if (std::isspace(c)) {
+                pos++;
+                continue;
+            }
+            if (c == '/' && pos + 1 < src.size() && src[pos + 1] == '/') {
+                pos += 2;
+                while (pos < src.size() && src[pos] != '\n') pos++;
+                continue;
+            }
+            if (c == '/' && pos + 1 < src.size() && src[pos + 1] == '*') {
+                pos += 2;
+                while (pos + 1 < src.size() && !(src[pos] == '*' && src[pos + 1] == '/')) pos++;
+                pos = (pos + 1 < src.size()) ? (pos + 2) : src.size();
+                continue;
+            }
+            if (c == '{') {
+                pos++;
+                return VdfTokKind::Open;
+            }
+            if (c == '}') {
+                pos++;
+                return VdfTokKind::Close;
+            }
+            if (c == '"') {
+                pos++;
+                while (pos < src.size()) {
+                    char ch = src[pos++];
+                    if (ch == '"') break;
+                    if (ch == '\\' && pos < src.size()) {
+                        out.push_back(src[pos++]);
+                    } else {
+                        out.push_back(ch);
+                    }
+                }
+                return VdfTokKind::Str;
+            }
+            const size_t start = pos;
+            while (pos < src.size()) {
+                const unsigned char ch = static_cast<unsigned char>(src[pos]);
+                if (std::isspace(ch) || ch == '{' || ch == '}' || ch == '"') break;
+                if (ch == '/' && pos + 1 < src.size() && (src[pos + 1] == '/' || src[pos + 1] == '*')) break;
+                pos++;
+            }
+            out.assign(src.substr(start, pos - start));
+            return VdfTokKind::Str;
+        }
+        return VdfTokKind::Eof;
+    }
+};
+
+}  // namespace
+
+uint32_t ParseLoginUsersActiveAccount(std::string_view text) {
+    constexpr uint64_t kSteamId64Base = 76561197960265728ULL;
+    size_t depth = 0;
+    bool inUsers = false;
+    bool hasPending = false;
+    std::string pending;
+
+    uint32_t curAcc = 0;
+    bool curMostRecent = false;
+    bool curAutoLogin = false;
+    uint64_t curTimestamp = 0;
+
+    bool hasBest = false;
+    bool bestMostRecent = false;
+    bool bestAutoLogin = false;
+    uint64_t bestTimestamp = 0;
+    uint32_t bestAcc = 0;
+
+    VdfLexer lex(text);
+    std::string word;
+    while (true) {
+        const VdfTokKind tok = lex.Next(word);
+        if (tok == VdfTokKind::Eof) break;
+        if (tok == VdfTokKind::Open) {
+            std::string key = hasPending ? std::move(pending) : std::string();
+            hasPending = false;
+            pending.clear();
+            if (depth == 0) {
+                inUsers = EqualsAsciiI(key, "users");
+            } else if (depth == 1 && inUsers) {
+                curAcc = 0;
+                uint64_t id64 = 0;
+                if (ParseU64Decimal(key, id64) && id64 > kSteamId64Base) {
+                    const uint64_t diff = id64 - kSteamId64Base;
+                    if (diff <= UINT32_MAX) curAcc = static_cast<uint32_t>(diff);
+                }
+                curMostRecent = false;
+                curAutoLogin = false;
+                curTimestamp = 0;
+            }
+            depth++;
+        } else if (tok == VdfTokKind::Close) {
+            hasPending = false;
+            pending.clear();
+            if (depth > 0) depth--;
+            if (depth == 1 && inUsers) {
+                if (curAcc > 0) {
+                    const bool better =
+                        !hasBest ||
+                        (curMostRecent != bestMostRecent ? curMostRecent > bestMostRecent
+                         : (curAutoLogin != bestAutoLogin ? curAutoLogin > bestAutoLogin
+                                                          : curTimestamp > bestTimestamp));
+                    if (better) {
+                        hasBest = true;
+                        bestMostRecent = curMostRecent;
+                        bestAutoLogin = curAutoLogin;
+                        bestTimestamp = curTimestamp;
+                        bestAcc = curAcc;
+                    }
+                }
+                curAcc = 0;
+            } else if (depth == 0) {
+                inUsers = false;
+            }
+        } else {
+            if (depth == 2 && inUsers && curAcc > 0) {
+                if (hasPending) {
+                    const std::string_view val = TrimAscii(word);
+                    if (EqualsAsciiI(pending, "mostrecent")) {
+                        curMostRecent = (val == "1");
+                    } else if (EqualsAsciiI(pending, "autologin")) {
+                        curAutoLogin = (val == "1");
+                    } else if (EqualsAsciiI(pending, "timestamp")) {
+                        uint64_t ts = 0;
+                        curTimestamp = ParseU64Decimal(val, ts) ? ts : 0;
+                    }
+                    hasPending = false;
+                    pending.clear();
+                } else {
+                    pending = std::move(word);
+                    hasPending = true;
+                }
+            } else if (depth == 0 || (depth == 1 && inUsers)) {
+                pending = std::move(word);
+                hasPending = true;
+            } else {
+                hasPending = false;
+                pending.clear();
+            }
+        }
+    }
+    return bestAcc;
+}
+
+namespace {
+
 bool IsPlausibleUserPtr(const void* p) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     return a >= 0x10000ULL && a < 0x00007FFFFFFFFFFFULL;

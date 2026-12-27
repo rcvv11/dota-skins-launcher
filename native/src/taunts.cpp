@@ -2,6 +2,7 @@
 #include "hook.h"
 #include "offsets.h"
 
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -665,13 +666,67 @@ static std::string ReadRegString(HKEY root, const wchar_t* path, const wchar_t* 
     return WideToUtf8(buf);
 }
 
+static bool IsLiveSteamPid(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc) {
+        DWORD code = 0;
+        bool alive = GetExitCodeProcess(proc, &code) && code == STILL_ACTIVE;
+        bool isSteam = false;
+        if (alive) {
+            wchar_t path[MAX_PATH * 2] = {};
+            DWORD len = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+            if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
+                const wchar_t* base = wcsrchr(path, L'\\');
+                base = base ? (base + 1) : path;
+                isSteam = (_wcsicmp(base, L"steam.exe") == 0);
+            }
+        }
+        CloseHandle(proc);
+        return alive && isSteam;
+    }
+    if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid && _wcsicmp(pe.szExeFile, L"steam.exe") == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static uint32_t ResolveActiveSteamAccount(const std::string& steam) {
+    DWORD pid = 0, pidSize = sizeof(pid);
+    DWORD user = 0, userSize = sizeof(user);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"pid",
+                     RRF_RT_REG_DWORD, nullptr, &pid, &pidSize) == ERROR_SUCCESS &&
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser",
+                     RRF_RT_REG_DWORD, nullptr, &user, &userSize) == ERROR_SUCCESS &&
+        pid > 0 && user > 0 && IsLiveSteamPid(pid)) {
+        return static_cast<uint32_t>(user);
+    }
+    std::string vdf;
+    if (ReadFileUtf8(steam + "\\config\\loginusers.vdf", vdf)) {
+        if (uint32_t acc = ParseLoginUsersActiveAccount(vdf)) {
+            return acc;
+        }
+    }
+    return 0;
+}
+
 static std::string FindKeysFile() {
     std::string steam = ReadRegString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
     if (steam.empty()) return std::string();
-    DWORD user = 0, size = sizeof(user);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &user, &size);
     const char* tail = "\\570\\remote\\cfg\\dotakeys_personal.lst";
-    if (user) {
+    if (uint32_t user = ResolveActiveSteamAccount(steam)) {
         std::string f = steam + "\\userdata\\" + std::to_string(user) + tail;
         if (GetFileAttributesW(Utf8ToWide(f).c_str()) != INVALID_FILE_ATTRIBUTES) return f;
     }
@@ -705,7 +760,11 @@ static void RefreshTauntKey() {
     ULONGLONG now = GetTickCount64();
     if (g_keysChecked && now - g_keysChecked < 3000) return;
     g_keysChecked = now;
-    if (g_keysFile.empty()) g_keysFile = FindKeysFile();
+    std::string resolved = FindKeysFile();
+    if (resolved != g_keysFile) {
+        g_keysFile = std::move(resolved);
+        g_keysTime = {};
+    }
     FILETIME t;
     if (g_keysFile.empty() || !FileTime(g_keysFile, t) || CompareFileTime(&t, &g_keysTime) == 0) return;
     g_keysTime = t;

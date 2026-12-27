@@ -87,6 +87,122 @@ pub fn steam_exe() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728;
+
+/// Parses `Steam/config/loginusers.vdf` (`"users" { "<steamid64>" { ... } }`) and returns the
+/// 32-bit Steam account ID of the active user (`MostRecent = 1` > `AutoLogin = 1` > latest `Timestamp`).
+pub fn parse_loginusers_active_account(text: &str) -> Option<u32> {
+    let mut depth = 0usize;
+    let mut in_users = false;
+    let mut pending: Option<&str> = None;
+
+    let mut cur_acc: Option<u32> = None;
+    let mut cur_most_recent = false;
+    let mut cur_auto_login = false;
+    let mut cur_timestamp = 0u64;
+
+    let mut best: Option<((bool, bool, u64), u32)> = None;
+
+    let mut lex = crate::vdf::Lexer::new(text);
+    while let Some(tok) = lex.next() {
+        match tok {
+            crate::vdf::Tok::Open => {
+                let key = pending.take().unwrap_or("");
+                if depth == 0 {
+                    in_users = key.eq_ignore_ascii_case("users");
+                } else if depth == 1 && in_users {
+                    cur_acc = key
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|id64| id64.checked_sub(STEAM_ID64_BASE))
+                        .and_then(|acc| u32::try_from(acc).ok())
+                        .filter(|&acc| acc > 0);
+                    cur_most_recent = false;
+                    cur_auto_login = false;
+                    cur_timestamp = 0;
+                }
+                depth += 1;
+            }
+            crate::vdf::Tok::Close => {
+                pending = None;
+                depth = depth.saturating_sub(1);
+                if depth == 1 && in_users {
+                    if let Some(acc) = cur_acc.take() {
+                        let rank = (cur_most_recent, cur_auto_login, cur_timestamp);
+                        if best.is_none_or(|(b_rank, _)| rank > b_rank) {
+                            best = Some((rank, acc));
+                        }
+                    }
+                } else if depth == 0 {
+                    in_users = false;
+                }
+            }
+            crate::vdf::Tok::Str(word) => {
+                if depth == 2 && in_users && cur_acc.is_some() {
+                    match pending.take() {
+                        Some(key) => {
+                            let val = word.trim();
+                            if key.eq_ignore_ascii_case("mostrecent") {
+                                cur_most_recent = val == "1";
+                            } else if key.eq_ignore_ascii_case("autologin") {
+                                cur_auto_login = val == "1";
+                            } else if key.eq_ignore_ascii_case("timestamp") {
+                                cur_timestamp = val.parse().unwrap_or(0);
+                            }
+                        }
+                        None => pending = Some(word),
+                    }
+                } else if depth == 0 || (depth == 1 && in_users) {
+                    pending = Some(word);
+                } else {
+                    pending = None;
+                }
+            }
+        }
+    }
+
+    best.map(|(_, acc)| acc)
+}
+
+/// Returns the 32-bit Steam account ID of the currently signed-in user:
+/// 1. Live `steam.exe` session via `HKCU\Software\Valve\Steam\ActiveProcess` (`ActiveUser` + live `pid`).
+/// 2. `<Steam>/config/loginusers.vdf` (`MostRecent = 1` > `AutoLogin = 1` > latest `Timestamp`).
+pub fn active_steam_account_id(hint_path: Option<&Path>) -> Option<u32> {
+    if let (Some(pid), Some(user)) = (
+        win::read_hkcu_dword("Software\\Valve\\Steam\\ActiveProcess", "pid"),
+        win::read_hkcu_dword("Software\\Valve\\Steam\\ActiveProcess", "ActiveUser"),
+    ) {
+        if pid > 0 && user > 0 && win::find_processes("steam.exe").contains(&pid) {
+            return Some(user);
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(steam_dir) = steam_exe().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        roots.push(steam_dir);
+    }
+    if let Some(p) = hint_path {
+        if let Some(steamapps) = p.ancestors().find(|a| {
+            a.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
+        }) {
+            if let Some(root) = steamapps.parent() {
+                if !roots.iter().any(|r| r == root) {
+                    roots.push(root.to_path_buf());
+                }
+            }
+        }
+    }
+    for root in roots {
+        if let Ok(text) = std::fs::read_to_string(root.join("config").join("loginusers.vdf")) {
+            if let Some(acc) = parse_loginusers_active_account(&text) {
+                return Some(acc);
+            }
+        }
+    }
+    None
+}
+
 /// Opens Steam's Downloads page so the user can update or verify Dota 2.
 pub fn open_steam_downloads() {
     if let Some(steam) = steam_exe() {
@@ -444,6 +560,65 @@ mod tests {
         assert!(check_installation(&exe.to_string_lossy()).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_active_account_from_loginusers_vdf() {
+        // Modern Steam format (AutoLogin + lowercase timestamp, no MostRecent).
+        let modern = r#"
+"users"
+{
+    "76561198000000001"
+    {
+        "AccountName"   "acc_a"
+        "AutoLogin"     "1"
+        "timestamp"     "1700000100"
+    }
+    "76561198000000002"
+    {
+        "AccountName"   "acc_b"
+        "AutoLogin"     "0"
+        "timestamp"     "1700000200"
+    }
+}
+"#;
+        assert_eq!(parse_loginusers_active_account(modern), Some(39_734_273));
+
+        // Classic Steam format (MostRecent wins over AutoLogin / timestamp).
+        let classic = r#"
+"users"
+{
+    "76561198000000001"
+    {
+        "MostRecent"    "0"
+        "AutoLogin"     "1"
+        "Timestamp"     "9999999999"
+    }
+    "76561198000000002"
+    {
+        "MostRecent"    "1"
+        "Timestamp"     "100"
+    }
+}
+"#;
+        assert_eq!(parse_loginusers_active_account(classic), Some(39_734_274));
+
+        // Neither flag set -> latest timestamp wins; nested sub-blocks don't break parsing.
+        let by_ts = r#"
+"users"
+{
+    "76561198000000001"
+    {
+        "Extra" { "Nested" "1" }
+        "Timestamp" "200"
+    }
+    "76561198000000002"
+    {
+        "Timestamp" "300"
+    }
+}
+"#;
+        assert_eq!(parse_loginusers_active_account(by_ts), Some(39_734_274));
     }
 
     #[test]

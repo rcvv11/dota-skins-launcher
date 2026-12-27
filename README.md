@@ -27,37 +27,38 @@ with presets, 3D previews, and in-game customization.
 
 ## Features
 
-- **Hero Cosmetics** — individual items, sets, Arcanas, Personas, Automata, styles, and ability effects.
+- **Hero Cosmetics** — individual items, sets, Arcanas, Personas, Automata, styles, bodygroups, and ability effects.
 - **Gems** — Prismatic, Ethereal (with custom colors), and Kinetic gems in the launcher and in-game.
 - **Map Cosmetics** — couriers, wards, creeps, towers, emblems, weather and river effects, terrains, and HUDs.
-- **3D Preview** — native model, material, and particle loading directly from Dota 2.
-- **Presets & Custom Files** — save loadouts, search and filter items, or attach your own VPK/files.
-- **In-Game Interface** — switch items, styles, and gems without leaving the game.
-- **Taunts** — local playback without cooldowns.
+- **3D Preview** — native Source 2 model, material, and particle loading directly from Dota 2.
+- **Presets & Custom Files** — save/import/export loadouts, search and filter items, or attach your own VPK/files.
+- **In-Game Interface** — switch items, styles, and gems without leaving the game (In-Memory mode).
+- **Taunts** — local playback without cooldowns (In-Memory mode).
+- **Patch Watcher & Update Impact** — detects Dota 2 updates via `steam.inf`, auto-repairs mounts/signatures after patches, checks Steam update state before launch, and flags custom mods whose stock `pak01_dir.vpk` files changed (CRC32).
 
 All changes are visible only in your game client and do not affect your Steam inventory.
 
 ## Quick Start
 
 1. Download and extract the [latest release](https://github.com/rcvv11/dota-skins-launcher/releases/latest) or [build from source](#build-from-source).
-2. Run `dota-skins-launcher.exe` as administrator.
+2. Run `dota-skins-launcher.exe` (first run lets you choose between **File mode (VPK)** and **In-Memory (DLL)**).
 3. Wait for the item catalog to download automatically.
-4. Verify the Dota 2 installation path in the settings.
-5. Select your cosmetics and click **Launch Dota 2**.
+4. Verify the Dota 2 installation path in **Settings**.
+5. Select your cosmetics and click **Apply** / **Launch Dota 2**.
 
-Keep the launcher running to use the in-game interface.
+Keep the launcher running to use the in-game interface in In-Memory mode.
 
 ## Operating Modes
 
 | Mode | Description |
 | :--- | :--- |
-| **In-Memory** | Changes cosmetics directly in the running game. Enabled by default. |
-| **Files / VPK** | Modifies game resources with an option to restore the original files. |
+| **Files / VPK** | Builds overrides into `game/dota_<lang>/pakNN_dir.vpk` without DLL injection or `gameinfo.gi` edits, with a quick `.off` toggle (optional `gameinfo.gi` folder mount is also available for loose files). Patches `.vmdl_c` binaries natively for styles, bodygroups, ambient particles, empty-slot / `additional_wearable` mesh merging, activity modifiers, and online-safe `ASEQ` alignment. |
+| **In-Memory (DLL)** | Swaps cosmetics directly in the running game via `changer.dll` with live in-game item/style/gem selection, Prismatic/Ethereal gems, terrains, HUD skins, and taunts. |
 
-Both modes can change game configuration files, including `autoexec.cfg` and GSI. For file mode, choose a dedicated empty folder inside `game`. To undo launcher changes, open **Settings** → **Revert everything** (and verify game file integrity in Steam if needed).
+Both modes can update game configuration files (`autoexec.cfg`, GSI, `boot.vcfg`). To undo launcher changes, open **Settings** → **Revert everything** (and verify game file integrity in Steam if needed).
 
 > [!WARNING]
-> This project uses DLL injection and game file modification.
+> This project modifies game files and (in In-Memory mode) injects a DLL into `dota2.exe`.
 > Using it may result in an account ban, including a VAC ban.
 > Use at your own risk.
 
@@ -66,7 +67,7 @@ Both modes can change game configuration files, including `autoexec.cfg` and GSI
 ### Requirements
 
 - [Rust](https://rustup.rs)
-- [MinGW-w64 / w64devkit](https://github.com/skeeto/w64devkit/releases)
+- [MinGW-w64 / w64devkit](https://github.com/skeeto/w64devkit/releases) (`g++`, `windres`, `objcopy`)
 
 Add the compiler to your `PATH` and run the following commands in PowerShell:
 
@@ -75,7 +76,7 @@ rustup default stable-x86_64-pc-windows-gnu
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The build output is located in the `dist/` directory.
+`build.ps1` runs the Rust, C++, and JS test suites before building (pass `-SkipTests` for a fast local rebuild). The output is placed in `dist/`.
 
 ## Credits
 

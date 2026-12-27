@@ -142,10 +142,10 @@ impl Preview {
         fx_items: Vec<PreviewFxItem>,
     ) {
         let same = |o: &Outfit| o.models == models && o.fx_items == fx_items;
-        if self.pending.as_ref().is_some_and(&same) && self.loading {
+        if self.pending.as_ref().is_some_and(same) && self.loading {
             return;
         }
-        if self.pending.is_none() && self.shown.as_ref().is_some_and(&same) {
+        if self.pending.is_none() && self.shown.as_ref().is_some_and(same) {
             return;
         }
         self.pending = Some(Outfit { models, fx_items });
